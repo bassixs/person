@@ -49,6 +49,7 @@ OpenAPI: `/api/v1/openapi.json`, Swagger UI: `/api/v1/docs`.
 | `POST /personas/{id}/interviews/{sid}/complete` | `persona.edit` | досрочно завершить: неотвеченные — «пропущен» |
 | `GET /personas/{id}/proposals?status=pending\|accepted\|rejected\|stale\|all` | read_all | очередь предложений ИИ |
 | `POST /personas/{id}/proposals/deepen` | `persona.edit` | `{section}` — ИИ предлагает углубление раздела (паспорт не меняется) |
+| `POST /personas/{id}/field-suggestions` | `persona.edit` | `{version_id, expected_revision, field_path, passport}` → `{proposals, message, context_hash}`. До трёх вариантов пустого поля с опорой на легенду и текущий, в том числе несохранённый, паспорт. Варианты принимаются через обычный `/proposals/{pid}/accept` |
 | `POST /personas/{id}/proposals/{pid}/accept` | `persona.edit` | `{expected_revision, value?, certainty?, note?}` — принять как есть или с правкой; 409 `revision_conflict` / `proposal_stale` |
 | `POST /personas/{id}/proposals/{pid}/reject` | `persona.edit` | `{note?}` — отклонить (в т.ч. устаревшее) |
 | `GET /personas/{id}/validations`, `GET …/validations/{rid}` | read_all | проверки целостности с замечаниями; `is_current` — относится ли к текущему `content_hash` |

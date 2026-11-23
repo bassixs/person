@@ -123,7 +123,7 @@ function ProposalCard({
           <div className="mt-0.5 font-semibold text-fg">{meta.label}</div>
         </div>
         <span className="chip border-line-strong text-xs text-fg-soft">
-          {pr.origin === "interview" ? "из интервью" : pr.origin === "deepen" ? "углубление" : pr.origin}
+          {pr.origin === "interview" ? "из интервью" : pr.origin === "deepen" ? "углубление" : pr.origin === "field" ? "подсказка поля" : pr.origin}
         </span>
         <span
           className={clsx(

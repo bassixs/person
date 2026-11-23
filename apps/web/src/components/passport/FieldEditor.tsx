@@ -2,6 +2,7 @@ import clsx from "clsx";
 import { Link2, Plus, X } from "lucide-react";
 import { useId, useState, type KeyboardEvent } from "react";
 import type { Certainty, PassportField, PassportSchema, SchemaField } from "../../api/types";
+import { FieldSuggestions, type FieldAssistance } from "./FieldSuggestions";
 
 const CERTAINTY_TONE: Record<Certainty, string> = {
   defined: "border-success/50 bg-success/10 text-success",
@@ -73,6 +74,7 @@ export function FieldEditor({
   schema,
   onChange,
   readOnly,
+  assistance,
 }: {
   sectionKey: string;
   field: PassportField;
@@ -80,9 +82,11 @@ export function FieldEditor({
   schema: PassportSchema;
   onChange: (f: PassportField) => void;
   readOnly: boolean;
+  assistance?: FieldAssistance;
 }) {
   const id = useId();
   const [showDeps, setShowDeps] = useState(false);
+  const [showSuggestions, setShowSuggestions] = useState(false);
   const isEmpty = field.value === null || (Array.isArray(field.value) && field.value.length === 0) || field.value === "";
 
   const setValue = (value: string | string[]) => {
@@ -102,7 +106,17 @@ export function FieldEditor({
   ).filter((p) => p.path !== path);
 
   return (
-    <div className="rounded-ui border border-line bg-canvas/40 p-4 transition-colors focus-within:border-line-strong">
+    <div
+      className="rounded-ui border border-line bg-canvas/40 p-4 transition-colors focus-within:border-line-strong"
+      onFocus={(e) => {
+        const target = e.target;
+        if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type === "text")) setShowSuggestions(true);
+      }}
+      onBlur={(e) => { if (!assistance?.busy && !e.currentTarget.contains(e.relatedTarget)) setShowSuggestions(false); }}
+      onInput={(e) => {
+        if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) && e.target.value.trim()) setShowSuggestions(false);
+      }}
+    >
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <label htmlFor={id} className="mr-auto text-sm font-semibold text-fg">
           {meta.label}
@@ -152,6 +166,10 @@ export function FieldEditor({
           readOnly={readOnly}
           placeholder={meta.hint || "Неизвестно"}
         />
+      )}
+
+      {showSuggestions && isEmpty && (!readOnly || assistance?.busy) && path !== "legend.full_name" && assistance && (
+        <FieldSuggestions assistance={assistance} path={path} label={meta.label} schemaLabels={Object.fromEntries(allPaths.map((p) => [p.path, p.label]))} />
       )}
 
       <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">

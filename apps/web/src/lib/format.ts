@@ -57,6 +57,7 @@ export const ACTION_LABEL: Record<string, string> = {
   "persona.deepen": "запросил(а) углубление раздела",
   "persona.proposal_accept": "принял(а) предложение ИИ",
   "persona.proposal_reject": "отклонил(а) предложение ИИ",
+  "persona.field_suggestions": "запросил(а) варианты для пустого поля",
   "persona.validation_start": "запустил(а) проверку целостности",
   "persona.validation_done": "проверка целостности завершена",
   "persona.validation_fix_proposed": "создал(а) предложение из проверки",

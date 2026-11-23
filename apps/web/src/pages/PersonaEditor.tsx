@@ -21,6 +21,7 @@ import { ApiError, get, post, put } from "../api/client";
 import type {
   ActivationCheck,
   AuditEvent,
+  DecisionOut,
   Passport,
   PassportField,
   PassportSchema,
@@ -188,6 +189,7 @@ export function PersonaEditorPage() {
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [activateOpen, setActivateOpen] = useState(false);
   const [drawer, setDrawer] = useState<"nav" | "ai" | null>(null);
+  const [fieldApplying, setFieldApplying] = useState(false);
 
   const persona = useQuery({ queryKey: ["persona", id], queryFn: () => get<PersonaDetail>(`/personas/${id}`) });
   const schema = useQuery({ queryKey: ["passport-schema"], queryFn: () => get<PassportSchema>("/personas/schema"), staleTime: Infinity });
@@ -210,7 +212,7 @@ export function PersonaEditorPage() {
 
   const v = version.data;
   const p = persona.data;
-  const readOnly = !p?.capabilities.can_edit || v?.state !== "draft";
+  const readOnly = fieldApplying || !p?.capabilities.can_edit || v?.state !== "draft";
 
   const save = useMutation({
     mutationFn: () => put<VersionDetail>(`/personas/${id}/versions/${v!.id}`, { passport: local, expected_revision: v!.revision }),
@@ -265,6 +267,24 @@ export function PersonaEditorPage() {
       setTab("proposals");
     },
   });
+
+  const applyFieldSuggestion = async (proposalId: string) => {
+    if (!v || !local || readOnly) return;
+    setFieldApplying(true);
+    try {
+      const current = dirty ? await save.mutateAsync() : v;
+      await post<DecisionOut>(`/personas/${id}/proposals/${proposalId}/accept`, { expected_revision: current.revision });
+      const updated = await get<VersionDetail>(`/personas/${id}/versions/${v.id}`);
+      qc.setQueryData(["persona-version", updated.id], updated);
+      setLocal(updated.passport);
+      setDirty(false);
+      setSavedAt(updated.updated_at);
+      for (const key of [["persona", id], ["proposals", id], ["personas"], ["persona-history", id]]) qc.invalidateQueries({ queryKey: key });
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : "Не удалось выбрать вариант");
+      throw e;
+    } finally { setFieldApplying(false); }
+  };
 
   const doSave = useCallback(() => {
     if (dirty && !readOnly && !save.isPending) save.mutate();
@@ -389,6 +409,7 @@ export function PersonaEditorPage() {
                   setVersionId(e.target.value);
                 }}
                 aria-label="Версия"
+                disabled={fieldApplying}
               >
                 {p.versions.map((x) => (
                   <option key={x.id} value={x.id}>
@@ -537,6 +558,11 @@ export function PersonaEditorPage() {
                     field={local.sections[sec.key].fields[f.key]}
                     onChange={(nf) => updateField(f.key, nf)}
                     readOnly={readOnly}
+                    assistance={v && local ? {
+                      personaId: id, versionId: v.id, revision: v.revision, passport: local,
+                      dirty, configured: p.ai_configured, busy: fieldApplying || save.isPending,
+                      onApply: applyFieldSuggestion,
+                    } : undefined}
                   />
                 ))}
                 <div className="rounded-ui border border-line bg-canvas/40 p-4">

@@ -120,7 +120,7 @@ export interface Proposal {
   edited_certainty: string | null;
   decision_note: string | null;
   stale_reason: string | null;
-  generator: { model?: string; skill?: string; version?: string };
+  generator: { model?: string; skill?: string; version?: string; context_hash?: string; basis?: { path: string; quote: string }[] };
   created_by: UserRef | null;
   decided_by: UserRef | null;
   created_at: string;

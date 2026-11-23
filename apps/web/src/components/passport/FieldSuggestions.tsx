@@ -1,0 +1,97 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { ApiError, post } from "../../api/client";
+import type { Passport, Proposal } from "../../api/types";
+import { Spinner } from "../ui";
+
+export interface FieldAssistance {
+  personaId: string;
+  versionId: string;
+  revision: number;
+  passport: Passport;
+  dirty: boolean;
+  configured: boolean;
+  busy: boolean;
+  onApply: (proposalId: string) => Promise<void>;
+}
+
+interface SuggestionsOut {
+  proposals: Proposal[];
+  message: string;
+  context_hash: string;
+}
+
+export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
+  assistance: FieldAssistance;
+  path: string;
+  label: string;
+  schemaLabels: Record<string, string>;
+}) {
+  const qc = useQueryClient();
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setReady(true), 350);
+    return () => window.clearTimeout(timer);
+  }, []);
+  const q = useQuery({
+    queryKey: ["field-suggestions", a.personaId, a.versionId, a.revision, path, a.passport],
+    queryFn: () => post<SuggestionsOut>(`/personas/${a.personaId}/field-suggestions`, {
+      version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport,
+    }),
+    enabled: ready && a.configured && !a.busy,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    retry: false,
+    retryOnMount: false,
+  });
+  useEffect(() => {
+    if (q.data?.proposals.length) {
+      qc.invalidateQueries({ queryKey: ["proposals", a.personaId] });
+      qc.invalidateQueries({ queryKey: ["persona", a.personaId] });
+    }
+  }, [q.data, qc, a.personaId]);
+
+  const apply = async (id: string) => {
+    setApplyError(null);
+    try { await a.onApply(id); }
+    catch (e) { setApplyError(e instanceof Error ? e.message : "Не удалось выбрать вариант"); }
+  };
+
+  return (
+    <section className="mt-4 space-y-3 rounded-lg border border-line-strong bg-surface p-4" aria-label={`Варианты ИИ: ${label}`}>
+      <p className="text-sm font-semibold text-fg">Варианты по легенде и паспорту</p>
+      {!a.configured && <p className="text-sm text-muted">ИИ не подключён. Поле можно заполнить вручную.</p>}
+      {a.configured && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
+      {q.isError && (
+        <div role="alert" className="text-sm text-danger">
+          {(q.error as ApiError).message}
+          <button type="button" className="btn-ghost btn-sm ml-2" onClick={() => void q.refetch()}>Повторить</button>
+        </div>
+      )}
+      {q.data?.message && <p className="text-sm text-muted">{q.data.message}</p>}
+      {a.dirty && !!q.data?.proposals.length && (
+        <p className="text-xs text-muted">Учтены несохранённые правки. При выборе сначала сохранится текущий черновик.</p>
+      )}
+      {q.data?.proposals.map((pr) => (
+        <article key={pr.id} className="space-y-2 rounded-lg border border-line p-3">
+          <p className="whitespace-pre-wrap text-sm font-medium text-fg">
+            {Array.isArray(pr.proposed_value) ? pr.proposed_value.join(" · ") : pr.proposed_value}
+          </p>
+          <p className="text-xs text-warning">Гипотеза ИИ — требует решения редактора</p>
+          <p className="text-sm text-fg-soft">{pr.rationale}</p>
+          {pr.generator.basis?.map((basis, i) => (
+            <p key={i} className="text-xs text-muted">
+              {basis.path === "original_legend" ? "Исходная легенда" : schemaLabels[basis.path] ?? basis.path}: «{basis.quote}»
+            </p>
+          ))}
+          <button type="button" className="btn-secondary btn-sm" disabled={a.busy} onClick={() => void apply(pr.id)}>
+            {a.busy ? "Сохраняем…" : a.dirty ? "Сохранить черновик и выбрать" : "Выбрать вариант"}
+          </button>
+        </article>
+      ))}
+      {applyError && <p className="text-sm text-danger" role="alert">{applyError}</p>}
+      <p className="text-xs text-muted">Можно оставить «неизвестно» или вписать свой вариант. Самостоятельно ИИ паспорт не меняет.</p>
+    </section>
+  );
+}

@@ -290,6 +290,19 @@ class DeepenIn(BaseModel):
     section: str = Field(min_length=1, max_length=32)
 
 
+class FieldSuggestionsIn(BaseModel):
+    version_id: UUID
+    expected_revision: int = Field(ge=1)
+    field_path: str = Field(min_length=3, max_length=64)
+    passport: Passport
+
+
+class FieldSuggestionsOut(BaseModel):
+    proposals: list[ProposalApiOut]
+    message: str
+    context_hash: str
+
+
 # ---------- Итерация 2: проверка целостности и «светофор» ----------
 
 

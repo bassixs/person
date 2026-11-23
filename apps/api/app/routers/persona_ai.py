@@ -18,12 +18,15 @@ from app.schemas import (
     AcceptIn,
     DecisionOut,
     DeepenIn,
+    FieldSuggestionsIn,
+    FieldSuggestionsOut,
     InterviewOut,
     ProposalApiOut,
     RejectIn,
     RoundIn,
     RoundOut,
 )
+from app.services import field_suggestions as fsvc
 from app.services import interviews as isvc
 from app.services import personas as psvc
 from app.services import proposals as prsvc
@@ -179,6 +182,32 @@ def accept(
         proposal=ProposalApiOut.model_validate(pr),
         revision=version.revision,
         content_hash=version.content_hash,
+    )
+
+
+@router.post("/{persona_id}/field-suggestions", response_model=FieldSuggestionsOut)
+def field_suggestions(
+    persona_id: UUID, body: FieldSuggestionsIn, db: DB, p: CurrentUser, request: Request
+) -> FieldSuggestionsOut:
+    persona = _persona(db, p, persona_id)
+    p.require(Perm.PERSONA_EDIT)
+    items, message, context_hash = fsvc.suggest(
+        db,
+        p,
+        persona,
+        body.version_id,
+        body.expected_revision,
+        body.field_path,
+        body.passport,
+        request,
+    )
+    db.commit()
+    for item in items:
+        db.refresh(item)
+    return FieldSuggestionsOut(
+        proposals=[ProposalApiOut.model_validate(item) for item in items],
+        message=message,
+        context_hash=context_hash,
     )
 
 

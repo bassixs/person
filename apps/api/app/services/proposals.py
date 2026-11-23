@@ -171,6 +171,11 @@ def accept(
             if pr.status == "stale"
             else "Решение по предложению уже принято",
         )
+    if pr.origin == "field" and pr.generator.get("context_hash") != version.content_hash:
+        pr.status = "stale"
+        pr.stale_reason = "Контекст паспорта изменился: запросите варианты заново"
+        db.flush()
+        raise ApiError(409, "proposal_stale", pr.stale_reason)
     edited = value is not None or (certainty is not None and certainty != pr.proposed_certainty)
     final_certainty = certainty or pr.proposed_certainty
     final_value = _validate_value(

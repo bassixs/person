@@ -337,7 +337,8 @@ class ChangeProposal(Base):
     version_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("persona_versions.id", ondelete="CASCADE"), nullable=False
     )
-    origin: Mapped[str] = mapped_column(String(32), nullable=False)  # interview | deepen
+    # interview | deepen | validation | field
+    origin: Mapped[str] = mapped_column(String(32), nullable=False)
     interview_session_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("persona_interview_sessions.id", ondelete="SET NULL")
     )
