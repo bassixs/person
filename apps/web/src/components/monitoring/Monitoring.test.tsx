@@ -1,0 +1,84 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, get, put } from "../../api/client";
+import type { MonitorSettings, TopicDetail } from "../../api/types";
+import { FindingsQueue, MonitoringOverviewPage, TopicMonitoringPanel } from "./Monitoring";
+
+vi.mock("../../api/client", async (original) => ({
+  ...await original<typeof import("../../api/client")>(),
+  get: vi.fn(),
+  put: vi.fn(),
+  post: vi.fn(),
+}));
+vi.mock("../../lib/auth", () => ({ useAuth: () => ({ can: () => true }) }));
+
+const settings: MonitorSettings = {
+  topic_id: "topic-1", enabled: false, frequency: "daily", source_ids: ["source-1"],
+  keywords: "", web_search: true, max_items_per_run: 20, monthly_budget_rub: 300,
+  month_spent_rub: 0, next_run_at: null, last_run_at: null,
+  web_search_state: "unavailable", llm_configured: false,
+};
+const topic = { id: "topic-1", active_version: { id: "version-1" } } as TopicDetail;
+const clients: QueryClient[] = [];
+
+function setup(ui: React.ReactNode) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  clients.push(client);
+  render(<QueryClientProvider client={client}><MemoryRouter>{ui}</MemoryRouter></QueryClientProvider>);
+  return client;
+}
+
+beforeEach(() => {
+  vi.mocked(get).mockReset();
+  vi.mocked(put).mockReset();
+  vi.mocked(get).mockImplementation(async (path) => {
+    if (path.endsWith("/monitoring")) return { ...settings };
+    if (path === "/sources") return [{ id: "source-1", name: "Новости района", status: "active" }];
+    return [];
+  });
+});
+afterEach(() => {
+  cleanup();
+  clients.splice(0).forEach((c) => c.clear());
+});
+
+describe("Мониторинг", () => {
+  it("показывает ошибку настроек и позволяет повторить загрузку", async () => {
+    vi.mocked(get).mockRejectedValueOnce(new ApiError(503, "unavailable", "Настройки недоступны"));
+    setup(<TopicMonitoringPanel topic={topic} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Настройки недоступны");
+    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    expect(await screen.findByRole("button", { name: "Запустить сейчас" })).toBeEnabled();
+  });
+
+  it("показывает ошибку общей страницы", async () => {
+    vi.mocked(get).mockRejectedValue(new ApiError(503, "unavailable", "Мониторинг недоступен"));
+    setup(<MonitoringOverviewPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Мониторинг недоступен");
+  });
+
+  it("показывает ошибку очереди вместо сообщения об отсутствии находок", async () => {
+    vi.mocked(get).mockRejectedValue(new ApiError(503, "unavailable", "Не удалось загрузить находки"));
+    setup(<FindingsQueue />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось загрузить находки");
+    expect(screen.queryByText("Новых находок нет.")).not.toBeInTheDocument();
+  });
+
+  it("сохраняет введённые настройки при обновлении данных и требует сохранить перед запуском", async () => {
+    const client = setup(<TopicMonitoringPanel topic={topic} />);
+    const run = await screen.findByRole("button", { name: "Запустить сейчас" });
+    expect(run).toBeEnabled();
+    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "weekly" } });
+    expect(run).toBeDisabled();
+    act(() => {
+      client.setQueryData<MonitorSettings>(["monitoring", "settings", topic.id], { ...settings, month_spent_rub: 4 });
+    });
+    expect(screen.getAllByRole("combobox")[0]).toHaveValue("weekly");
+    vi.mocked(put).mockResolvedValue({ ...settings, frequency: "weekly" });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith(`/topics/${topic.id}/monitoring`, expect.objectContaining({ frequency: "weekly" })));
+    await waitFor(() => expect(run).toBeEnabled());
+  });
+});

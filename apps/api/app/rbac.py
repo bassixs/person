@@ -27,6 +27,8 @@ class Perm(StrEnum):
     KNOWLEDGE_MANAGE = "knowledge.manage"  # архивировать любые материалы
     SOURCE_READ = "source.read"
     SOURCE_MANAGE = "source.manage"  # реестр источников настраивает редактор (§13.1)
+    MONITOR_READ = "monitor.read"
+    MONITOR_MANAGE = "monitor.manage"  # включать мониторинг, запускать, решать по находкам (§13.1)
     USERS_MANAGE = "users.manage"
     AUDIT_READ = "audit.read"
     INTEGRATIONS_DIAGNOSE = "integrations.diagnose"
@@ -38,6 +40,7 @@ ROLE_PERMS: dict[str, set[Perm]] = {
         Perm.TOPIC_READ_ALL,
         Perm.KNOWLEDGE_READ,
         Perm.SOURCE_READ,
+        Perm.MONITOR_READ,
         Perm.USERS_MANAGE,
         Perm.AUDIT_READ,
         Perm.INTEGRATIONS_DIAGNOSE,
@@ -60,6 +63,8 @@ ROLE_PERMS: dict[str, set[Perm]] = {
         Perm.KNOWLEDGE_MANAGE,
         Perm.SOURCE_READ,
         Perm.SOURCE_MANAGE,
+        Perm.MONITOR_READ,
+        Perm.MONITOR_MANAGE,
         Perm.AUDIT_READ,
     },
     "author": {
@@ -74,6 +79,7 @@ ROLE_PERMS: dict[str, set[Perm]] = {
         Perm.KNOWLEDGE_READ,
         Perm.KNOWLEDGE_ADD,
         Perm.SOURCE_READ,
+        Perm.MONITOR_READ,
     },
     "operator": {Perm.PERSONA_READ_ACTIVE, Perm.TOPIC_READ_ACTIVE},
 }

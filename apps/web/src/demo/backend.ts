@@ -519,6 +519,18 @@ export async function demoRequest(method: string, path: string, query: Q, body: 
     return { items: rows.slice((page - 1) * size, page * size).map((e) => auditOut(s, e)), total: rows.length, page, page_size: size };
   }
 
+  // --- мониторинг и уведомления: в демо-версии выключены ---
+  if (seg[0] === "notifications") {
+    if (seg[1] === "unread-count") return { count: 0 };
+    if (method === "GET") return [];
+    return { read: 0 };
+  }
+  if (seg[0] === "monitoring") {
+    if (seg[1] === "overview") return { llm_configured: false, search: { status: "not_configured" }, topics: [], pending_findings: 0 };
+    if (seg[1] === "findings" && method === "GET") return [];
+    throw err(503, "demo_unavailable", "Мониторинг работает на рабочем сервере.");
+  }
+
   // --- база знаний и источники: в демо-версии пусто ---
   if (seg[0] === "knowledge" || seg[0] === "sources") {
     if (method === "GET" && seg.length === 1) return seg[0] === "sources" ? [] : { items: [], total: 0, page: 1, page_size: 50 };

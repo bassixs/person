@@ -1,6 +1,27 @@
-# API v1 (итерация 1)
+# API v1
 
 OpenAPI: `/api/v1/openapi.json`, Swagger UI: `/api/v1/docs`.
+
+## Мониторинг и уведомления (итерация 4)
+
+Все пути ниже имеют префикс `/api/v1`; изменяющие запросы требуют CSRF.
+
+| Метод и путь | Права | Описание |
+|---|---|---|
+| `GET /topics/{id}/monitoring` | `monitor.read`, `topic.read_all` | Настройки, расход, доступность ИИ/поиска |
+| `PUT /topics/{id}/monitoring` | `monitor.manage` (editor) | Включение, частота `4h/daily/weekly`, источники, ключевые слова, лимит материалов и месячный бюджет; без источников включить нельзя |
+| `POST /topics/{id}/monitoring/run` | `monitor.manage` | Ручной прогон (202), в том числе без расписания; существующий незавершённый прогон используется повторно |
+| `GET /topics/{id}/monitoring/runs`, `GET /monitoring/runs/{rid}` | `monitor.read` | История и журнал: `queued/running/done/partial/failed/skipped` |
+| `GET /monitoring/overview`, `GET /monitoring/sources-health` | `monitor.read` | Избранные темы, бюджет, находки и состояние источников |
+| `GET /monitoring/findings` | `monitor.read` | Фильтры `topic_id`, `status`, `limit` |
+| `POST /monitoring/findings/{id}/accept` | `monitor.manage`, `topic.edit` | `{text?, note?}`; перенос в черновик. 409 `finding_stale`, если связанное утверждение изменилось |
+| `POST /monitoring/findings/{id}/reject` | `monitor.manage` | `{note?}`; окончательное отклонение |
+| `GET /notifications`, `GET /notifications/unread-count` | сессия | Только уведомления текущего сотрудника; фильтры `unread`, `limit` |
+| `POST /notifications/{id}/read`, `POST /notifications/read-all` | сессия | Отметка своих уведомлений прочитанными |
+
+У мониторинга `done` означает завершённый прогон по доступным заданным источникам; отсутствие веб-поиска явно отражается в журнале. При новых материалах без ИИ статус `partial`; ошибка всех источников — `failed`, исчерпанный бюджет — `skipped`. Реального поискового адаптера пока нет.
+
+## Основные ресурсы
 
 Ошибки: `{"error": {"code", "message", "details", "request_id"}}`. Каждый ответ содержит `X-Request-ID`.
 Изменяющие запросы требуют заголовок `X-CSRF-Token` (значение из `GET /auth/me` или cookie `lichnosti_csrf`).

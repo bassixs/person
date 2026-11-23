@@ -1,12 +1,14 @@
 import clsx from "clsx";
 import * as DM from "@radix-ui/react-dropdown-menu";
 import { Bell, Info, LogOut, Menu, Search, Settings, X } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { IS_DEMO } from "../api/client";
+import { IS_DEMO, get, post } from "../api/client";
+import type { NotificationOut } from "../api/types";
 import { DemoBanner } from "../demo/DemoUi";
 import { useAuth } from "../lib/auth";
-import { ROLE_LABEL } from "../lib/format";
+import { fmtDateTime, ROLE_LABEL } from "../lib/format";
 import { Ambient } from "./Ambient";
 import { Wordmark } from "./Logo";
 import { Avatar } from "./ui";
@@ -43,18 +45,69 @@ function GlobalSearch({ onDone }: { onDone?: () => void }) {
 }
 
 function Notifications() {
+  const qc = useQueryClient();
+  const nav = useNavigate();
+  const count = useQuery({
+    queryKey: ["notifications", "count"],
+    queryFn: () => get<{ count: number }>("/notifications/unread-count"),
+    refetchInterval: 60_000,
+    enabled: !IS_DEMO,
+  });
+  const [open, setOpen] = useState(false);
+  const list = useQuery({ queryKey: ["notifications", "list"], queryFn: () => get<NotificationOut[]>("/notifications"), enabled: open && !IS_DEMO });
+  const readAll = useMutation({
+    mutationFn: () => post("/notifications/read-all"),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["notifications"] }),
+  });
+  const readOne = useMutation({
+    mutationFn: (id: string) => post(`/notifications/${id}/read`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["notifications"] }),
+  });
+  const n = count.data?.count ?? 0;
   return (
-    <DM.Root>
-      <DM.Trigger className="btn-ghost h-9 w-9 px-0" aria-label="Уведомления">
+    <DM.Root open={open} onOpenChange={setOpen}>
+      <DM.Trigger className="btn-ghost relative h-9 w-9 px-0" aria-label={n ? `Уведомления: ${n} новых` : "Уведомления"}>
         <Bell className="h-[18px] w-[18px]" />
+        {n > 0 && (
+          <span className="absolute -right-0.5 -top-0.5 min-w-[18px] rounded-full bg-accent px-1 text-center font-mono text-[10px] font-bold leading-[18px] text-white">
+            {n > 99 ? "99+" : n}
+          </span>
+        )}
       </DM.Trigger>
       <DM.Portal>
-        <DM.Content align="end" sideOffset={8} className="panel-elevated z-50 w-80 bg-surface p-4 text-sm shadow-2xl fade-in">
-          <div className="font-semibold text-fg">Уведомления</div>
-          <p className="mt-2 text-muted">
-            Новых уведомлений нет. Уведомления о мониторинге, предложениях и согласованиях появятся вместе с
-            соответствующими модулями (итерации 2–4).
-          </p>
+        <DM.Content align="end" sideOffset={8} className="panel-elevated z-50 max-h-[70vh] w-[min(360px,calc(100vw-1rem))] overflow-y-auto bg-surface p-2 text-sm shadow-2xl fade-in">
+          <div className="flex items-center justify-between px-2 py-1.5">
+            <span className="font-semibold text-fg">Уведомления</span>
+            {n > 0 && (
+              <button className="text-xs text-muted hover:text-fg" onClick={() => readAll.mutate()}>
+                Прочитать все
+              </button>
+            )}
+          </div>
+          {list.isLoading && <p className="px-2 py-3 text-muted">Загрузка…</p>}
+          {list.isError && <p className="px-2 py-3 text-danger" role="alert">Не удалось загрузить уведомления. <button className="underline" onClick={() => void list.refetch()}>Повторить</button></p>}
+          {(readAll.isError || readOne.isError) && <p className="px-2 py-3 text-danger" role="alert">Не удалось отметить уведомления прочитанными. Повторите действие.</p>}
+          {list.data?.length === 0 && <p className="px-2 py-3 text-muted">Уведомлений нет.</p>}
+          {list.data?.map((x) => (
+            <DM.Item
+              key={x.id}
+              onSelect={() => {
+                if (!x.read_at) readOne.mutate(x.id);
+                if (x.link) nav(x.link);
+              }}
+              className={clsx(
+                "block cursor-pointer rounded-lg px-2.5 py-2 outline-none data-[highlighted]:bg-elevated",
+                !x.read_at && "bg-accent/5",
+              )}
+            >
+              <div className="flex items-center gap-1.5">
+                {x.severity === "critical" && <span className="h-2 w-2 shrink-0 rounded-full bg-danger" aria-label="критично" />}
+                <span className={clsx("font-medium", x.read_at ? "text-fg-soft" : "text-fg")}>{x.title}</span>
+              </div>
+              <p className="mt-0.5 line-clamp-3 text-xs text-muted">{x.body}</p>
+              <p className="mt-0.5 font-mono text-[10px] text-muted">{fmtDateTime(x.created_at)}</p>
+            </DM.Item>
+          ))}
         </DM.Content>
       </DM.Portal>
     </DM.Root>

@@ -15,6 +15,7 @@ from sqlalchemy import (
     Computed,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -982,6 +983,156 @@ class KnowledgeChunk(Base):
     page: Mapped[int | None] = mapped_column(Integer)
     embedding: Mapped[list[float]] = mapped_column(Vector(VECTOR_DIM), nullable=False)
     model: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+# ---------- итерация 4: мониторинг избранных тем и уведомления ----------
+
+
+class TopicMonitorSettings(Base):
+    """Настройки мониторинга темы (§10.1). По умолчанию выключен (D-24)."""
+
+    __tablename__ = "topic_monitor_settings"
+    __table_args__ = (
+        CheckConstraint("frequency IN ('4h','daily','weekly')", name="frequency_valid"),
+        CheckConstraint("max_items_per_run BETWEEN 1 AND 100", name="max_items_valid"),
+    )
+    topic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("topics.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    frequency: Mapped[str] = mapped_column(String(8), default="daily", nullable=False)
+    source_ids: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
+    keywords: Mapped[str] = mapped_column(String(1000), default="", nullable=False)
+    web_search: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    max_items_per_run: Mapped[int] = mapped_column(Integer, default=20, nullable=False)
+    monthly_budget_rub: Mapped[float] = mapped_column(Float, default=300.0, nullable=False)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class MonitorRun(Base):
+    """Прогон мониторинга. Завершённый неизменен (триггер)."""
+
+    __tablename__ = "monitor_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','done','partial','failed','skipped')",
+            name="status_valid",
+        ),
+        CheckConstraint("trigger IN ('schedule','manual')", name="trigger_valid"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    topic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("topics.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="queued", nullable=False)
+    version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("topic_versions.id", ondelete="SET NULL")
+    )
+    sources_total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    sources_ok: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    sources_failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    items_new: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    items_duplicate: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    findings_new: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    findings_duplicate: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    web_search: Mapped[str] = mapped_column(String(16), default="off", nullable=False)
+    model: Mapped[str | None] = mapped_column(String(200))
+    cost_rub: Mapped[float | None] = mapped_column(Float)
+    log: Mapped[list[Any]] = mapped_column(JSONB, default=list, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
+    started_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MonitorFinding(Base):
+    """Находка мониторинга (§10.4) в очереди редактора. Исходный текст неизменен (триггер)."""
+
+    __tablename__ = "monitor_findings"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('new','confirmation','conflict','new_question')", name="kind_valid"
+        ),
+        CheckConstraint("circuit IN ('facts','public')", name="circuit_valid"),
+        CheckConstraint("severity IN ('critical','important','normal')", name="severity_valid"),
+        CheckConstraint("status IN ('pending','accepted','rejected','stale')", name="status_valid"),
+        UniqueConstraint("topic_id", "fingerprint", name="uq_finding_fingerprint"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("monitor_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    topic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("topics.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    circuit: Mapped[str] = mapped_column(String(8), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    rationale: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    claim_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    claim_text: Mapped[str | None] = mapped_column(Text)
+    knowledge_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("knowledge_items.id", ondelete="SET NULL")
+    )
+    quote: Mapped[str | None] = mapped_column(Text)
+    quote_found: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    auto_flagged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False, index=True)
+    decision_text: Mapped[str | None] = mapped_column(Text)
+    decision_note: Mapped[str | None] = mapped_column(Text)
+    decided_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    applied_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("topic_versions.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    decided_by: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[decided_by_id])
+
+
+class Notification(Base):
+    """Уведомление сотруднику (§10.5): критичное — сразу, обычное — сводкой за прогон."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        CheckConstraint("severity IN ('critical','important','normal')", name="severity_valid"),
+        Index("ix_notifications_user_unread", "user_id", "read_at"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), default="normal", nullable=False)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    body: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    link: Mapped[str | None] = mapped_column(String(500))
+    entity_type: Mapped[str | None] = mapped_column(String(64))
+    entity_id: Mapped[str | None] = mapped_column(String(64))
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

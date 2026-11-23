@@ -553,3 +553,96 @@ export interface SourceFetchOut {
   knowledge_item_id: string | null;
   created_at: string;
 }
+
+// ---------- итерация 4: мониторинг и уведомления ----------
+
+export interface MonitorSettings {
+  topic_id: string;
+  enabled: boolean;
+  frequency: "4h" | "daily" | "weekly";
+  source_ids: string[];
+  keywords: string;
+  web_search: boolean;
+  max_items_per_run: number;
+  monthly_budget_rub: number;
+  month_spent_rub: number;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  web_search_state: "off" | "unavailable" | "used";
+  llm_configured: boolean;
+}
+
+export interface MonitorRun {
+  id: string;
+  topic_id: string;
+  trigger: "schedule" | "manual";
+  status: "queued" | "running" | "done" | "partial" | "failed" | "skipped";
+  sources_total: number;
+  sources_ok: number;
+  sources_failed: number;
+  items_new: number;
+  items_duplicate: number;
+  findings_new: number;
+  findings_duplicate: number;
+  web_search: string;
+  model: string | null;
+  cost_rub: number | null;
+  log: { name: string; ok: boolean; error?: string; http_status?: number; items_new?: number; items_duplicate?: number; feed?: boolean }[];
+  error: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface MonitorFinding {
+  id: string;
+  run_id: string;
+  topic_id: string;
+  topic_title: string;
+  kind: "new" | "confirmation" | "conflict" | "new_question";
+  circuit: "facts" | "public";
+  severity: "critical" | "important" | "normal";
+  text: string;
+  rationale: string;
+  claim_id: string | null;
+  claim_text: string | null;
+  knowledge_item_id: string | null;
+  material_title: string | null;
+  material_url: string | null;
+  quote: string | null;
+  quote_found: boolean;
+  auto_flagged: boolean;
+  status: "pending" | "accepted" | "rejected" | "stale";
+  decision_text: string | null;
+  decision_note: string | null;
+  decided_by: UserRef | null;
+  decided_at: string | null;
+  created_at: string;
+}
+
+export interface MonitorOverview {
+  llm_configured: boolean;
+  search: { status: string; how_to_connect?: string };
+  topics: {
+    topic_id: string;
+    title: string;
+    status: string;
+    frequency: string;
+    next_run_at: string | null;
+    last_run: MonitorRun | null;
+    pending_findings: number;
+    month_spent_rub: number;
+    monthly_budget_rub: number;
+  }[];
+  pending_findings: number;
+}
+
+export interface NotificationOut {
+  id: string;
+  kind: string;
+  severity: "critical" | "important" | "normal";
+  title: string;
+  body: string;
+  link: string | null;
+  read_at: string | null;
+  created_at: string;
+}

@@ -10,14 +10,14 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:0.8.0-pg16
         env:
           POSTGRES_USER: lichnosti
           POSTGRES_PASSWORD: lichnosti
           POSTGRES_DB: lichnosti_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U lichnosti" --health-interval 5s --health-retries 10
+          --health-cmd "pg_isready -U lichnosti -d lichnosti_test" --health-interval 5s --health-retries 10
     defaults:
       run:
         working-directory: apps/api

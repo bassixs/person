@@ -11,6 +11,7 @@ from app.routers import (
     auth,
     knowledge,
     lab,
+    monitoring,
     persona_ai,
     personas,
     system,
@@ -71,9 +72,14 @@ def create_app() -> FastAPI:
         topics.router,
         knowledge.router,
         understanding.router,
+        monitoring.router,
         system.router,
     ):
         app.include_router(r, prefix="/api/v1")
+    if settings.app_env != "test":
+        from app.services.monitoring import start_scheduler
+
+        app.add_event_handler("startup", start_scheduler)
     return app
 
 

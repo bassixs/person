@@ -217,6 +217,9 @@ def update_draft(
     change_note: str | None,
     request: Request | None = None,
 ) -> tuple[TopicVersion, list[str]]:
+    # Единый порядок блокировок с активацией и принятием находок: тема → версия.
+    db.scalar(select(Topic.id).where(Topic.id == topic.id).with_for_update())
+    db.refresh(topic)
     if topic.status == "archived":
         raise ApiError(409, "topic_archived", "Тема в архиве")
     if version.state != "draft":

@@ -47,7 +47,7 @@ def _clean():
                 "TRUNCATE audit_events, user_sessions, user_roles, users, "
                 "persona_source_materials, persona_versions, personas, topic_claim_flags, "
                 "topic_versions, topics, knowledge_item_topics, knowledge_chunks, knowledge_items, "
-                "stored_files, "
+                "stored_files, notifications, monitor_findings, monitor_runs, topic_monitor_settings, "
                 "source_fetches, source_registry CASCADE"
             )
         )

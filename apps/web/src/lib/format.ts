@@ -79,6 +79,11 @@ export const ACTION_LABEL: Record<string, string> = {
   "topic.understanding_start": "запустил(а) разбор темы ИИ",
   "topic.understanding_done": "карточка понимания готова",
   "topic.understanding_apply": "перенёс(ла) пункт карточки в черновик",
+  "topic.monitoring_update": "изменил(а) настройки мониторинга",
+  "topic.monitoring_run": "запустил(а) мониторинг",
+  "topic.monitoring_done": "прогон мониторинга завершён",
+  "monitor.finding_accept": "принял(а) находку мониторинга",
+  "monitor.finding_reject": "отклонил(а) находку мониторинга",
   "knowledge.add": "добавил(а) материал",
   "knowledge.update": "изменил(а) материал",
   "knowledge.archive": "убрал(а) материал в архив",
@@ -149,3 +154,21 @@ export function fmtBytes(n: number | null | undefined) {
   if (n < 1024 * 1024) return `${Math.round(n / 1024)} КБ`;
   return `${(n / 1024 / 1024).toFixed(1)} МБ`;
 }
+
+export const FREQUENCY_LABEL: Record<string, string> = { "4h": "каждые 4 часа", daily: "ежедневно", weekly: "еженедельно" };
+
+export const RUN_STATUS_LABEL: Record<string, string> = {
+  queued: "в очереди",
+  running: "идёт",
+  done: "готово",
+  partial: "частично",
+  failed: "ошибка",
+  skipped: "пропущен",
+};
+
+export const FINDING_KIND_LABEL: Record<string, string> = {
+  new: "новое",
+  confirmation: "подтверждение",
+  conflict: "противоречие",
+  new_question: "новый вопрос",
+};

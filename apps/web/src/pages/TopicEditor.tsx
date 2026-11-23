@@ -2,17 +2,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, CopyPlus, PauseCircle, Plus, Save, Send, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, get, post, put } from "../api/client";
 import type { AuditEvent, Claim, Dossier, TopicCheck, TopicDetail, TopicVersionDetail } from "../api/types";
 import { KnowledgeList } from "../components/knowledge/Knowledge";
 import { ClaimsPanel } from "../components/topic/Claims";
 import { TopicStatusBadge } from "../components/topic/TopicsCatalog";
 import { UnderstandingPanel } from "../components/topic/Understanding";
+import { TopicMonitoringPanel } from "../components/monitoring/Monitoring";
 import { ErrorState, Field, Modal, Spinner } from "../components/ui";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
 
-type Tab = "dossier" | "claims" | "materials" | "understanding" | "versions";
+type Tab = "dossier" | "claims" | "materials" | "understanding" | "monitoring" | "versions";
+const TABS: Tab[] = ["dossier", "claims", "materials", "understanding", "monitoring", "versions"];
 
 function ListEditor({ label, hint, value, onChange, disabled }: { label: string; hint?: string; value: string[]; onChange: (v: string[]) => void; disabled: boolean }) {
   return (
@@ -156,7 +158,14 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
 export function TopicEditorPage() {
   const { id = "" } = useParams();
   const qc = useQueryClient();
-  const [tab, setTab] = useState<Tab>("dossier");
+  const [params, setParams] = useSearchParams();
+  const initialTab = params.get("tab") as Tab | null;
+  const tab: Tab = initialTab && TABS.includes(initialTab) ? initialTab : "dossier";
+  const setTab = (value: Tab) => setParams((previous) => {
+    const next = new URLSearchParams(previous);
+    next.set("tab", value);
+    return next;
+  }, { replace: true });
   const [viewId, setViewId] = useState<string | null>(null);
   const [approveOpen, setApproveOpen] = useState(false);
   const topic = useQuery({ queryKey: ["topic", id], queryFn: () => get<TopicDetail>(`/topics/${id}`) });
@@ -298,17 +307,18 @@ export function TopicEditorPage() {
         </div>
       )}
 
-      <nav className="mb-5 flex gap-1 border-b border-line" aria-label="Разделы темы">
+      <nav className="mb-5 flex gap-1 overflow-x-auto border-b border-line" aria-label="Разделы темы">
         {(
           [
             ["dossier", "Досье"],
             ["claims", `Утверждения${v ? ` · ${v.dossier.claims.length}` : ""}`],
             ["materials", "Материалы"],
             ["understanding", "Понимание ИИ"],
+            ["monitoring", "Мониторинг"],
             ["versions", "Версии и журнал"],
           ] as [Tab, string][]
         ).map(([k, label]) => (
-          <button key={k} onClick={() => setTab(k)} className={clsx("relative px-3 pb-2.5 pt-1 text-sm font-medium", tab === k ? "text-fg" : "text-muted hover:text-fg-soft")}>
+          <button key={k} onClick={() => setTab(k)} className={clsx("relative shrink-0 whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium", tab === k ? "text-fg" : "text-muted hover:text-fg-soft")}>
             {label}
             {tab === k && <span className="absolute inset-x-2 -bottom-px h-[3px] rounded-full bg-accent" />}
           </button>
@@ -358,6 +368,8 @@ export function TopicEditorPage() {
       )}
 
       {tab === "understanding" && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} editable={t.capabilities.can_edit} />}
+
+      {tab === "monitoring" && <TopicMonitoringPanel key={t.id} topic={t} />}
 
       {tab === "versions" && (
         <div className="grid gap-5 lg:grid-cols-2">

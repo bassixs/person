@@ -182,7 +182,7 @@ def add_file(
 
 def _log_fetch(
     db: Session,
-    p: Principal,
+    p: Principal | None,
     source: Source,
     purpose: str,
     *,
@@ -205,7 +205,7 @@ def _log_fetch(
         duration_ms=duration_ms,
         error=error,
         knowledge_item_id=item_id,
-        actor_id=p.user.id,
+        actor_id=p.user.id if p is not None else None,
     )
     db.add(row)
     source.last_checked_at = now
