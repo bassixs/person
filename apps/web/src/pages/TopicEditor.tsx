@@ -10,7 +10,8 @@ import { ClaimsPanel } from "../components/topic/Claims";
 import { TopicStatusBadge } from "../components/topic/TopicsCatalog";
 import { UnderstandingPanel } from "../components/topic/Understanding";
 import { TopicMonitoringPanel } from "../components/monitoring/Monitoring";
-import { ErrorState, Field, Modal, Spinner } from "../components/ui";
+import { Field, Modal } from "../components/ui";
+import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoadState";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
 import { useUnsavedChanges } from "../lib/useUnsavedChanges";
@@ -112,8 +113,8 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
   const blockers = check.data?.blockers ?? [];
   return (
     <Modal open onOpenChange={(v) => !v && onClose()} title={`Утвердить тему v${version.label}`} description="Версия станет активной и неизменной. Предыдущая активная — заменённой.">
-      {check.isLoading && <Spinner label="Проверка условий…" />}
-      {check.data && (
+      <EditorLoadState resource="условия утверждения" query={check} />
+      {check.data && !check.error && (
         <div className="space-y-3 text-sm">
           {blockers.length === 0 ? (
             <p className="flex items-center gap-2 text-success">
@@ -149,7 +150,7 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
         <button className="btn-ghost" onClick={onClose}>
           Отмена
         </button>
-        <button className="btn-primary" disabled={!check.data || blockers.length > 0 || m.isPending} onClick={() => m.mutate()}>
+        <button className="btn-primary" disabled={!check.data || !!check.error || blockers.length > 0 || m.isPending} onClick={() => m.mutate()}>
           {m.isPending ? "Утверждение…" : "Утвердить"}
         </button>
       </div>
@@ -159,6 +160,10 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
 
 export function TopicEditorPage() {
   const { id = "" } = useParams();
+  return <TopicEditor key={id} id={id} />;
+}
+
+function TopicEditor({ id }: { id: string }) {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const initialTab = params.get("tab") as Tab | null;
@@ -171,10 +176,11 @@ export function TopicEditorPage() {
   const [viewId, setViewId] = useState<string | null>(null);
   const [pendingVersion, setPendingVersion] = useState<string | null>(null);
   const [approveOpen, setApproveOpen] = useState(false);
+  const [edit, setEdit] = useState<{ base: TopicVersionDetail; dossier: Dossier } | null>(null);
   const topic = useQuery({ queryKey: ["topic", id], queryFn: () => get<TopicDetail>(`/topics/${id}`) });
-  const t = topic.data;
+  const t = editorDataUnavailable(topic.error) ? undefined : topic.data;
   const defaultVersion = t?.draft_version?.id ?? t?.active_version?.id ?? t?.versions[0]?.id ?? null;
-  const versionId = viewId && t?.versions.some((v) => v.id === viewId) ? viewId : defaultVersion;
+  const versionId = edit?.base.id ?? (viewId && t?.versions.some((v) => v.id === viewId) ? viewId : defaultVersion);
   const version = useQuery({
     queryKey: ["topic-version", id, versionId],
     queryFn: () => get<TopicVersionDetail>(`/topics/${id}/versions/${versionId}`),
@@ -185,11 +191,10 @@ export function TopicEditorPage() {
     queryFn: () => get<AuditEvent[]>(`/topics/${id}/history`),
     enabled: tab === "versions",
   });
-  const v = version.data;
+  const v = editorDataUnavailable(version.error) ? undefined : version.data;
   const editable = !!t && !!v && v.state === "draft" && t.capabilities.can_edit;
 
-  const [edit, setEdit] = useState<{ base: TopicVersionDetail; dossier: Dossier } | null>(null);
-  const currentEdit = edit && edit.base.id === v?.id ? edit : null;
+  const currentEdit = edit && edit.base.id === versionId ? edit : null;
   const draft = currentEdit?.dossier ?? v?.dossier;
   const dirty = !!currentEdit && JSON.stringify(cleanDossier(currentEdit.dossier)) !== JSON.stringify(cleanDossier(currentEdit.base.dossier));
   const blocker = useUnsavedChanges(dirty);
@@ -249,8 +254,33 @@ export function TopicEditorPage() {
   });
   const actionError = (submit.error || newVersion.error || suspend.error || archive.error) as ApiError | null;
 
-  if (topic.isLoading) return <div className="shell"><Spinner /></div>;
-  if (topic.error || !t) return <div className="shell"><ErrorState error={topic.error} onRetry={() => topic.refetch()} /></div>;
+  const leaveDialog = (
+    <UnsavedChangesDialog
+      open={blocker.state === "blocked" || pendingVersion !== null}
+      description="Сохраните изменения досье перед переходом или продолжите редактирование."
+      saving={save.isPending}
+      error={save.error?.message}
+      onStay={stay}
+      onDiscard={() => {
+        setEdit(null);
+        continueTransition();
+      }}
+      onSave={editable ? () => {
+        if (dirty && draft) save.mutate(draft, { onSuccess: continueTransition });
+        else continueTransition();
+      } : undefined}
+    />
+  );
+  const topicState = <EditorLoadState resource="карточку темы" query={topic} empty={t ? undefined : "Карточка темы недоступна"} />;
+  if (!t) {
+    return (
+      <div className="space-y-4">
+        <Link to="/context/topics" className="btn-secondary">Все темы</Link>
+        {topicState}
+        {leaveDialog}
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -323,6 +353,7 @@ export function TopicEditorPage() {
           )}
         </div>
       </div>
+      {topic.error && <div className="mb-4">{topicState}</div>}
       {actionError && (
         <div className="mb-4 rounded-ui border border-danger/40 bg-danger/5 p-3 text-sm text-danger" role="alert">
           {actionError.message}
@@ -354,7 +385,9 @@ export function TopicEditorPage() {
         ))}
       </nav>
 
-      {version.isLoading && <Spinner />}
+      {(tab === "dossier" || tab === "claims") && (
+        <EditorLoadState resource="версию досье" query={version} empty={v ? undefined : "Версия досье отсутствует"} />
+      )}
       {v && !editable && (tab === "dossier" || tab === "claims") && (
         <p className="mb-4 text-sm text-muted">
           {v.state === "draft" ? "Только просмотр." : `Версия v${v.label} ${VERSION_STATE_LABEL[v.state] ?? v.state} и неизменна.`}
@@ -420,9 +453,9 @@ export function TopicEditorPage() {
           </div>
           <div className="panel p-5">
             <h3 className="mb-3 text-base font-semibold text-fg">Журнал</h3>
-            {history.isLoading && <Spinner />}
+            <EditorLoadState resource="журнал темы" query={history} empty={history.data?.length ? undefined : "Записей пока нет"} />
             <ul className="space-y-2 text-sm">
-              {history.data?.map((e) => (
+              {!editorDataUnavailable(history.error) && history.data?.map((e) => (
                 <li key={e.id} className="border-b border-line pb-2 last:border-0">
                   <span className="text-fg">{e.actor?.display_name ?? "система"}</span> <span className="text-muted">{ACTION_LABEL[e.action] ?? e.action}</span>
                   {e.entity_version && <span className="font-mono text-xs text-muted"> v{e.entity_version}</span>}
@@ -435,21 +468,7 @@ export function TopicEditorPage() {
         </div>
       )}
 
-      <UnsavedChangesDialog
-        open={blocker.state === "blocked" || pendingVersion !== null}
-        description="Сохраните изменения досье перед переходом или продолжите редактирование."
-        saving={save.isPending}
-        error={save.error?.message}
-        onStay={stay}
-        onDiscard={() => {
-          setEdit(null);
-          continueTransition();
-        }}
-        onSave={() => {
-          if (dirty && draft) save.mutate(draft, { onSuccess: continueTransition });
-          else continueTransition();
-        }}
-      />
+      {leaveDialog}
       {approveOpen && v && <ApproveDialog topic={t} version={v} onClose={() => setApproveOpen(false)} />}
     </div>
   );

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
+import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoadState";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { useUnsavedChanges } from "../lib/useUnsavedChanges";
 import { ApiError, get, post, put } from "../api/client";
@@ -35,7 +36,7 @@ import { FieldEditor } from "../components/passport/FieldEditor";
 import { InterviewTab, ProposalsTab } from "../components/persona/AiWork";
 import { LabStatusBlock, LabTab, useLab } from "../components/persona/Lab";
 import { FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
-import { ErrorState, Modal, PersonaAvatar, Spinner, StatusBadge } from "../components/ui";
+import { Modal, PersonaAvatar, StatusBadge } from "../components/ui";
 import { sectionStats } from "../lib/passport";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
 
@@ -140,9 +141,8 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
   const blockers = check.data?.blockers ?? [];
   return (
     <Modal open={open} onOpenChange={onOpenChange} title={`Активация версии ${version.label}`} description="Решение принимает сервер: критические проблемы и отсутствие актуальных проверок блокируют активацию." wide>
-      {check.isLoading && <Spinner label="Проверяем условия…" />}
-      {check.error && <ErrorState error={check.error} />}
-      {check.data && (
+      <EditorLoadState resource="условия активации" query={check} />
+      {check.data && !check.error && (
         <div className="space-y-4">
           <div className="font-mono text-xs text-muted">content_hash {check.data.content_hash.slice(0, 16)}…</div>
           {blockers.length > 0 ? (
@@ -178,14 +178,17 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
 }
 
 export function PersonaEditorPage() {
-  useAmbient("low");
   const { id = "" } = useParams();
+  return <PersonaEditor key={id} id={id} />;
+}
+
+function PersonaEditor({ id }: { id: string }) {
+  useAmbient("low");
   const qc = useQueryClient();
   const [tab, setTab] = useState<Tab>("passport");
   const [section, setSection] = useState("legend");
   const [versionId, setVersionId] = useState<string | null>(null);
-  const [local, setLocal] = useState<Passport | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [edit, setEdit] = useState<{ versionId: string; revision: number; passport: Passport } | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<string | null>(null);
@@ -195,7 +198,7 @@ export function PersonaEditorPage() {
 
   const persona = useQuery({ queryKey: ["persona", id], queryFn: () => get<PersonaDetail>(`/personas/${id}`) });
   const schema = useQuery({ queryKey: ["passport-schema"], queryFn: () => get<PassportSchema>("/personas/schema"), staleTime: Infinity });
-  const vid = versionId ?? persona.data?.draft_version?.id ?? persona.data?.active_version?.id ?? persona.data?.versions.at(-1)?.id;
+  const vid = versionId ?? edit?.versionId ?? persona.data?.draft_version?.id ?? persona.data?.active_version?.id ?? persona.data?.versions.at(-1)?.id;
   const version = useQuery({
     queryKey: ["persona-version", vid],
     queryFn: () => get<VersionDetail>(`/personas/${id}/versions/${vid}`),
@@ -207,21 +210,19 @@ export function PersonaEditorPage() {
     enabled: tab === "versions",
   });
 
-  // Загружаем серверную версию в локальное состояние, только если нет несохранённых правок.
-  useEffect(() => {
-    if (version.data && !dirty) setLocal(version.data.passport);
-  }, [version.data]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const v = version.data;
-  const p = persona.data;
-  const readOnly = fieldApplying || !p?.capabilities.can_edit || v?.state !== "draft";
+  const v = editorDataUnavailable(version.error) ? undefined : version.data;
+  const p = editorDataUnavailable(persona.error) ? undefined : persona.data;
+  const currentEdit = edit?.versionId === vid ? edit : null;
+  const dirty = !!currentEdit;
+  const local = v ? currentEdit?.passport ?? v.passport : null;
+  const readOnly = fieldApplying || !schema.data?.sections.length || editorDataUnavailable(schema.error)
+    || !p?.capabilities.can_edit || v?.state !== "draft";
 
   const save = useMutation({
-    mutationFn: () => put<VersionDetail>(`/personas/${id}/versions/${v!.id}`, { passport: local, expected_revision: v!.revision }),
+    mutationFn: () => put<VersionDetail>(`/personas/${id}/versions/${v!.id}`, { passport: local, expected_revision: currentEdit?.revision ?? v!.revision }),
     onSuccess: (data) => {
       qc.setQueryData(["persona-version", data.id], data);
-      setLocal(data.passport);
-      setDirty(false);
+      setEdit(null);
       setSaveError(null);
       setSavedAt(data.updated_at);
       qc.invalidateQueries({ queryKey: ["persona", id] });
@@ -278,8 +279,7 @@ export function PersonaEditorPage() {
       await post<DecisionOut>(`/personas/${id}/proposals/${proposalId}/accept`, { expected_revision: current.revision });
       const updated = await get<VersionDetail>(`/personas/${id}/versions/${v.id}`);
       qc.setQueryData(["persona-version", updated.id], updated);
-      setLocal(updated.passport);
-      setDirty(false);
+      setEdit(null);
       setSavedAt(updated.updated_at);
       for (const key of [["persona", id], ["proposals", id], ["personas"], ["persona-history", id]]) qc.invalidateQueries({ queryKey: key });
     } catch (e) {
@@ -310,36 +310,43 @@ export function PersonaEditorPage() {
   const secIssues = useMemo(() => issuesBySection(latest(validations.data)), [validations.data]);
   const checkBusy = ["queued", "running"].includes(latest(validations.data)?.status ?? "");
 
-  if (persona.isLoading || schema.isLoading)
+  const leaveDialog = (
+    <UnsavedChangesDialog
+      open={blocker.state === "blocked"}
+      description="Если уйти со страницы, изменения паспорта будут потеряны."
+      onStay={() => blocker.reset?.()}
+      onDiscard={() => blocker.proceed?.()}
+    />
+  );
+  const sch = editorDataUnavailable(schema.error) ? undefined : schema.data;
+  const personaState = <EditorLoadState resource="карточку личности" query={persona} empty={p ? undefined : "Карточка личности недоступна"} />;
+  const schemaState = <EditorLoadState resource="схему паспорта" query={schema} empty={sch?.sections.length ? undefined : "Схема паспорта отсутствует"} />;
+  if (!p || !sch?.sections.length) {
     return (
-      <div className="shell">
-        <Spinner />
+      <div className="shell space-y-4">
+        <Link to="/personas" className="btn-secondary">К каталогу</Link>
+        {personaState}
+        {p && schemaState}
+        {leaveDialog}
       </div>
     );
-  if (persona.error)
-    return (
-      <div className="shell">
-        <ErrorState error={persona.error} onRetry={() => persona.refetch()} />
-      </div>
-    );
-  if (!p || !schema.data) return null;
+  }
 
-  const sch = schema.data;
   const sec = sch.sections.find((s) => s.key === section) ?? sch.sections[0];
   const legend = p.source_materials.find((m) => m.kind === "original_legend")?.content;
 
   const updateField = (fkey: string, f: PassportField) => {
-    if (!local) return;
-    setLocal({
+    if (!local || !v) return;
+    const passport = {
       ...local,
       sections: { ...local.sections, [sec.key]: { ...local.sections[sec.key], fields: { ...local.sections[sec.key].fields, [fkey]: f } } },
-    });
-    setDirty(true);
+    };
+    setEdit({ versionId: v.id, revision: currentEdit?.revision ?? v.revision, passport });
   };
   const updateNarrative = (text: string) => {
-    if (!local) return;
-    setLocal({ ...local, sections: { ...local.sections, [sec.key]: { ...local.sections[sec.key], narrative: text } } });
-    setDirty(true);
+    if (!local || !v) return;
+    const passport = { ...local, sections: { ...local.sections, [sec.key]: { ...local.sections[sec.key], narrative: text } } };
+    setEdit({ versionId: v.id, revision: currentEdit?.revision ?? v.revision, passport });
   };
 
   const SectionNav = (
@@ -400,7 +407,10 @@ export function PersonaEditorPage() {
                 value={vid}
                 onChange={(e) => {
                   if (dirty && !window.confirm("Есть несохранённые правки. Переключить версию и потерять их?")) return;
-                  setDirty(false);
+                  setEdit(null);
+                  setConflict(null);
+                  setSaveError(null);
+                  setSavedAt(null);
                   setVersionId(e.target.value);
                 }}
                 aria-label="Версия"
@@ -462,16 +472,25 @@ export function PersonaEditorPage() {
         </div>
       </div>
 
+      {(persona.error || schema.error) && (
+        <div className="mb-4 space-y-2">
+          {persona.error && personaState}
+          {schema.error && schemaState}
+        </div>
+      )}
       {conflict && (
         <div className="mb-4 flex flex-wrap items-center gap-3 rounded-ui border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-fg-soft" role="alert">
           <AlertTriangle className="h-4 w-4 text-warning" />
           <span className="flex-1">{conflict}</span>
           <button
             className="btn-secondary btn-sm"
-            onClick={() => {
-              setConflict(null);
-              setDirty(false);
-              version.refetch();
+            disabled={version.isFetching}
+            onClick={async () => {
+              const result = await version.refetch();
+              if (result.isSuccess && result.data?.id === vid) {
+                setEdit((current) => current === edit ? null : current);
+                setConflict(null);
+              }
             }}
           >
             Загрузить актуальную версию
@@ -534,9 +553,8 @@ export function PersonaEditorPage() {
           </aside>
 
           <section aria-labelledby="sec-title" className="min-w-0 space-y-4">
-            {!local || version.isLoading ? (
-              <Spinner />
-            ) : (
+            <EditorLoadState resource="версию паспорта" query={version} empty={local ? undefined : "Версия паспорта отсутствует"} />
+            {local && (
               <>
                 <div>
                   <h2 id="sec-title" className="text-lg font-semibold text-fg">
@@ -603,7 +621,12 @@ export function PersonaEditorPage() {
       )}
 
       {tab === "interview" && <InterviewTab persona={p} sch={sch} onProposals={() => setTab("proposals")} />}
-      {tab === "proposals" && <ProposalsTab persona={p} sch={sch} version={v} dirty={dirty} />}
+      {tab === "proposals" && (
+        <>
+          <EditorLoadState resource="версию паспорта" query={version} empty={v ? undefined : "Версия паспорта отсутствует"} />
+          <ProposalsTab persona={p} sch={sch} version={v} dirty={dirty} />
+        </>
+      )}
       {tab === "tests" && <LabTab persona={p} dirty={dirty} />}
       {tab === "versions" && (
         <div className="grid gap-5 lg:grid-cols-2">
@@ -649,10 +672,9 @@ export function PersonaEditorPage() {
             <h2 className="mb-3 flex items-center gap-2 font-semibold text-fg">
               <History className="h-4 w-4 text-muted" /> Журнал
             </h2>
-            {history.isLoading && <Spinner />}
-            {history.error && <ErrorState error={history.error} />}
+            <EditorLoadState resource="журнал паспорта" query={history} empty={history.data?.length ? undefined : "Записей пока нет"} />
             <ul className="divide-y divide-line text-sm">
-              {history.data?.map((e) => (
+              {!editorDataUnavailable(history.error) && history.data?.map((e) => (
                 <li key={e.id} className="py-2.5">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <span className="font-medium text-fg-soft">{e.actor?.display_name ?? "Система"}</span>
@@ -703,12 +725,7 @@ export function PersonaEditorPage() {
 
       {v && activateOpen && <ActivationDialog persona={p} version={v} open={activateOpen} onOpenChange={setActivateOpen} />}
 
-      <UnsavedChangesDialog
-        open={blocker.state === "blocked"}
-        description="Если уйти со страницы, изменения паспорта будут потеряны."
-        onStay={() => blocker.reset?.()}
-        onDiscard={() => blocker.proceed?.()}
-      />
+      {leaveDialog}
     </div>
   );
 }
