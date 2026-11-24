@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import type { ActivationCheck } from "../src/api/types";
+
 const email = process.env.E2E_EMAIL;
 const password = process.env.E2E_PASSWORD;
 
@@ -34,8 +36,20 @@ test("редактор: вход → создать личность → сох�
   await expect(page.getByLabel("Развёрнутое описание раздела")).toHaveValue("Нарратив, сохранённый e2e-тестом.");
   await expect(page.getByText(/rev 2/)).toBeVisible();
 
-  // Активация заблокирована сервером без проверок
-  await page.getByRole("button", { name: "Активировать" }).click();
-  await expect(page.getByText(/Нет актуальной полной проверки согласованности/)).toBeVisible();
-  await expect(page.getByRole("dialog").getByRole("button", { name: "Активировать" })).toBeDisabled();
+  const personaPath = new URL(page.url()).pathname;
+  const checkResponse = page.waitForResponse((r) =>
+    new URL(r.url()).pathname === `/api/v1${personaPath}/activation-check` && r.request().method() === "GET"
+  );
+  await page.getByRole("button", { name: "Активировать", exact: true }).click();
+  const response = await checkResponse;
+  expect(response.status()).toBe(200);
+  const check: ActivationCheck = await response.json();
+  expect(check.can_activate_by_role).toBe(true);
+  const dialogActivation = page.getByRole("dialog");
+  for (const code of ["validation_missing", "lab_missing"]) {
+    const blocker = check.blockers.find((item) => item.code === code);
+    expect(blocker?.message).toBeTruthy();
+    await expect(dialogActivation.getByRole("listitem").filter({ hasText: blocker!.message })).toBeVisible();
+  }
+  await expect(dialogActivation.getByRole("button", { name: "Активировать", exact: true })).toBeDisabled();
 });
