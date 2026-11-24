@@ -233,6 +233,7 @@ def new_draft_from_latest(
 
 
 def archive(db: Session, p: Principal, persona: Persona, request: Request | None = None) -> None:
+    db.refresh(persona, with_for_update={"of": Persona})
     if persona.status == "archived":
         return
     persona.status_before_archive = persona.status
@@ -321,7 +322,20 @@ def activate(
     """Черновик → активная версия. Барьер пересчитывается внутри транзакции под блокировкой."""
     from app.activation import activation_blockers  # локально: activation импортирует модели
 
-    db.scalar(select(Persona.id).where(Persona.id == persona.id).with_for_update())
+    # Reload under the same row lock used by archive; the route may have read stale state.
+    db.refresh(persona, with_for_update={"of": Persona})
+    if persona.status == "archived":
+        raise ApiError(
+            409,
+            "activation_blocked",
+            "Активация заблокирована: устраните блокирующие условия",
+            [
+                {
+                    "code": "persona_archived",
+                    "message": "Личность в архиве: сначала верните её из архива",
+                }
+            ],
+        )
     db.scalar(select(PersonaVersion.id).where(PersonaVersion.id == version.id).with_for_update())
     db.refresh(version)
     blockers = activation_blockers(db, version)
