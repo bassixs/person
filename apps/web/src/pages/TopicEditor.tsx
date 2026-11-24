@@ -11,6 +11,8 @@ import { TopicStatusBadge } from "../components/topic/TopicsCatalog";
 import { UnderstandingPanel } from "../components/topic/Understanding";
 import { TopicMonitoringPanel } from "../components/monitoring/Monitoring";
 import { Field, Modal } from "../components/ui";
+import { AccessDenied } from "../components/AccessDenied";
+import { useAuth } from "../lib/auth";
 import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoadState";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
@@ -165,6 +167,16 @@ export function TopicEditorPage() {
 
 function TopicEditor({ id }: { id: string }) {
   const qc = useQueryClient();
+  const { can } = useAuth();
+  const readAll = can("topic.read_all");
+  const allowedTabs: Record<Tab, boolean> = {
+    dossier: true,
+    claims: true,
+    materials: can("knowledge.read"),
+    understanding: readAll,
+    monitoring: readAll && can("monitor.read"),
+    versions: readAll,
+  };
   const [params, setParams] = useSearchParams();
   const initialTab = params.get("tab") as Tab | null;
   const tab: Tab = initialTab && TABS.includes(initialTab) ? initialTab : "dossier";
@@ -184,12 +196,12 @@ function TopicEditor({ id }: { id: string }) {
   const version = useQuery({
     queryKey: ["topic-version", id, versionId],
     queryFn: () => get<TopicVersionDetail>(`/topics/${id}/versions/${versionId}`),
-    enabled: !!versionId,
+    enabled: !!versionId && allowedTabs[tab],
   });
   const history = useQuery({
     queryKey: ["topic-history", id],
     queryFn: () => get<AuditEvent[]>(`/topics/${id}/history`),
-    enabled: tab === "versions",
+    enabled: tab === "versions" && allowedTabs.versions,
   });
   const v = editorDataUnavailable(version.error) ? undefined : version.data;
   const editable = !!t && !!v && v.state === "draft" && t.capabilities.can_edit;
@@ -377,7 +389,7 @@ function TopicEditor({ id }: { id: string }) {
             ["monitoring", "Мониторинг"],
             ["versions", "Версии и журнал"],
           ] as [Tab, string][]
-        ).map(([k, label]) => (
+        ).filter(([key]) => allowedTabs[key]).map(([k, label]) => (
           <button key={k} onClick={() => setTab(k)} className={clsx("relative shrink-0 whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium", tab === k ? "text-fg" : "text-muted hover:text-fg-soft")}>
             {label}
             {tab === k && <span className="absolute inset-x-2 -bottom-px h-[3px] rounded-full bg-accent" />}
@@ -422,18 +434,20 @@ function TopicEditor({ id }: { id: string }) {
       )}
       {v && tab === "claims" && editable && dirty && <p className="mt-3 text-sm text-warning">Сначала сохраните изменения досье.</p>}
 
-      {tab === "materials" && (
+      {!allowedTabs[tab] && <AccessDenied />}
+
+      {tab === "materials" && allowedTabs.materials && (
         <div>
           <p className="mb-4 text-sm text-muted">Документы и ссылки по теме. Материал — не факт: подтверждённые утверждения вносятся во вкладке «Утверждения».</p>
           <KnowledgeList topicId={t.id} />
         </div>
       )}
 
-      {tab === "understanding" && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} editable={t.capabilities.can_edit} />}
+      {tab === "understanding" && allowedTabs.understanding && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} editable={t.capabilities.can_edit} />}
 
-      {tab === "monitoring" && <TopicMonitoringPanel key={t.id} topic={t} />}
+      {tab === "monitoring" && allowedTabs.monitoring && <TopicMonitoringPanel key={t.id} topic={t} />}
 
-      {tab === "versions" && (
+      {tab === "versions" && allowedTabs.versions && (
         <div className="grid gap-5 lg:grid-cols-2">
           <div className="panel p-5">
             <h3 className="mb-3 text-base font-semibold text-fg">Версии</h3>

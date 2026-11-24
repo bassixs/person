@@ -1,3 +1,5 @@
+import { AccessDenied } from "../components/AccessDenied";
+import { canReadPersonas } from "../lib/permissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, ArchiveRestore, LayoutGrid, List, Plus, Search, Sparkles, Users } from "lucide-react";
@@ -182,8 +184,11 @@ export function PersonasPage() {
   const [params, setParams] = useSearchParams();
   const [q, setQ] = useState(params.get("q") ?? "");
   const dq = useDebounced(q);
+  const readAll = can("persona.read_all");
+  const readPersonas = canReadPersonas(can);
   const scope = (params.get("scope") as Scope) || "catalog";
-  const statusFilter = params.getAll("status") as PersonaStatus[];
+  const allowed = readPersonas && (readAll || scope === "catalog");
+  const statusFilter = readAll ? params.getAll("status") as PersonaStatus[] : [];
   const sort = params.get("sort") ?? "updated_desc";
   const [view, setView] = useState<"cards" | "table">(readView);
   const [createOpen, setCreateOpen] = useState(params.get("new") === "1" && can("persona.create"));
@@ -206,6 +211,7 @@ export function PersonasPage() {
   const list = useQuery({
     queryKey: ["personas", "list", dq, scope, statusFilter.join(","), sort],
     queryFn: () => get<Page<PersonaListItem>>("/personas", { q: dq, status: effectiveStatus, sort, page_size: 200 }),
+    enabled: allowed,
     placeholderData: (prev) => prev,
   });
 
@@ -227,6 +233,8 @@ export function PersonasPage() {
     }
   };
 
+  if (!allowed) return <div className="shell"><AccessDenied /></div>;
+
   const items = list.data?.items ?? [];
 
   return (
@@ -245,7 +253,7 @@ export function PersonasPage() {
       />
 
       <nav className="mb-5 flex gap-1 border-b border-line" aria-label="Подразделы личностей">
-        {SCOPES.map((s) => (
+        {SCOPES.filter((s) => readAll || s.key === "catalog").map((s) => (
           <button
             key={s.key}
             onClick={() => setParam("scope", s.key === "catalog" ? null : s.key)}
@@ -263,7 +271,7 @@ export function PersonasPage() {
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" aria-hidden />
           <input className="input pl-9" placeholder="Имя или контекст…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Поиск по каталогу" />
         </div>
-        {scope === "catalog" && (
+        {readAll && scope === "catalog" && (
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="Фильтр по статусу">
             {FILTERABLE.map((s) => (
               <button

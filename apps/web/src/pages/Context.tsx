@@ -1,4 +1,7 @@
 import { Navigate, Route, Routes } from "react-router-dom";
+import { AccessDenied } from "../components/AccessDenied";
+import { useAuth } from "../lib/auth";
+import { canReadTopics } from "../lib/permissions";
 import { useAmbient } from "../components/Ambient";
 import { KnowledgeList } from "../components/knowledge/Knowledge";
 import { MonitoringOverviewPage } from "../components/monitoring/Monitoring";
@@ -9,6 +12,15 @@ import { TopicEditorPage } from "./TopicEditor";
 
 export function ContextPage() {
   useAmbient("low");
+  const { can } = useAuth();
+  const readTopics = canReadTopics(can);
+  const sections = [
+    { path: "topics", label: "Темы", allowed: readTopics, element: <TopicsCatalog /> },
+    { path: "knowledge", label: "База знаний", allowed: can("knowledge.read"), element: <KnowledgeList /> },
+    { path: "sources", label: "Источники", allowed: can("source.read"), element: <SourcesRegistry /> },
+    { path: "monitoring", label: "Мониторинг", allowed: can("monitor.read"), element: <MonitoringOverviewPage /> },
+  ];
+  const available = sections.filter((section) => section.allowed);
   return (
     <div className="shell">
       <PageHeader
@@ -16,21 +28,15 @@ export function ContextPage() {
         title="Контекст"
         description="Три слоя знаний: глобальная база, досье тем и материалы заданий. Понимание ИИ не равно проверке достоверности."
       />
-      <LocalTabs
-        items={[
-          { to: "/context/topics", label: "Темы" },
-          { to: "/context/knowledge", label: "База знаний" },
-          { to: "/context/sources", label: "Источники" },
-          { to: "/context/monitoring", label: "Мониторинг" },
-        ]}
-      />
+      {available.length > 0 && (
+        <LocalTabs items={available.map(({ path, label }) => ({ to: '/context/' + path, label }))} />
+      )}
       <Routes>
-        <Route index element={<Navigate to="topics" replace />} />
-        <Route path="topics" element={<TopicsCatalog />} />
-        <Route path="topics/:id" element={<TopicEditorPage />} />
-        <Route path="knowledge" element={<KnowledgeList />} />
-        <Route path="sources" element={<SourcesRegistry />} />
-        <Route path="monitoring" element={<MonitoringOverviewPage />} />
+        <Route index element={available[0] ? <Navigate to={available[0].path} replace /> : <AccessDenied />} />
+        <Route path="topics/:id" element={readTopics ? <TopicEditorPage /> : <AccessDenied />} />
+        {sections.map(({ path, allowed, element }) => (
+          <Route key={path} path={path} element={allowed ? element : <AccessDenied />} />
+        ))}
       </Routes>
     </div>
   );

@@ -13,9 +13,10 @@ import { fieldMeta } from "./AiWork";
 
 const busy = (r?: ValidationRun) => r?.status === "queued" || r?.status === "running";
 
-export function useValidations(personaId: string) {
+export function useValidations(personaId: string, enabled = true) {
   return useQuery({
     queryKey: ["validations", personaId],
+    enabled,
     queryFn: () => get<ValidationRun[]>(`/personas/${personaId}/validations`),
     refetchInterval: (q) => ((q.state.data ?? []).some(busy) ? 3000 : false),
   });

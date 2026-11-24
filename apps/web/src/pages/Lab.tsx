@@ -36,7 +36,7 @@ export function LabPage() {
         <Route
           path="persona-tests"
           element={
-            <EmptyState icon={<FlaskConical className="h-8 w-8" />} title="Тесты персон — итерация 2">
+            <EmptyState icon={<FlaskConical className="h-8 w-8" />} title="Тесты доступны в карточке персоны">
               Шесть групп испытаний с результатом pass / warning / critical, привязанным к content_hash версии.
               Critical блокирует активацию на сервере.
             </EmptyState>
@@ -52,7 +52,7 @@ export function LabPage() {
                     <Cpu className="h-4 w-4 text-muted" />
                     <span className="font-mono text-sm text-fg">{id}</span>
                     <span className="text-sm text-muted">{desc}</span>
-                    <span className="ml-auto chip border-line text-[11px] text-muted">не реализован</span>
+                    <span className="ml-auto chip border-line text-[11px] text-muted">реестр в разработке</span>
                   </div>
                 ))}
               </div>

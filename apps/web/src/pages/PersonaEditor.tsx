@@ -17,6 +17,9 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
+import { AccessDenied } from "../components/AccessDenied";
+import { canReadPersonas } from "../lib/permissions";
+import { useAuth } from "../lib/auth";
 import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoadState";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { useUnsavedChanges } from "../lib/useUnsavedChanges";
@@ -138,7 +141,10 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
       onOpenChange(false);
     },
   });
-  const blockers = check.data?.blockers ?? [];
+  const rejected = act.error instanceof ApiError && act.error.code === "activation_blocked" && Array.isArray(act.error.details)
+    ? act.error.details as ActivationCheck["blockers"]
+    : null;
+  const blockers = rejected ?? check.data?.blockers ?? [];
   return (
     <Modal open={open} onOpenChange={onOpenChange} title={`Активация версии ${version.label}`} description="Решение принимает сервер: критические проблемы и отсутствие актуальных проверок блокируют активацию." wide>
       <EditorLoadState resource="условия активации" query={check} />
@@ -162,7 +168,7 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
           <p className="text-xs text-muted">
             После активации версия станет неизменной; следующий цикл правок пойдёт в новый черновик.
           </p>
-          {act.error && <p className="text-sm text-danger">{(act.error as ApiError).message}</p>}
+          {act.error && !rejected?.length && <p className="text-sm text-danger">{(act.error as ApiError).message}</p>}
           <div className="flex justify-end gap-2">
             <button className="btn-ghost" onClick={() => onOpenChange(false)}>
               Закрыть
@@ -179,11 +185,14 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
 
 export function PersonaEditorPage() {
   const { id = "" } = useParams();
-  return <PersonaEditor key={id} id={id} />;
+  const { can } = useAuth();
+  return canReadPersonas(can) ? <PersonaEditor key={id} id={id} /> : <div className="shell"><AccessDenied /></div>;
 }
 
 function PersonaEditor({ id }: { id: string }) {
   useAmbient("low");
+  const { can } = useAuth();
+  const readAll = can("persona.read_all");
   const qc = useQueryClient();
   const [tab, setTab] = useState<Tab>("passport");
   const [section, setSection] = useState("legend");
@@ -207,7 +216,7 @@ function PersonaEditor({ id }: { id: string }) {
   const history = useQuery({
     queryKey: ["persona-history", id],
     queryFn: () => get<AuditEvent[]>(`/personas/${id}/history`),
-    enabled: tab === "versions",
+    enabled: tab === "versions" && readAll,
   });
 
   const v = editorDataUnavailable(version.error) ? undefined : version.data;
@@ -245,7 +254,7 @@ function PersonaEditor({ id }: { id: string }) {
     },
   });
 
-  const validations = useValidations(id);
+  const validations = useValidations(id, readAll);
   const submit = useMutation({
     mutationFn: () => post<PersonaDetail>(`/personas/${id}/submit`, { version_id: v!.id }),
     onSuccess: () => {
@@ -445,25 +454,25 @@ function PersonaEditor({ id }: { id: string }) {
               <GitBranchPlus className="h-4 w-4" /> Новая версия
             </button>
           )}
-          <button
+          {p.capabilities.can_edit && <button
             className="btn-secondary"
             disabled={!p.ai_configured || readOnly || dirty || startCheck.isPending || checkBusy}
             onClick={() => startCheck.mutate("check")}
             title={!p.ai_configured ? "ИИ не подключён" : dirty ? "Сначала сохраните правки" : "Проверить весь паспорт на противоречия (в фоне)"}
           >
             <ShieldCheck className="h-4 w-4" /> {checkBusy ? "Проверка идёт…" : "Проверить"}
-          </button>
-          <button className="btn-secondary" onClick={() => setTab("tests")}>
+          </button>}
+          {readAll && <button className="btn-secondary" onClick={() => setTab("tests")}>
             <FlaskConical className="h-4 w-4" /> Лаборатория
-          </button>
-          <button
+          </button>}
+          {p.capabilities.can_edit && <button
             className="btn-secondary"
             disabled={readOnly || dirty || submit.isPending || p.status === "pending_approval"}
             onClick={() => submit.mutate()}
             title={p.status === "pending_approval" ? "Уже на согласовании" : "Нужна актуальная проверка целостности без critical"}
           >
             <Send className="h-4 w-4" /> {p.status === "pending_approval" ? "На согласовании" : "На согласование"}
-          </button>
+          </button>}
           {p.capabilities.can_activate && v?.state === "draft" && (
             <button className="btn-secondary" onClick={() => setActivateOpen(true)} disabled={dirty} title={dirty ? "Сначала сохраните правки" : undefined}>
               <CheckCircle2 className="h-4 w-4" /> Активировать
@@ -513,7 +522,7 @@ function PersonaEditor({ id }: { id: string }) {
 
       {/* Вкладки рабочей карточки */}
       <div className="mb-5 flex items-center gap-1 overflow-x-auto overflow-y-hidden border-b border-line" role="tablist">
-        {TABS.map((t) => (
+        {TABS.filter((t) => readAll || t.key === "passport").map((t) => (
           <button
             key={t.key}
             role="tab"
@@ -536,16 +545,16 @@ function PersonaEditor({ id }: { id: string }) {
             <PanelLeft className="h-4 w-4 shrink-0" />
             <span className="truncate">{sec.title}</span>
           </button>
-          <button className="btn-secondary shrink-0" onClick={() => setDrawer("ai")} aria-label="ИИ-ассистент">
+          {readAll && <button className="btn-secondary shrink-0" onClick={() => setDrawer("ai")} aria-label="ИИ-ассистент">
             <PanelRight className="h-4 w-4" />
             <span className="hidden sm:inline">ИИ-ассистент</span>
             <span className="sm:hidden">ИИ</span>
-          </button>
+          </button>}
         </div>
       )}
 
       {tab === "passport" && (
-        <div className="grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[250px_minmax(0,1fr)_320px]">
+        <div className={clsx("grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)]", readAll && "xl:grid-cols-[250px_minmax(0,1fr)_320px]")}>
           <aside className="hidden lg:block">
             <div className="sticky" style={{ top: "calc(var(--nav-height) + 20px)" }}>
               {SectionNav}
@@ -595,7 +604,7 @@ function PersonaEditor({ id }: { id: string }) {
             )}
           </section>
 
-          <aside className="hidden xl:block">
+          {readAll && <aside className="hidden xl:block">
             <div className="sticky" style={{ top: "calc(var(--nav-height) + 20px)" }}>
               <AiPanel
                 p={p}
@@ -616,19 +625,19 @@ function PersonaEditor({ id }: { id: string }) {
                 />
               </AiPanel>
             </div>
-          </aside>
+          </aside>}
         </div>
       )}
 
-      {tab === "interview" && <InterviewTab persona={p} sch={sch} onProposals={() => setTab("proposals")} />}
-      {tab === "proposals" && (
+      {readAll && tab === "interview" && <InterviewTab persona={p} sch={sch} onProposals={() => setTab("proposals")} />}
+      {readAll && tab === "proposals" && (
         <>
           <EditorLoadState resource="версию паспорта" query={version} empty={v ? undefined : "Версия паспорта отсутствует"} />
           <ProposalsTab persona={p} sch={sch} version={v} dirty={dirty} />
         </>
       )}
-      {tab === "tests" && <LabTab persona={p} dirty={dirty} />}
-      {tab === "versions" && (
+      {readAll && tab === "tests" && <LabTab persona={p} dirty={dirty} />}
+      {readAll && tab === "versions" && (
         <div className="grid gap-5 lg:grid-cols-2">
           <section className="panel p-5">
             <h2 className="mb-3 flex items-center gap-2 font-semibold text-fg">
@@ -694,7 +703,7 @@ function PersonaEditor({ id }: { id: string }) {
 
       {/* Drawer для узких экранов */}
       <Modal open={drawer !== null} onOpenChange={(o) => !o && setDrawer(null)} title={drawer === "nav" ? "Разделы паспорта" : "ИИ-ассистент"}>
-        {drawer === "nav" ? SectionNav : <AiPanel
+        {drawer === "nav" ? SectionNav : readAll && <AiPanel
                 p={p}
                 sectionTitle={sec.title}
                 legend={legend}

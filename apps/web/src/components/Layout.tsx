@@ -8,6 +8,7 @@ import { IS_DEMO, get, post } from "../api/client";
 import type { NotificationOut } from "../api/types";
 import { DemoBanner } from "../demo/DemoUi";
 import { useAuth } from "../lib/auth";
+import { canReadPersonas, canReadTopics } from "../lib/permissions";
 import { fmtDateTime, ROLE_LABEL } from "../lib/format";
 import { Ambient } from "./Ambient";
 import { Wordmark } from "./Logo";
@@ -168,6 +169,9 @@ function UserMenu() {
 export function TopNav() {
   const [open, setOpen] = useState(false);
   const loc = useLocation();
+  const { can } = useAuth();
+  const readPersonas = canReadPersonas(can);
+  const navItems = NAV.filter(({ to }) => to === "/personas" ? readPersonas : to === "/context" ? canReadTopics(can) : true);
   return (
     <header className="fixed inset-x-2 top-2 z-40 sm:inset-x-3 sm:top-3">
       <div
@@ -178,7 +182,7 @@ export function TopNav() {
           <Wordmark />
         </Link>
         <nav className="mx-auto hidden items-center gap-1 md:flex" aria-label="Основная навигация">
-          {NAV.map((n) => (
+          {navItems.map((n) => (
             <NavLink
               key={n.to}
               to={n.to}
@@ -194,9 +198,7 @@ export function TopNav() {
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-1.5 md:ml-0">
-          <div className="hidden lg:block">
-            <GlobalSearch />
-          </div>
+          {readPersonas && <div className="hidden lg:block"><GlobalSearch /></div>}
           <Notifications />
           <UserMenu />
           <button
@@ -212,10 +214,8 @@ export function TopNav() {
       {open && (
         <div className="mt-2 rounded-[20px] border border-line bg-canvas/95 backdrop-blur-xl md:hidden fade-in" key={loc.pathname}>
           <nav className="flex flex-col gap-1 p-3" aria-label="Мобильная навигация">
-            <div className="mb-2">
-              <GlobalSearch onDone={() => setOpen(false)} />
-            </div>
-            {NAV.map((n) => (
+            {readPersonas && <div className="mb-2"><GlobalSearch onDone={() => setOpen(false)} /></div>}
+            {navItems.map((n) => (
               <NavLink
                 key={n.to}
                 to={n.to}
