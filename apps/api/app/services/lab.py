@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app import audit, jobs
 from app.ai import interviewer as iv
 from app.ai import lab as skill
+from app.ai import report_rules
 from app.ai import validator as vskill
 from app.ai.client import SkillCall, llm_configured, run_skill
 from app.ai.decisions import DecisionsUnavailable, decide, decisions_configured
@@ -118,6 +119,10 @@ def execute(run_id: UUID) -> None:
         try:
             if version.content_hash != run.content_hash:
                 raise ApiError(409, "content_changed", "Паспорт изменился до начала прогона")
+            if run.suite_version != skill.SUITE_VERSION:
+                raise ApiError(
+                    409, "content_changed", "Набор кейсов изменился. Повторите лабораторию."
+                )
             ctx = _context(db, persona, version)
             # 1. Модель персоны отвечает на тест-кейсы
             sim, _ = run_skill(
@@ -226,6 +231,10 @@ def execute(run_id: UUID) -> None:
             details={
                 "run_id": str(run.id),
                 "content_hash": run.content_hash,
+                "version_id": str(version.id),
+                "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+                "suite_version": run.suite_version,
+                "scoring_rules_version": report_rules.LAB_SCORING_VERSION,
                 "pass": run.pass_count,
                 "warning": run.warning_count,
                 "critical": run.critical_count,

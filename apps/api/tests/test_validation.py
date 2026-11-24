@@ -85,6 +85,7 @@ class ScriptedDecisions:
 
 @pytest.fixture
 def ai(monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_base_url", "https://synthetic.invalid")
     monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
     holder = {}
 
@@ -160,7 +161,8 @@ def test_check_report_is_stored_and_classified(client_for, ai):
 def test_activation_barrier_follows_final_run_and_content_hash(client_for, ai):
     api = client_for("ed@example.org", ["editor"])
     p = _persona(api)
-    ai(CRITICAL, CLEAN)
+    ai(CLEAN, CRITICAL, CLEAN)
+    assert _run(api, p["id"], "final")["critical_count"] == 0
     final = _run(api, p["id"], "final")
     assert _blockers(api, p["id"]) >= {"validation_critical", "lab_missing"}
     assert "validation_missing" not in _blockers(api, p["id"])
@@ -377,7 +379,8 @@ def test_required_model_at_provider_boundary(
         assert "validation_missing" not in _blockers(api, pid)
     with get_engine().connect() as conn:
         assert conn.execute(text("SELECT status, model FROM ai_runs")).one() == (
-            "error" if expected_error else "ok", reported
+            "error" if expected_error else "ok",
+            reported,
         )
 
 

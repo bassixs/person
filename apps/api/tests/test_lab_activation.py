@@ -75,7 +75,9 @@ class ScriptedDecisions:
 
 @pytest.fixture
 def ai(monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_base_url", "https://synthetic.invalid")
     monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
+
     def _set(*replies, decisions=None):
         llm = ScriptedLLM(*replies)
         set_provider_override(llm)
@@ -229,9 +231,9 @@ def test_full_path_to_active_v1_and_draft_v1_1(client_for, ai, monkeypatch):
     assert run["critical_count"] == 0
     assert _blockers(api, p["id"]) == set()
 
-    # Проверка риска AI-002: действующий контракт привязывает отчёт к содержимому.
     monkeypatch.setattr(get_settings(), "llm_model_final", "another-final")
-    assert _blockers(api, p["id"]) == set()
+    _assert_denied(api, p["id"], "validation_missing")
+    monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
 
     v = _draft(api, p["id"])
     author = client_for("au@example.org", ["author"])
@@ -245,6 +247,7 @@ def test_full_path_to_active_v1_and_draft_v1_1(client_for, ai, monkeypatch):
     r = api.post(f"/api/v1/personas/{p['id']}/activate", json={"version_id": v["id"]})
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "active" and r.json()["label"] == "1.0"
+    monkeypatch.setattr(get_settings(), "llm_model_final", "changed-after-activation")
     d = api.get(f"/api/v1/personas/{p['id']}").json()
     assert (
         d["status"] == "active"
@@ -372,3 +375,80 @@ def test_partial_decisions_completed_by_llm_judge(client_for, ai):
     assert len(run["results"]) == len(SUITE)
     assert run["pass_count"] == len(SUITE) - 1 and run["critical_count"] == 1
     assert "lab_critical" in _blockers(api, pid)
+
+
+@pytest.mark.parametrize("operation", ["validation", "lab"])
+@pytest.mark.parametrize(
+    "fault", ["legacy", "missing", "duplicate", "run_id", "content_hash", "version_id"]
+)
+def test_activation_requires_unique_matching_evidence(
+    client_for, ai, monkeypatch, operation, fault
+):
+    from app import audit
+
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    llm = ai(CLEAN, SIM, decisions=ScriptedDecisions({}))
+    record = audit.record
+
+    def synthetic_audit(db, **kw):
+        if kw["action"] == f"persona.{operation}_done":
+            details = dict(kw["details"])
+            if fault == "missing":
+                return
+            if fault == "duplicate":
+                record(db, **kw)
+            elif fault == "legacy":
+                details.pop("validation_rules_version")
+            else:
+                details[fault] = "other"
+            kw["details"] = details
+        return record(db, **kw)
+
+    monkeypatch.setattr(audit, "record", synthetic_audit)
+    _final(api, pid)
+    run = _lab(api, pid)
+    assert run["status"] == "done"
+    assert api.get(f"/api/v1/personas/{pid}/validations").json()[0]["status"] == "done"
+    _assert_denied(api, pid, f"{operation}_missing")
+    assert len(llm.calls) == 2
+
+
+def _assert_denied(api, pid, code):
+    version = _draft(api, pid)["id"]
+    admission = api.get(f"/api/v1/personas/{pid}/activation-check", params={"version_id": version})
+    blockers = admission.json()["blockers"]
+    assert [b["code"] for b in blockers] == [code]
+    response = api.post(f"/api/v1/personas/{pid}/activate", json={"version_id": version})
+    assert response.status_code == 409
+    assert response.json()["error"]["details"] == blockers
+    return blockers[0]["message"]
+
+
+def test_activation_uses_current_policy_and_latest_run(client_for, ai, monkeypatch):
+    from app.ai import report_rules
+
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    dec = ScriptedDecisions({})
+    ai(CLEAN, SIM, decisions=dec)
+    _final(api, pid)
+    _lab(api, pid)
+    assert _blockers(api, pid) == set()
+    with monkeypatch.context() as config:
+        config.setattr(get_settings(), "llm_model_final", None)
+        assert "администратору" in _assert_denied(api, pid, "validation_missing")
+    with monkeypatch.context() as config:
+        config.setattr("app.ai.lab.SUITE_VERSION", "next")
+        _assert_denied(api, pid, "lab_missing")
+    monkeypatch.setattr(report_rules, "LAB_SCORING_VERSION", "next")
+    _assert_denied(api, pid, "lab_missing")
+    ai(SIM, decisions=dec)
+    _lab(api, pid)
+    assert _blockers(api, pid) == set()
+    ai(SIM, judge(), decisions=ScriptedDecisions({"unc_money": "critical"}))
+    _lab(api, pid)
+    _assert_denied(api, pid, "lab_critical")
+    ai({"answers": []}, {"answers": []})
+    assert _lab(api, pid)["status"] == "failed"
+    _assert_denied(api, pid, "lab_missing")

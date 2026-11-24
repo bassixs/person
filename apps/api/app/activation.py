@@ -17,7 +17,10 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import LabRun, PersonaVersion, ValidationRun
+from app.ai import lab as lab_skill
+from app.ai import report_rules
+from app.config import model_for
+from app.models import AuditEvent, LabRun, PersonaVersion, ValidationRun
 from app.passport import Passport
 
 
@@ -25,6 +28,30 @@ from app.passport import Passport
 class Blocker:
     code: str
     message: str
+
+
+def _confirmed(
+    db: Session, version: PersonaVersion, run: ValidationRun | LabRun, action: str, **rules: str
+) -> bool:
+    events = db.scalars(
+        select(AuditEvent)
+        .where(
+            AuditEvent.action == action,
+            AuditEvent.entity_type == "persona_version",
+            AuditEvent.entity_id == str(version.id),
+            AuditEvent.details["run_id"].astext == str(run.id),
+        )
+        .limit(2)
+    ).all()
+    if len(events) != 1 or events[0].entity_version != version.label:
+        return False
+    expected = {
+        "version_id": str(version.id),
+        "content_hash": version.content_hash,
+        "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+        **rules,
+    }
+    return all(events[0].details.get(key) == value for key, value in expected.items())
 
 
 def activation_blockers(db: Session, version: PersonaVersion) -> list[Blocker]:
@@ -39,18 +66,24 @@ def activation_blockers(db: Session, version: PersonaVersion) -> list[Blocker]:
         select(ValidationRun)
         .where(
             ValidationRun.version_id == version.id,
-            ValidationRun.content_hash == version.content_hash,
             ValidationRun.kind == "final",
-            ValidationRun.status == "done",
         )
-        .order_by(ValidationRun.finished_at.desc())
+        .order_by(ValidationRun.created_at.desc(), ValidationRun.id.desc())
+        .limit(1)
     )
-    if final is None:
+    required_model = model_for("final")
+    provider = report_rules.provider_id()
+    if not required_model:
+        blockers.append(
+            Blocker(
+                "validation_missing", "Финальная модель не настроена. Обратитесь к администратору."
+            )
+        )
+    elif final is None or final.content_hash != version.content_hash or final.status != "done":
         blockers.append(
             Blocker(
                 "validation_missing",
-                "Нет финальной проверки целостности для текущего содержимого "
-                f"{version.content_hash[:12]} (после правок её нужно запустить заново)",
+                "Нет завершённой проверки для текущего содержимого. Выполните финальную проверку.",
             )
         )
     elif final.critical_count:
@@ -61,20 +94,39 @@ def activation_blockers(db: Session, version: PersonaVersion) -> list[Blocker]:
                 "Исправьте их и запустите проверку снова",
             )
         )
+    elif (
+        final.model != required_model
+        or not provider
+        or not _confirmed(
+            db,
+            version,
+            final,
+            "persona.validation_done",
+            kind="final",
+            provider_id=provider,
+            requested_model=required_model,
+            actual_model=required_model,
+        )
+    ):
+        blockers.append(
+            Blocker(
+                "validation_missing",
+                "Нет актуального подтверждения модели и правил. Повторите финальную проверку.",
+            )
+        )
     lab = db.scalar(
         select(LabRun)
         .where(
             LabRun.version_id == version.id,
-            LabRun.content_hash == version.content_hash,
-            LabRun.status == "done",
         )
-        .order_by(LabRun.finished_at.desc())
+        .order_by(LabRun.created_at.desc(), LabRun.id.desc())
+        .limit(1)
     )
-    if lab is None:
+    if lab is None or lab.content_hash != version.content_hash or lab.status != "done":
         blockers.append(
             Blocker(
                 "lab_missing",
-                "Лаборатория (6 групп испытаний) не прогонялась для текущего содержимого",
+                "Нет завершённой лаборатории для текущего содержимого. Выполните лабораторию.",
             )
         )
     elif lab.critical_count:
@@ -83,6 +135,20 @@ def activation_blockers(db: Session, version: PersonaVersion) -> list[Blocker]:
                 "lab_critical",
                 f"Лаборатория нашла критические проблемы: {lab.critical_count}. "
                 "Поправьте паспорт и прогоните лабораторию снова",
+            )
+        )
+    elif lab.suite_version != lab_skill.SUITE_VERSION or not _confirmed(
+        db,
+        version,
+        lab,
+        "persona.lab_done",
+        suite_version=lab_skill.SUITE_VERSION,
+        scoring_rules_version=report_rules.LAB_SCORING_VERSION,
+    ):
+        blockers.append(
+            Blocker(
+                "lab_missing",
+                "Нет актуального подтверждения кейсов и правил оценки. Повторите лабораторию.",
             )
         )
     return blockers

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app import audit, jobs
 from app.ai import interviewer as iv
+from app.ai import report_rules
 from app.ai import validator as skill
 from app.ai.client import SkillCall, llm_configured, run_skill
 from app.ai.decisions import DecisionsUnavailable, decide, decisions_configured
@@ -139,6 +140,8 @@ def execute(run_id: UUID) -> None:
         try:
             if version.content_hash != run.content_hash:
                 raise ApiError(409, "content_changed", "Паспорт изменился до начала проверки")
+            requested_model = run.model
+            provider = report_rules.provider_id()
             final = run.kind == "final"
             if final and (not run.model or run.model != model_for("final")):
                 raise ApiError(503, "llm_not_configured", "Настройка финальной модели изменилась.")
@@ -195,6 +198,17 @@ def execute(run_id: UUID) -> None:
                 "run_id": str(run.id),
                 "kind": run.kind,
                 "content_hash": run.content_hash,
+                "version_id": str(version.id),
+                "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+                **(
+                    {
+                        "provider_id": provider,
+                        "requested_model": requested_model,
+                        "actual_model": model,
+                    }
+                    if final
+                    else {}
+                ),
                 "critical": run.critical_count,
                 "warning": run.warning_count,
                 "model": run.model,
