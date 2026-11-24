@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, CopyPlus, PauseCircle, Plus, Save, Send, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, get, post, put } from "../api/client";
 import type { AuditEvent, Claim, Dossier, TopicCheck, TopicDetail, TopicVersionDetail } from "../api/types";
@@ -11,7 +11,9 @@ import { TopicStatusBadge } from "../components/topic/TopicsCatalog";
 import { UnderstandingPanel } from "../components/topic/Understanding";
 import { TopicMonitoringPanel } from "../components/monitoring/Monitoring";
 import { ErrorState, Field, Modal, Spinner } from "../components/ui";
+import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
+import { useUnsavedChanges } from "../lib/useUnsavedChanges";
 
 type Tab = "dossier" | "claims" | "materials" | "understanding" | "monitoring" | "versions";
 const TABS: Tab[] = ["dossier", "claims", "materials", "understanding", "monitoring", "versions"];
@@ -167,6 +169,7 @@ export function TopicEditorPage() {
     return next;
   }, { replace: true });
   const [viewId, setViewId] = useState<string | null>(null);
+  const [pendingVersion, setPendingVersion] = useState<string | null>(null);
   const [approveOpen, setApproveOpen] = useState(false);
   const topic = useQuery({ queryKey: ["topic", id], queryFn: () => get<TopicDetail>(`/topics/${id}`) });
   const t = topic.data;
@@ -185,11 +188,15 @@ export function TopicEditorPage() {
   const v = version.data;
   const editable = !!t && !!v && v.state === "draft" && t.capabilities.can_edit;
 
-  const [draft, setDraft] = useState<Dossier | null>(null);
-  useEffect(() => {
-    if (v) setDraft(v.dossier);
-  }, [v]);
-  const dirty = useMemo(() => !!v && !!draft && JSON.stringify(cleanDossier(draft)) !== JSON.stringify(cleanDossier(v.dossier)), [draft, v]);
+  const [edit, setEdit] = useState<{ base: TopicVersionDetail; dossier: Dossier } | null>(null);
+  const currentEdit = edit && edit.base.id === v?.id ? edit : null;
+  const draft = currentEdit?.dossier ?? v?.dossier;
+  const dirty = !!currentEdit && JSON.stringify(cleanDossier(currentEdit.dossier)) !== JSON.stringify(cleanDossier(currentEdit.base.dossier));
+  const blocker = useUnsavedChanges(dirty);
+  const setDraft = (dossier: Dossier) => {
+    if (!v) return;
+    setEdit({ base: dirty && currentEdit ? currentEdit.base : v, dossier });
+  };
   const [notes, setNotes] = useState<string[]>([]);
 
   const invalidate = () => {
@@ -199,13 +206,27 @@ export function TopicEditorPage() {
     qc.invalidateQueries({ queryKey: ["topics"] });
   };
   const save = useMutation({
-    mutationFn: (d: Dossier) => put<{ version: TopicVersionDetail; notes: string[] }>(`/topics/${id}/versions/${v!.id}`, { dossier: cleanDossier(d), expected_revision: v!.revision }),
+    mutationFn: (d: Dossier) => put<{ version: TopicVersionDetail; notes: string[] }>(`/topics/${id}/versions/${v!.id}`, { dossier: cleanDossier(d), expected_revision: dirty && currentEdit ? currentEdit.base.revision : v!.revision }),
     onSuccess: (r) => {
+      setEdit(null);
       setNotes(r.notes);
       qc.setQueryData(["topic-version", id, r.version.id], r.version);
       invalidate();
     },
   });
+  const continueTransition = () => {
+    if (blocker.state === "blocked") {
+      setPendingVersion(null);
+      blocker.proceed();
+    } else if (pendingVersion) {
+      setViewId(pendingVersion);
+      setPendingVersion(null);
+    }
+  };
+  const stay = () => {
+    if (blocker.state === "blocked") blocker.reset();
+    setPendingVersion(null);
+  };
   const saveClaims = (claims: Claim[], done: () => void) => {
     if (!draft) return;
     save.mutate({ ...draft, claims }, { onSuccess: done });
@@ -247,7 +268,15 @@ export function TopicEditorPage() {
             {t.versions.map((x) => (
               <button
                 key={x.id}
-                onClick={() => setViewId(x.id)}
+                aria-pressed={x.id === versionId}
+                onClick={() => {
+                  if (x.id === versionId) return;
+                  if (dirty) setPendingVersion(x.id);
+                  else {
+                    setEdit(null);
+                    setViewId(x.id);
+                  }
+                }}
                 className={clsx("chip font-mono", x.id === versionId ? "border-accent/60 bg-accent/10 text-fg" : "border-line text-muted hover:text-fg")}
               >
                 v{x.label} · {VERSION_STATE_LABEL[x.state] ?? x.state}
@@ -342,7 +371,7 @@ export function TopicEditorPage() {
 
       {v && draft && tab === "dossier" && (
         <div className="panel p-5">
-          <DossierForm draft={draft} setDraft={setDraft} editable={editable} />
+          <DossierForm draft={draft} setDraft={setDraft} editable={editable && !save.isPending} />
           {editable && (
             <div className="mt-5 flex items-center justify-end gap-3">
               {save.error && <span className="text-sm text-danger">{(save.error as ApiError).message}</span>}
@@ -356,7 +385,7 @@ export function TopicEditorPage() {
       )}
 
       {v && tab === "claims" && (
-        <ClaimsPanel topic={t} version={v} editable={editable && !dirty} onSaveClaims={saveClaims} saving={save.isPending} saveError={save.error} />
+        <ClaimsPanel topic={t} version={v} editable={editable && !dirty && !save.isPending} onSaveClaims={saveClaims} saving={save.isPending} saveError={save.error} />
       )}
       {v && tab === "claims" && editable && dirty && <p className="mt-3 text-sm text-warning">Сначала сохраните изменения досье.</p>}
 
@@ -406,6 +435,21 @@ export function TopicEditorPage() {
         </div>
       )}
 
+      <UnsavedChangesDialog
+        open={blocker.state === "blocked" || pendingVersion !== null}
+        description="Сохраните изменения досье перед переходом или продолжите редактирование."
+        saving={save.isPending}
+        error={save.error?.message}
+        onStay={stay}
+        onDiscard={() => {
+          setEdit(null);
+          continueTransition();
+        }}
+        onSave={() => {
+          if (dirty && draft) save.mutate(draft, { onSuccess: continueTransition });
+          else continueTransition();
+        }}
+      />
       {approveOpen && v && <ApproveDialog topic={t} version={v} onClose={() => setApproveOpen(false)} />}
     </div>
   );

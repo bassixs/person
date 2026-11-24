@@ -16,7 +16,9 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Link, useBlocker, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
+import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
+import { useUnsavedChanges } from "../lib/useUnsavedChanges";
 import { ApiError, get, post, put } from "../api/client";
 import type {
   ActivationCheck,
@@ -302,14 +304,7 @@ export function PersonaEditorPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [doSave]);
 
-  // Защита от потери несохранённых правок: закрытие вкладки и уход со страницы.
-  useEffect(() => {
-    if (!dirty) return;
-    const h = (e: BeforeUnloadEvent) => e.preventDefault();
-    window.addEventListener("beforeunload", h);
-    return () => window.removeEventListener("beforeunload", h);
-  }, [dirty]);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname);
+  const blocker = useUnsavedChanges(dirty);
 
   const stats = useMemo(() => (local && schema.data ? sectionStats(local, schema.data) : null), [local, schema.data]);
   const secIssues = useMemo(() => issuesBySection(latest(validations.data)), [validations.data]);
@@ -708,17 +703,12 @@ export function PersonaEditorPage() {
 
       {v && activateOpen && <ActivationDialog persona={p} version={v} open={activateOpen} onOpenChange={setActivateOpen} />}
 
-      <Modal open={blocker.state === "blocked"} onOpenChange={(o) => !o && blocker.reset?.()} title="Несохранённые правки">
-        <p className="text-sm text-muted">Если уйти со страницы, изменения паспорта будут потеряны.</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <button className="btn-ghost" onClick={() => blocker.proceed?.()}>
-            Уйти без сохранения
-          </button>
-          <button className="btn-primary" onClick={() => blocker.reset?.()}>
-            Остаться
-          </button>
-        </div>
-      </Modal>
+      <UnsavedChangesDialog
+        open={blocker.state === "blocked"}
+        description="Если уйти со страницы, изменения паспорта будут потеряны."
+        onStay={() => blocker.reset?.()}
+        onDiscard={() => blocker.proceed?.()}
+      />
     </div>
   );
 }
