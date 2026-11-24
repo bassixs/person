@@ -1,12 +1,13 @@
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app import audit
 from app.deps import DB, CurrentUser
 from app.errors import ApiError, not_found
-from app.models import Role, User, UserRole
+from app.models import Role, User, UserRole, UserSession
 from app.rbac import Perm
 from app.schemas import UserCreate, UserOut, UserUpdate
 from app.security import hash_password
@@ -87,6 +88,13 @@ def update_user(
         changes["is_active"] = body.is_active
     if body.password is not None:
         u.password_hash = hash_password(body.password)
+        # Flush the password update to lock the user row before revoking sessions.
+        db.flush()
+        db.execute(
+            update(UserSession)
+            .where(UserSession.user_id == u.id, UserSession.revoked_at.is_(None))
+            .values(revoked_at=datetime.now(UTC))
+        )
         changes["password_reset"] = True
     audit.record(
         db,
