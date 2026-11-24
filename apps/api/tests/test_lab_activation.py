@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from app.ai.client import Completion, set_provider_override
 from app.ai.decisions import set_decisions_override
 from app.ai.lab import SUITE
+from app.config import get_settings
 from app.db import get_engine
 
 SIM = {
@@ -73,7 +74,8 @@ class ScriptedDecisions:
 
 
 @pytest.fixture
-def ai():
+def ai(monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
     def _set(*replies, decisions=None):
         llm = ScriptedLLM(*replies)
         set_provider_override(llm)
@@ -218,13 +220,17 @@ def test_submit_requires_clean_current_validation(client_for, ai, make_user):
     assert author.get(f"/api/v1/personas/{p['id']}").json()["status"] == "draft"
 
 
-def test_full_path_to_active_v1_and_draft_v1_1(client_for, ai):
+def test_full_path_to_active_v1_and_draft_v1_1(client_for, ai, monkeypatch):
     api = client_for("ed@example.org", ["editor"])
     p = _persona(api)
     ai(CLEAN, SIM, decisions=ScriptedDecisions({}))
     _final(api, p["id"])
     run = _lab(api, p["id"])
     assert run["critical_count"] == 0
+    assert _blockers(api, p["id"]) == set()
+
+    # Проверка риска AI-002: действующий контракт привязывает отчёт к содержимому.
+    monkeypatch.setattr(get_settings(), "llm_model_final", "another-final")
     assert _blockers(api, p["id"]) == set()
 
     v = _draft(api, p["id"])

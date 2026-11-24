@@ -6,12 +6,15 @@
 
 import json
 
+import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from app.ai.client import Completion, set_provider_override
 from app.ai.decisions import set_decisions_override
+from app.config import get_settings, model_for
 from app.db import get_engine
 
 CRITICAL = {
@@ -81,7 +84,8 @@ class ScriptedDecisions:
 
 
 @pytest.fixture
-def ai():
+def ai(monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
     holder = {}
 
     def _set(*replies, decisions=None):
@@ -312,3 +316,75 @@ def test_invalid_decisions_records_error_signal(client_for, ai, answers):
     with get_engine().connect() as conn:
         status = conn.scalar(text("SELECT status FROM ai_runs WHERE skill = 'consistency-signal'"))
     assert status == "error"
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_final_setting_never_calls_main(client_for, ai, monkeypatch, value):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    llm = ai()
+    monkeypatch.setattr(get_settings(), "llm_model", "main")
+    monkeypatch.setattr(get_settings(), "llm_model_final", value)
+    response = api.post(f"/api/v1/personas/{pid}/validations", json={"kind": "final"})
+    assert response.status_code == 503
+    assert "LLM_MODEL_FINAL" in response.json()["error"]["message"]
+    assert not llm.calls and "validation_missing" in _blockers(api, pid)
+
+
+@pytest.mark.parametrize(
+    "outcome, reported, expected_error",
+    [
+        (200, "required", None),
+        (200, "main", "не подтвердил"),
+        (200, None, "не подтвердил"),
+        (404, None, "404"),
+        (500, None, "500"),
+        ("timeout", None, "Timeout"),
+        ("bad-json", None, "формат"),
+    ],
+)
+def test_required_model_at_provider_boundary(
+    client_for, monkeypatch, outcome, reported, expected_error
+):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid")
+    monkeypatch.setattr(settings, "llm_api_key", SecretStr("synthetic"))
+    monkeypatch.setattr(settings, "llm_model", "main")
+    monkeypatch.setattr(settings, "llm_model_final", "required")
+    requested = []
+
+    def fake_post(url, *, headers, json, timeout):
+        requested.append(json["model"])
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("synthetic")
+        if outcome == "bad-json":
+            return httpx.Response(200, content=b"invalid")
+        payload = {"choices": [{"message": {"content": '{"issues":[]}'}}]}
+        if reported:
+            payload["model"] = reported
+        return httpx.Response(outcome, json=payload)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    run = _run(api, pid, "final")
+    assert requested == ["required"]
+    if expected_error:
+        assert run["status"] == "failed" and expected_error in run["error"]
+        assert "validation_missing" in _blockers(api, pid)
+    else:
+        assert run["status"] == "done" and run["model"] == reported
+        assert "validation_missing" not in _blockers(api, pid)
+    with get_engine().connect() as conn:
+        assert conn.execute(text("SELECT status, model FROM ai_runs")).one() == (
+            "error" if expected_error else "ok", reported
+        )
+
+
+def test_nonfinal_roles_keep_main_fallback(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_model", "main")
+    monkeypatch.setattr(settings, "llm_model_check", None)
+    assert model_for("interview") == model_for("check") == "main"
+    monkeypatch.setattr(settings, "llm_model_check", "check")
+    assert model_for("check") == "check" and model_for("interview") == "main"

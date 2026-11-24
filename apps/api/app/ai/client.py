@@ -30,7 +30,7 @@ T = TypeVar("T", bound=BaseModel)
 @dataclass
 class Completion:
     text: str
-    model: str
+    model: str | None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     cost_rub: float | None = None
@@ -70,11 +70,17 @@ class OpenAICompatibleProvider:
         )
         if r.status_code != 200:
             raise ApiError(502, "llm_failed", f"LLM-провайдер ответил ошибкой HTTP {r.status_code}")
-        data = r.json()
-        usage = data.get("usage") or {}
+        try:
+            data = r.json()
+            content = data["choices"][0]["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError
+            usage = data.get("usage") or {}
+        except (ValueError, TypeError, KeyError, IndexError) as e:
+            raise ApiError(502, "llm_failed", "Некорректный формат ответа LLM-провайдера") from e
         return Completion(
-            text=data["choices"][0]["message"]["content"] or "",
-            model=data.get("model") or self.model,
+            text=content,
+            model=data["model"] if isinstance(data.get("model"), str) else None,
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),
             cost_rub=usage.get("cost_rub", usage.get("cost")),
@@ -132,6 +138,7 @@ class SkillCall:
     entity_type: str
     entity_id: str
     model: str | None = None  # модель роли (E-028); None — основная
+    require_model_match: bool = False
     max_attempts: int = 2
     trace: dict[str, Any] = field(default_factory=dict)
 
@@ -148,7 +155,7 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
     cost = 0.0
     last_error = ""
     attempts = 0
-    model = getattr(provider, "model", None)
+    model = None if call.require_model_match else provider.model
     for attempts in range(1, call.max_attempts + 1):
         try:
             c = provider.complete(messages)
@@ -158,10 +165,13 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
         except ApiError as e:
             last_error = e.message
             break
-        model = c.model
+        model = c.model if call.require_model_match else c.model or provider.model
         prompt_tokens += c.prompt_tokens or 0
         completion_tokens += c.completion_tokens or 0
         cost += c.cost_rub or 0.0
+        if call.require_model_match and (not model or model != call.model):
+            last_error = "Провайдер не подтвердил запрошенную финальную модель."
+            break
         try:
             result = schema.model_validate(_parse_json(c.text))
         except (ValueError, ValidationError) as e:
@@ -183,7 +193,11 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
     raise ApiError(
         502,
         "llm_failed",
-        "ИИ не смог дать корректный ответ. Попробуйте ещё раз — паспорт не изменён.",
+        (
+            f"Финальная проверка не завершена. {last_error}"
+            if call.require_model_match
+            else "ИИ не смог дать корректный ответ. Попробуйте ещё раз — паспорт не изменён."
+        ),
         {"reason": last_error[:300]},
     )
 
