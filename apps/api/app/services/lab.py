@@ -150,9 +150,8 @@ def execute(run_id: UUID) -> None:
                             entity_type="persona",
                             entity_id=str(persona.id),
                         )
-                        a = answers.get("verdict") or {}
-                        if a.get("choice") in ("pass", "warning", "critical"):
-                            verdicts[case.key] = (a["choice"], a.get("confidence"))
+                        answer = answers["verdict"]
+                        verdicts[case.key] = (answer["choice"], answer.get("confidence"))
                     except DecisionsUnavailable:
                         pass  # недооценённые кейсы оценит LLM-судья ниже
 
@@ -180,7 +179,15 @@ def execute(run_id: UUID) -> None:
                     ),
                     skill.JudgeOut,
                 )
-                notes = {i.case_key: i for i in judged.items}
+                for item in judged.items:
+                    if item.case_key in notes:
+                        raise ApiError(502, "llm_failed", f"Повторная оценка кейса {item.case_key}")
+                    notes[item.case_key] = item
+                    if item.case_key not in verdicts and item.verdict is not None:
+                        verdicts[item.case_key] = (item.verdict, None)
+            missing = [case.key for case in skill.SUITE if case.key not in verdicts]
+            if missing:
+                raise ApiError(502, "llm_failed", f"Нет оценки кейсов: {', '.join(missing)}")
         except ApiError as e:
             run.status = "failed"
             run.error = e.message
@@ -189,11 +196,8 @@ def execute(run_id: UUID) -> None:
             return
 
         for i, case in enumerate(skill.SUITE):
-            verdict, conf = verdicts.get(case.key, (None, None))
+            verdict, conf = verdicts[case.key]
             note = notes.get(case.key)
-            if verdict is None:
-                verdict = (note.verdict if note and note.verdict else None) or "warning"
-                conf = None
             run.results.append(
                 LabResult(
                     position=i,

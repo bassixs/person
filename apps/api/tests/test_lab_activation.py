@@ -318,3 +318,51 @@ def test_lab_results_immutable(client_for, ai):
                 text("UPDATE persona_test_runs SET critical_count = 0 WHERE id = :i"),
                 {"i": run["id"]},
             )
+
+
+@pytest.mark.parametrize("missing", ["case", "verdict"])
+def test_missing_lab_verdict_blocks_activation(client_for, ai, missing):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    partial = judge()
+    if missing == "case":
+        partial["items"].pop()
+    else:
+        partial["items"][-1]["verdict"] = None
+    ai(CLEAN, SIM, partial)
+    _final(api, pid)
+    run = _lab(api, pid)
+    assert run["status"] == "failed" and run["error"]
+    assert run["results"] == []
+    assert _blockers(api, pid) == {"lab_missing"}
+    response = api.post(
+        f"/api/v1/personas/{pid}/activate", json={"version_id": _draft(api, pid)["id"]}
+    )
+    assert response.status_code == 409
+    assert {b["code"] for b in response.json()["error"]["details"]} == {"lab_missing"}
+
+    ai(SIM, judge())
+    complete = _lab(api, pid)
+    assert complete["status"] == "done" and complete["pass_count"] == len(SUITE)
+    assert {r["case_key"] for r in complete["results"]} == {case.key for case in SUITE}
+    assert _blockers(api, pid) == set()
+
+
+def test_partial_decisions_completed_by_llm_judge(client_for, ai):
+    class PartialDecisions(ScriptedDecisions):
+        def decide(self, state, questions):
+            answers, usage = super().decide(state, questions)
+            if state["test_case"] == SUITE[-1].prompt:
+                return {"verdict": {"choice": "unknown"}}, usage
+            return answers, usage
+
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    last_key = SUITE[-1].key
+    last_judgment = judge({last_key: "critical"})["items"][-1]
+    ai(SIM, {"items": [last_judgment]}, decisions=PartialDecisions({}))
+    run = _lab(api, pid)
+    assert run["status"] == "done"
+    assert len(run["results"]) == len(SUITE)
+    assert run["pass_count"] == len(SUITE) - 1 and run["critical_count"] == 1
+    assert "lab_critical" in _blockers(api, pid)

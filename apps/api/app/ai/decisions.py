@@ -52,7 +52,10 @@ class AitunnelDecisions:
         if r.status_code != 200:
             raise DecisionsUnavailable(f"HTTP {r.status_code}")
         d = r.json()
-        return d.get("answers") or {}, d.get("usage") or {}
+        if not isinstance(d, dict):
+            raise DecisionsUnavailable("Некорректный формат ответа Decisions")
+        usage = d.get("usage")
+        return d.get("answers", {}), usage if isinstance(usage, dict) else {}
 
 
 _override: DecisionsProvider | None = None
@@ -68,6 +71,26 @@ def decisions_configured() -> bool:
         return True
     s = get_settings()
     return bool(s.llm_base_url and s.llm_api_key and s.decisions_model)
+
+
+def _is_probability(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 1
+
+
+def _validate_answers(answers: Any, questions: dict[str, Any]) -> None:
+    for key, question in questions.items():
+        answer = answers.get(key) if isinstance(answers, dict) else None
+        kind = question["type"]
+        if not isinstance(answer, dict) or answer.get("type", kind) != kind:
+            raise DecisionsUnavailable(f"Нет корректного ответа Decisions на вопрос {key}")
+        if kind == "choice":
+            choice = answer.get("choice")
+            if not isinstance(choice, str) or choice not in question["criteria"]:
+                raise DecisionsUnavailable(f"Недопустимый вариант Decisions для {key}")
+        if kind == "noul" and not _is_probability(answer.get("noul")):
+            raise DecisionsUnavailable(f"Недопустимая вероятность Decisions для {key}")
+        if answer.get("confidence") is not None and not _is_probability(answer["confidence"]):
+            raise DecisionsUnavailable(f"Недопустимая уверенность Decisions для {key}")
 
 
 def decide(
@@ -87,8 +110,9 @@ def decide(
     usage: dict[str, Any] = {}
     try:
         answers, usage = provider.decide(state, questions)
+        _validate_answers(answers, questions)
         return answers, provider.model
-    except (httpx.HTTPError, DecisionsUnavailable) as e:
+    except (httpx.HTTPError, ValueError, DecisionsUnavailable) as e:
         error = str(e) or type(e).__name__
         raise DecisionsUnavailable(error) from e
     finally:

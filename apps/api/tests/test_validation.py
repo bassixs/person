@@ -266,3 +266,49 @@ def test_rights_and_db_guard(client_for, ai):
                 text("UPDATE persona_validation_issues SET severity = 'info' WHERE run_id = :i"),
                 {"i": run["id"]},
             )
+
+
+def test_invalid_critical_cannot_complete_final_check(client_for, ai):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    invalid = {"issues": [{**CRITICAL["issues"][0], "field_paths": ["legend.nonexistent"]}]}
+    llm = ai(invalid, invalid)
+    run = _run(api, pid, "final")
+    assert len(llm.calls) == 2
+    assert run["status"] == "failed" and run["error"]
+    assert "validation_missing" in _blockers(api, pid)
+
+    ai(invalid, CLEAN)
+    retry = _run(api, pid, "final")
+    assert retry["status"] == "done" and retry["issues"] == []
+    assert "validation_missing" not in _blockers(api, pid)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {},
+        {"severity": {"choice": "none"}},
+        {"conflict": {"noul": 0.1}},
+        {"conflict": {"noul": -0.1}, "severity": {"choice": "none"}},
+        {"conflict": {"noul": True}, "severity": {"choice": "none"}},
+        {"conflict": {"noul": 0.1}, "severity": {"choice": "unknown"}},
+        {"conflict": "bad", "severity": {"choice": "none"}},
+    ],
+)
+def test_invalid_decisions_records_error_signal(client_for, ai, answers):
+    class InvalidDecisions:
+        model = "scripted-invalid-decider"
+
+        def decide(self, state, questions):
+            return answers, {}
+
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    ai(decisions=InvalidDecisions())
+    signal = api.get(f"/api/v1/personas/{pid}/consistency").json()
+    assert signal["level"] == "error"
+    assert signal["severity"] is None and signal["p_conflict"] is None
+    with get_engine().connect() as conn:
+        status = conn.scalar(text("SELECT status FROM ai_runs WHERE skill = 'consistency-signal'"))
+    assert status == "error"
