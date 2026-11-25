@@ -63,7 +63,9 @@ class Settings(BaseSettings):
 def model_for(role: str) -> str | None:
     """Модель для роли: interview | check | final. Неуказанная роль падает на основную модель."""
     s = get_settings()
-    return {"check": s.llm_model_check, "final": s.llm_model_final}.get(role) or s.llm_model
+    if role == "final":
+        return (s.llm_model_final or "").strip() or None
+    return (s.llm_model_check if role == "check" else None) or s.llm_model
 
 
 @lru_cache

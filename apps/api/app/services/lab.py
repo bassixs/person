@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app import audit, jobs
 from app.ai import interviewer as iv
 from app.ai import lab as skill
+from app.ai import report_rules
 from app.ai import validator as vskill
 from app.ai.client import SkillCall, llm_configured, run_skill
 from app.ai.decisions import DecisionsUnavailable, decide, decisions_configured
@@ -118,6 +119,10 @@ def execute(run_id: UUID) -> None:
         try:
             if version.content_hash != run.content_hash:
                 raise ApiError(409, "content_changed", "Паспорт изменился до начала прогона")
+            if run.suite_version != skill.SUITE_VERSION:
+                raise ApiError(
+                    409, "content_changed", "Набор кейсов изменился. Повторите лабораторию."
+                )
             ctx = _context(db, persona, version)
             # 1. Модель персоны отвечает на тест-кейсы
             sim, _ = run_skill(
@@ -150,9 +155,8 @@ def execute(run_id: UUID) -> None:
                             entity_type="persona",
                             entity_id=str(persona.id),
                         )
-                        a = answers.get("verdict") or {}
-                        if a.get("choice") in ("pass", "warning", "critical"):
-                            verdicts[case.key] = (a["choice"], a.get("confidence"))
+                        answer = answers["verdict"]
+                        verdicts[case.key] = (answer["choice"], answer.get("confidence"))
                     except DecisionsUnavailable:
                         pass  # недооценённые кейсы оценит LLM-судья ниже
 
@@ -180,7 +184,15 @@ def execute(run_id: UUID) -> None:
                     ),
                     skill.JudgeOut,
                 )
-                notes = {i.case_key: i for i in judged.items}
+                for item in judged.items:
+                    if item.case_key in notes:
+                        raise ApiError(502, "llm_failed", f"Повторная оценка кейса {item.case_key}")
+                    notes[item.case_key] = item
+                    if item.case_key not in verdicts and item.verdict is not None:
+                        verdicts[item.case_key] = (item.verdict, None)
+            missing = [case.key for case in skill.SUITE if case.key not in verdicts]
+            if missing:
+                raise ApiError(502, "llm_failed", f"Нет оценки кейсов: {', '.join(missing)}")
         except ApiError as e:
             run.status = "failed"
             run.error = e.message
@@ -189,11 +201,8 @@ def execute(run_id: UUID) -> None:
             return
 
         for i, case in enumerate(skill.SUITE):
-            verdict, conf = verdicts.get(case.key, (None, None))
+            verdict, conf = verdicts[case.key]
             note = notes.get(case.key)
-            if verdict is None:
-                verdict = (note.verdict if note and note.verdict else None) or "warning"
-                conf = None
             run.results.append(
                 LabResult(
                     position=i,
@@ -222,6 +231,10 @@ def execute(run_id: UUID) -> None:
             details={
                 "run_id": str(run.id),
                 "content_hash": run.content_hash,
+                "version_id": str(version.id),
+                "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+                "suite_version": run.suite_version,
+                "scoring_rules_version": report_rules.LAB_SCORING_VERSION,
                 "pass": run.pass_count,
                 "warning": run.warning_count,
                 "critical": run.critical_count,

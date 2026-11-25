@@ -6,12 +6,15 @@
 
 import json
 
+import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from app.ai.client import Completion, set_provider_override
 from app.ai.decisions import set_decisions_override
+from app.config import get_settings, model_for
 from app.db import get_engine
 
 CRITICAL = {
@@ -81,7 +84,9 @@ class ScriptedDecisions:
 
 
 @pytest.fixture
-def ai():
+def ai(monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_base_url", "https://synthetic.invalid")
+    monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
     holder = {}
 
     def _set(*replies, decisions=None):
@@ -156,7 +161,8 @@ def test_check_report_is_stored_and_classified(client_for, ai):
 def test_activation_barrier_follows_final_run_and_content_hash(client_for, ai):
     api = client_for("ed@example.org", ["editor"])
     p = _persona(api)
-    ai(CRITICAL, CLEAN)
+    ai(CLEAN, CRITICAL, CLEAN)
+    assert _run(api, p["id"], "final")["critical_count"] == 0
     final = _run(api, p["id"], "final")
     assert _blockers(api, p["id"]) >= {"validation_critical", "lab_missing"}
     assert "validation_missing" not in _blockers(api, p["id"])
@@ -266,3 +272,122 @@ def test_rights_and_db_guard(client_for, ai):
                 text("UPDATE persona_validation_issues SET severity = 'info' WHERE run_id = :i"),
                 {"i": run["id"]},
             )
+
+
+def test_invalid_critical_cannot_complete_final_check(client_for, ai):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    invalid = {"issues": [{**CRITICAL["issues"][0], "field_paths": ["legend.nonexistent"]}]}
+    llm = ai(invalid, invalid)
+    run = _run(api, pid, "final")
+    assert len(llm.calls) == 2
+    assert run["status"] == "failed" and run["error"]
+    assert "validation_missing" in _blockers(api, pid)
+
+    ai(invalid, CLEAN)
+    retry = _run(api, pid, "final")
+    assert retry["status"] == "done" and retry["issues"] == []
+    assert "validation_missing" not in _blockers(api, pid)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {},
+        {"severity": {"choice": "none"}},
+        {"conflict": {"noul": 0.1}},
+        {"conflict": {"noul": -0.1}, "severity": {"choice": "none"}},
+        {"conflict": {"noul": True}, "severity": {"choice": "none"}},
+        {"conflict": {"noul": 0.1}, "severity": {"choice": "unknown"}},
+        {"conflict": "bad", "severity": {"choice": "none"}},
+    ],
+)
+def test_invalid_decisions_records_error_signal(client_for, ai, answers):
+    class InvalidDecisions:
+        model = "scripted-invalid-decider"
+
+        def decide(self, state, questions):
+            return answers, {}
+
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    ai(decisions=InvalidDecisions())
+    signal = api.get(f"/api/v1/personas/{pid}/consistency").json()
+    assert signal["level"] == "error"
+    assert signal["severity"] is None and signal["p_conflict"] is None
+    with get_engine().connect() as conn:
+        status = conn.scalar(text("SELECT status FROM ai_runs WHERE skill = 'consistency-signal'"))
+    assert status == "error"
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_final_setting_never_calls_main(client_for, ai, monkeypatch, value):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    llm = ai()
+    monkeypatch.setattr(get_settings(), "llm_model", "main")
+    monkeypatch.setattr(get_settings(), "llm_model_final", value)
+    response = api.post(f"/api/v1/personas/{pid}/validations", json={"kind": "final"})
+    assert response.status_code == 503
+    assert "LLM_MODEL_FINAL" in response.json()["error"]["message"]
+    assert not llm.calls and "validation_missing" in _blockers(api, pid)
+
+
+@pytest.mark.parametrize(
+    "outcome, reported, expected_error",
+    [
+        (200, "required", None),
+        (200, "main", "не подтвердил"),
+        (200, None, "не подтвердил"),
+        (404, None, "404"),
+        (500, None, "500"),
+        ("timeout", None, "Timeout"),
+        ("bad-json", None, "формат"),
+    ],
+)
+def test_required_model_at_provider_boundary(
+    client_for, monkeypatch, outcome, reported, expected_error
+):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid")
+    monkeypatch.setattr(settings, "llm_api_key", SecretStr("synthetic"))
+    monkeypatch.setattr(settings, "llm_model", "main")
+    monkeypatch.setattr(settings, "llm_model_final", "required")
+    requested = []
+
+    def fake_post(url, *, headers, json, timeout):
+        requested.append(json["model"])
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("synthetic")
+        if outcome == "bad-json":
+            return httpx.Response(200, content=b"invalid")
+        payload = {"choices": [{"message": {"content": '{"issues":[]}'}}]}
+        if reported:
+            payload["model"] = reported
+        return httpx.Response(outcome, json=payload)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    run = _run(api, pid, "final")
+    assert requested == ["required"]
+    if expected_error:
+        assert run["status"] == "failed" and expected_error in run["error"]
+        assert "validation_missing" in _blockers(api, pid)
+    else:
+        assert run["status"] == "done" and run["model"] == reported
+        assert "validation_missing" not in _blockers(api, pid)
+    with get_engine().connect() as conn:
+        assert conn.execute(text("SELECT status, model FROM ai_runs")).one() == (
+            "error" if expected_error else "ok",
+            reported,
+        )
+
+
+def test_nonfinal_roles_keep_main_fallback(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_model", "main")
+    monkeypatch.setattr(settings, "llm_model_check", None)
+    assert model_for("interview") == model_for("check") == "main"
+    monkeypatch.setattr(settings, "llm_model_check", "check")
+    assert model_for("check") == "check" and model_for("interview") == "main"

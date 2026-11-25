@@ -15,7 +15,6 @@ from app.ai.interviewer import (
     LOCKED_PATHS,
     NARRATIVE_PATHS,
     _clip,
-    _keep_valid,
 )
 from app.passport import FIELD_TYPES
 
@@ -78,9 +77,6 @@ class IssueOut(BaseModel):
             "title": _clip(data.get("title") or "", 300),
             "explanation": _clip(data.get("explanation") or "", 1500),
             "suggestion": _clip(data.get("suggestion"), 800) or None,
-            "field_paths": [
-                p for p in (data.get("field_paths") or []) if p in FIELD_PATHS | NARRATIVE_PATHS
-            ][:8],
         }
         fix = data.get("fix")
         if fix is not None:
@@ -92,6 +88,8 @@ class IssueOut(BaseModel):
 
     @model_validator(mode="after")
     def _consistent(self) -> IssueOut:
+        if any(path not in FIELD_PATHS | NARRATIVE_PATHS for path in self.field_paths):
+            raise ValueError("Замечание ссылается на неизвестное поле паспорта")
         # «Необычное, но совместимое» по определению не может быть проблемой.
         if self.kind == "unusual_compatible":
             self.severity = "info"
@@ -103,7 +101,7 @@ class IssueOut(BaseModel):
 
 class ValidationOut(BaseModel):
     summary: str = ""
-    issues: list[IssueOut] = Field(default_factory=list)
+    issues: list[IssueOut] = Field(max_length=30)
 
     @model_validator(mode="before")
     @classmethod
@@ -112,7 +110,7 @@ class ValidationOut(BaseModel):
             raise ValueError("Ожидается объект с полями summary и issues")
         return {
             "summary": _clip(data.get("summary") or "", 1500),
-            "issues": _keep_valid(data.get("issues"), IssueOut, 30),
+            "issues": data["issues"],
         }
 
 
@@ -162,12 +160,12 @@ def signal_state(passport_view: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def signal_level(answers: dict[str, Any]) -> tuple[str, float | None, str | None]:
-    p = (answers.get("conflict") or {}).get("noul")
-    sev = (answers.get("severity") or {}).get("choice")
-    if sev == "critical" or (isinstance(p, int | float) and p >= 0.7):
+    p = answers["conflict"]["noul"]
+    sev = answers["severity"]["choice"]
+    if sev == "critical" or p >= 0.7:
         level = "red"
-    elif sev == "warning" or (isinstance(p, int | float) and p >= 0.35):
+    elif sev == "warning" or p >= 0.35:
         level = "yellow"
     else:
         level = "green"
-    return level, (float(p) if isinstance(p, int | float) else None), sev
+    return level, float(p), sev
