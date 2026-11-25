@@ -1,0 +1,399 @@
+"""Граница платной отправки E040. Порт передаёт исполнитель, хранилищем владеет 10."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal, Never, Protocol, TypedDict, TypeVar
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import httpx
+from sqlalchemy.dialects.postgresql import insert
+
+from app.db import session_factory
+from app.models import AiRun
+
+T = TypeVar("T")
+Disposition = Literal["recorded", "already_recorded", "reconciliation_required"]
+ReceiptOutcome = Literal["confirmed_result", "confirmed_error", "financial_only"]
+
+
+class StepState(TypedDict):
+    state: str
+    result_ref: str | None
+    input_digest: str
+    actual_model: str | None
+
+
+class Reservation(TypedDict):
+    status: Literal["reserved", "reused", "blocked", "lost_lease"]
+    attempt_id: UUID | None
+    client_request_id: UUID | None
+
+
+class PaidStepStore(Protocol):
+    def prepare(
+        self,
+        operation_id: UUID,
+        token: UUID,
+        stage: str,
+        unit_key: str,
+        input_digest: str,
+        requested_model: str | None,
+        provider: str,
+    ) -> UUID: ...
+
+    def load(self, step_id: UUID) -> StepState | None: ...
+
+    def reserve(
+        self,
+        step_id: UUID,
+        token: UUID,
+    ) -> Reservation: ...
+
+    def record_receipt(
+        self,
+        attempt_id: UUID,
+        outcome: ReceiptOutcome,
+        evidence: dict[str, Any],
+    ) -> Disposition: ...
+
+    def mark_unknown(self, attempt_id: UUID, reason: str) -> Disposition: ...
+
+
+class ResultRef(TypedDict):
+    result_ref: str
+    result_hash: str
+
+
+class ResultStore(Protocol):
+    """Protected artifacts. Read verifies the immutable reference and stored hash."""
+
+    def store_result(self, attempt_id: UUID, payload: Any) -> ResultRef: ...
+
+    def read_result(self, result_ref: str) -> Any: ...
+
+
+@dataclass(frozen=True)
+class PaidStepContext:
+    operation_id: UUID
+    token: UUID
+    stage: str
+    unit_key: str
+    store: PaidStepStore
+    results: ResultStore
+    actor_id: UUID | None = None
+    # A schema/normalizer change can invalidate reuse independently of a prompt version.
+    schema_version: str = "1"
+
+
+class PaidStepStopped(Exception):
+    """Propagates past interactive retries and fallbacks to the operation executor."""
+
+    def __init__(self, reason_code: str, *, retryable: bool = False) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+        self.retryable = retryable
+
+
+_current: ContextVar[PaidStepContext | None] = ContextVar("paid_step", default=None)
+
+
+@contextmanager
+def paid_step_scope(context: PaidStepContext) -> Iterator[None]:
+    reset = _current.set(context)
+    try:
+        yield
+    finally:
+        _current.reset(reset)
+
+
+def current_paid_step() -> PaidStepContext | None:
+    return _current.get()
+
+
+@dataclass(frozen=True)
+class PaidRequest:
+    url: str
+    key: str = field(repr=False)
+    body: dict[str, Any] = field(repr=False)
+    timeout: float
+    skill: str
+    instruction_version: str
+    unit_suffix: str | None = None
+    entity_type: str | None = None
+    entity_id: str | None = None
+
+
+def _digest(value: Any) -> str:
+    data = json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _identifier(value: Any) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,256}", value):
+        return value
+    return None
+
+
+def _usage(data: dict[str, Any]) -> dict[str, Any]:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    cost = usage.get("cost_rub")
+    values: dict[str, Any] = {}
+    if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < 1e12:
+        values.update(amount=cost, currency="RUB", cost_kind="provider_reported")
+    for key, alternate in (
+        ("prompt_tokens", "input_tokens"),
+        ("completion_tokens", "output_tokens"),
+    ):
+        value = usage.get(key, usage.get(alternate))
+        if type(value) is int and 0 <= value <= 2**31 - 1:
+            values[key] = value
+    return values
+
+
+def _reuse(
+    context: PaidStepContext,
+    step_id: UUID,
+    input_digest: str,
+    decode: Callable[[dict[str, Any]], T],
+) -> T:
+    stored = context.store.load(step_id)
+    if stored is None:
+        raise PaidStepStopped("invalid_result")
+    ref = stored["result_ref"]
+    if stored["state"] != "confirmed_result" or stored["input_digest"] != input_digest or not ref:
+        raise PaidStepStopped("invalid_result")
+    payload = context.results.read_result(ref)
+    if not isinstance(payload, dict) or _identifier(payload.get("model")) != stored["actual_model"]:
+        raise PaidStepStopped("model_mismatch")
+    return decode(payload)
+
+
+def _unknown(context: PaidStepContext, attempt_id: UUID, reason: str) -> Never:
+    context.store.mark_unknown(attempt_id, reason)
+    raise PaidStepStopped("payment_outcome_unknown")
+
+
+def _trace(
+    context: PaidStepContext,
+    attempt_id: UUID,
+    status: str,
+    evidence: dict[str, Any],
+    request: PaidRequest,
+    started: float,
+) -> None:
+    # The attempt UUID also keys the legacy trace, so retrying a local write cannot double count.
+    latency = round((time.perf_counter() - started) * 1000)
+    with session_factory().begin() as db:
+        db.execute(
+            insert(AiRun)
+            .values(
+                id=attempt_id,
+                skill=request.skill,
+                skill_version=request.instruction_version,
+                model=evidence.get("actual_model"),
+                status=status,
+                entity_type=request.entity_type,
+                entity_id=request.entity_id,
+                prompt_tokens=evidence.get("prompt_tokens"),
+                completion_tokens=evidence.get("completion_tokens"),
+                attempts=1,
+                latency_ms=latency,
+                error=evidence.get("error_code"),
+                created_by_id=context.actor_id,
+                cost_rub=evidence.get("amount"),
+            )
+            .on_conflict_do_nothing(index_elements=[AiRun.id])
+        )
+    evidence.update(ai_run_id=str(attempt_id), latency_ms=latency)
+
+
+def _receipt(
+    context: PaidStepContext,
+    attempt_id: UUID,
+    outcome: ReceiptOutcome,
+    evidence: dict[str, Any],
+    request: PaidRequest,
+    started: float,
+) -> None:
+    _trace(
+        context,
+        attempt_id,
+        "ok" if outcome == "confirmed_result" else "error",
+        evidence,
+        request,
+        started,
+    )
+    disposition = context.store.record_receipt(attempt_id, outcome, evidence)
+    if disposition not in ("recorded", "already_recorded"):
+        raise PaidStepStopped("payment_outcome_unknown")
+
+
+def execute_paid_step(
+    context: PaidStepContext,
+    request: PaidRequest,
+    decode: Callable[[dict[str, Any]], T],
+) -> T:
+    """Reserve once, perform one HTTP POST and persist the receipt before releasing a result."""
+    endpoint = urlsplit(request.url)
+    provider = endpoint.hostname
+    model = request.body.get("model")
+    if (
+        endpoint.scheme != "https"
+        or not provider
+        or endpoint.username is not None
+        or endpoint.query
+        or endpoint.fragment
+        or not isinstance(model, str)
+        or not model.strip()
+    ):
+        raise PaidStepStopped("input_changed")
+    unit = (
+        context.unit_key
+        if request.unit_suffix is None
+        else f"{context.unit_key}/{request.unit_suffix}"
+    )
+    fingerprint = _digest(
+        {
+            "endpoint": request.url,
+            "body": request.body,
+            "skill": request.skill,
+            "instruction_version": request.instruction_version,
+            "schema_version": context.schema_version,
+        }
+    )
+    store = context.store
+    step_id = store.prepare(
+        context.operation_id,
+        context.token,
+        context.stage,
+        unit,
+        fingerprint,
+        model,
+        provider,
+    )
+    reservation = store.reserve(step_id, context.token)
+    if reservation["status"] == "reused":
+        return _reuse(context, step_id, fingerprint, decode)
+    if reservation["status"] == "lost_lease":
+        raise PaidStepStopped("lost_lease")
+    if reservation["status"] == "blocked":
+        stored = store.load(step_id)
+        state = stored["state"] if stored is not None else None
+        reason = (
+            "payment_outcome_unknown"
+            if state in ("possibly_sent", "unknown")
+            else "operation_failed"
+        )
+        raise PaidStepStopped(reason)
+
+    attempt_id = reservation["attempt_id"]
+    client_request_id = reservation["client_request_id"]
+    if reservation["status"] != "reserved" or attempt_id is None or client_request_id is None:
+        raise PaidStepStopped("operation_failed")
+    started = time.perf_counter()
+    evidence: dict[str, Any] = {
+        "provider": provider,
+        "endpoint": endpoint.path,
+        "requested_model": model,
+        "instruction_version": request.instruction_version,
+        "schema_version": context.schema_version,
+    }
+    try:
+        with httpx.Client(
+            transport=httpx.HTTPTransport(retries=0),
+            follow_redirects=False,
+            trust_env=False,
+            timeout=request.timeout,
+        ) as client:
+            response = client.post(
+                request.url,
+                json=request.body,
+                headers={
+                    "Authorization": f"Bearer {request.key}",
+                    "X-Client-Request-Id": str(client_request_id),
+                },
+            )
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        evidence.update(
+            error_code="connection_not_established",
+            safe_to_retry=True,
+        )
+        _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
+        raise PaidStepStopped("connection_not_established", retryable=True) from None
+    except httpx.RequestError:
+        _unknown(context, attempt_id, "provider_response_lost")
+
+    request_id = _identifier(
+        response.headers.get("x-request-id") or response.headers.get("request-id")
+    )
+    reason = "provider_response_unclear"
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if request_id is None and isinstance(payload, dict):
+        request_id = _identifier(payload.get("request_id"))
+    if not isinstance(payload, dict):
+        payload = {}
+        unclear_body = True
+    else:
+        unclear_body = False
+    evidence.update(
+        provider_request_id=request_id,
+        provider_result_id=_identifier(payload.get("id")),
+        actual_model=_identifier(payload.get("model")),
+        responded_at=datetime.now(UTC).isoformat(),
+        **_usage(payload),
+    )
+    if unclear_body or (
+        response.status_code != 200
+        and not (
+            response.status_code in (400, 401, 403, 404, 405, 413, 415, 422)
+            and isinstance(payload.get("error"), dict)
+        )
+    ):
+        store.mark_unknown(attempt_id, reason)
+        if "amount" in evidence:
+            _receipt(context, attempt_id, "financial_only", evidence, request, started)
+        elif request_id:
+            # The queue port requires a reason code and accepts a financial receipt only with a
+            # known amount. Keep the correlation ID in the trace keyed by the attempt UUID.
+            evidence["error_code"] = f"{reason} (provider_request_id={request_id})"
+            _trace(context, attempt_id, "error", evidence, request, started)
+        raise PaidStepStopped("payment_outcome_unknown")
+    if response.status_code != 200:
+        evidence.update(error_code="provider_rejected", safe_to_retry=False)
+        _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
+        raise PaidStepStopped("provider_rejected")
+    try:
+        result = decode(payload)
+        if evidence["actual_model"] != model:
+            raise PaidStepStopped("model_mismatch")
+    except PaidStepStopped as exc:
+        evidence.update(error_code=exc.reason_code, safe_to_retry=False)
+        _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
+        raise
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        evidence.update(error_code="invalid_result", safe_to_retry=False)
+        _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
+        raise PaidStepStopped("invalid_result") from None
+    evidence.update(context.results.store_result(attempt_id, payload))
+    _receipt(context, attempt_id, "confirmed_result", evidence, request, started)
+    # The store must fence reuse too. A late receipt can account for spend, but does not grant ownership.
+    if store.reserve(step_id, context.token)["status"] != "reused":
+        raise PaidStepStopped("lost_lease")
+    return result

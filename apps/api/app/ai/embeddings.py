@@ -9,9 +9,11 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Sequence
+from functools import partial
 
 import httpx
 
+from app.ai.paid_steps import PaidRequest, PaidStepStopped, current_paid_step, execute_paid_step
 from app.config import get_settings
 from app.errors import ApiError
 
@@ -46,17 +48,64 @@ def _normalize(v: list[float]) -> list[float]:
     return [x / n for x in v]
 
 
+def _paid_vectors(payload: dict, count: int, dimensions: int) -> list[list[float]]:
+    rows = payload["data"]
+    if not isinstance(rows, list) or len(rows) != count:
+        raise PaidStepStopped("invalid_result")
+    by_index = {}
+    for row in rows:
+        index, vector = row["index"], row["embedding"]
+        if (
+            type(index) is not int
+            or not 0 <= index < count
+            or index in by_index
+            or not isinstance(vector, list)
+            or len(vector) != dimensions
+            or any(type(v) not in (float, int) or not math.isfinite(v) for v in vector)
+        ):
+            raise PaidStepStopped("invalid_result")
+        by_index[index] = _normalize(vector)
+    return [by_index[i] for i in range(count)]
+
+
 def embed(texts: Sequence[str]) -> list[list[float]]:
     """Векторы единичной длины (косинусная близость = скалярное произведение)."""
     if not texts:
         return []
+    context = current_paid_step()
     if _override is not None:
+        if context is not None:
+            raise PaidStepStopped("operation_failed")
         return [_normalize(v) for v in _override(texts)]
     s = get_settings()
     if not embeddings_configured():
         raise ApiError(503, "embeddings_not_configured", "Смысловой поиск не подключён")
     assert s.llm_base_url and s.llm_api_key
     out: list[list[float]] = []
+    if context is not None:
+        for i in range(0, len(texts), BATCH):
+            chunk = [t[:8000] for t in texts[i : i + BATCH]]
+            out.extend(
+                execute_paid_step(
+                    context,
+                    PaidRequest(
+                        f"{s.llm_base_url.rstrip('/')}/embeddings",
+                        s.llm_api_key.get_secret_value(),
+                        {
+                            "model": s.embedding_model,
+                            "input": chunk,
+                            "dimensions": s.embedding_dimensions,
+                        },
+                        s.llm_timeout_seconds,
+                        "embeddings",
+                        "1.0",
+                        unit_suffix=str(i // BATCH),
+                    ),
+                    partial(_paid_vectors, count=len(chunk), dimensions=s.embedding_dimensions),
+                )
+            )
+        return out
+
     with httpx.Client(timeout=s.llm_timeout_seconds) as client:
         for i in range(0, len(texts), BATCH):
             chunk = [t[:8000] for t in texts[i : i + BATCH]]

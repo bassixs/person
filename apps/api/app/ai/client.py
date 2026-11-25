@@ -19,6 +19,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from app.ai.paid_steps import PaidRequest, PaidStepStopped, current_paid_step, execute_paid_step
 from app.config import get_settings
 from app.db import session_factory
 from app.errors import ApiError
@@ -53,7 +54,7 @@ class OpenAICompatibleProvider:
         self.json_mode = s.llm_json_mode
         self.max_tokens = s.llm_max_tokens
 
-    def complete(self, messages: list[dict[str, str]]) -> Completion:
+    def request_body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -62,29 +63,37 @@ class OpenAICompatibleProvider:
         }
         if self.json_mode:
             body["response_format"] = {"type": "json_object"}
+        return body
+
+    def complete(self, messages: list[dict[str, str]]) -> Completion:
         r = httpx.post(
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.key}"},
-            json=body,
+            json=self.request_body(messages),
             timeout=self.timeout,
         )
         if r.status_code != 200:
             raise ApiError(502, "llm_failed", f"LLM-провайдер ответил ошибкой HTTP {r.status_code}")
         try:
-            data = r.json()
-            content = data["choices"][0]["message"]["content"]
-            if not isinstance(content, str):
-                raise ValueError
-            usage = data.get("usage") or {}
+            return _completion(r.json())
         except (ValueError, TypeError, KeyError, IndexError) as e:
             raise ApiError(502, "llm_failed", "Некорректный формат ответа LLM-провайдера") from e
-        return Completion(
-            text=content,
-            model=data["model"] if isinstance(data.get("model"), str) else None,
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            cost_rub=usage.get("cost_rub", usage.get("cost")),
-        )
+
+
+def _completion(data: dict[str, Any]) -> Completion:
+    content = data["choices"][0]["message"]["content"]
+    if not isinstance(content, str):
+        raise ValueError("Отсутствует текст ответа")
+    usage = data.get("usage") or {}
+    if not isinstance(usage, dict):
+        raise ValueError("Некорректный формат usage")
+    return Completion(
+        text=content,
+        model=data["model"] if isinstance(data.get("model"), str) else None,
+        prompt_tokens=usage.get("prompt_tokens"),
+        completion_tokens=usage.get("completion_tokens"),
+        cost_rub=usage.get("cost_rub", usage.get("cost")),
+    )
 
 
 # Подмена провайдера в тестах (никогда не используется в рабочем коде).
@@ -150,6 +159,33 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
         {"role": "system", "content": call.system},
         {"role": "user", "content": call.user},
     ]
+    context = current_paid_step()
+    if context is not None:
+        if not isinstance(provider, OpenAICompatibleProvider):
+            raise PaidStepStopped("operation_failed")
+
+        def decode(payload: dict[str, Any]) -> tuple[T, str]:
+            completion = _completion(payload)
+            if call.require_model_match and (not call.model or completion.model != call.model):
+                raise PaidStepStopped("model_mismatch")
+            result = schema.model_validate(_parse_json(completion.text))
+            return result, completion.model or provider.model
+
+        return execute_paid_step(
+            context,
+            PaidRequest(
+                f"{provider.base_url}/chat/completions",
+                provider.key,
+                provider.request_body(messages),
+                provider.timeout,
+                call.skill,
+                call.version,
+                entity_type=call.entity_type,
+                entity_id=call.entity_id,
+            ),
+            decode,
+        )
+
     started = time.perf_counter()
     prompt_tokens = completion_tokens = 0
     cost = 0.0

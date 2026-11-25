@@ -13,6 +13,7 @@ from uuid import UUID
 
 import httpx
 
+from app.ai.paid_steps import PaidRequest, PaidStepStopped, current_paid_step, execute_paid_step
 from app.config import get_settings
 from app.db import session_factory
 from app.models import AiRun
@@ -105,6 +106,37 @@ def decide(
     if not decisions_configured():
         raise DecisionsUnavailable("Decisions не настроен")
     provider: DecisionsProvider = _override or AitunnelDecisions()
+    context = current_paid_step()
+    if context is not None:
+        if not isinstance(provider, AitunnelDecisions):
+            raise PaidStepStopped("operation_failed")
+
+        def decode(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            answers = payload.get("answers")
+            if not isinstance(answers, dict):
+                raise PaidStepStopped("invalid_result")
+            try:
+                _validate_answers(answers, questions)
+            except DecisionsUnavailable:
+                raise PaidStepStopped("invalid_result") from None
+            model = payload.get("model")
+            return answers, model if isinstance(model, str) and model else provider.model
+
+        return execute_paid_step(
+            context,
+            PaidRequest(
+                provider.url,
+                provider.key,
+                {"model": provider.model, "state": state, "questions": questions},
+                30,
+                skill,
+                "1.0",
+                entity_type=entity_type,
+                entity_id=entity_id,
+            ),
+            decode,
+        )
+
     started = time.perf_counter()
     error: str | None = None
     usage: dict[str, Any] = {}

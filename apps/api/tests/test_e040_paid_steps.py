@@ -1,0 +1,491 @@
+"""E040-30A: deterministic contract tests with a ledger and a separate HTTP counter."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from multiprocessing import get_context
+from multiprocessing.managers import BaseManager
+from threading import Event, Lock
+from uuid import uuid4
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import select
+
+from app.ai import client, decisions, embeddings
+from app.ai.paid_steps import (
+    PaidRequest,
+    PaidStepContext,
+    PaidStepStopped,
+    execute_paid_step,
+    paid_step_scope,
+)
+from app.ai.validator import ValidationOut
+from app.config import get_settings
+from app.db import session_factory
+from app.models import AiRun
+
+
+class Crash(BaseException):
+    pass
+
+
+class Ledger:
+    """Shared store across executions. Reserve commits before returning the send right."""
+
+    def __init__(self):
+        self.token = uuid4()
+        self.steps = {}
+        self.rows = {}
+        self.attempts = {}
+        self.receipts = []
+        self.unknown_reasons = []
+        self.artifacts = {}
+        self.lock = Lock()
+        self.break_reserve = False
+        self.break_receipt = False
+
+    def prepare(
+        self, operation_id, token, stage, unit_key, input_digest, requested_model, provider
+    ):
+        key = (operation_id, stage, unit_key, input_digest)
+        with self.lock:
+            if token != self.token:
+                raise PaidStepStopped("lost_lease")
+            if key not in self.steps:
+                self.steps[key] = uuid4()
+                self.rows[self.steps[key]] = {
+                    "state": "prepared",
+                    "result_ref": None,
+                    "input_digest": input_digest,
+                    "actual_model": None,
+                    "attempt_count": 0,
+                }
+            return self.steps[key]
+
+    def load(self, step_id):
+        with self.lock:
+            return dict(self.rows[step_id])
+
+    def reserve(self, step_id, token):
+        with self.lock:
+            if token != self.token:
+                return {"status": "lost_lease", "attempt_id": None, "client_request_id": None}
+            row = self.rows[step_id]
+            if row["state"] == "confirmed_result":
+                return {"status": "reused", "attempt_id": None, "client_request_id": None}
+            if row["state"] != "prepared" or row["attempt_count"] >= 3:
+                return {"status": "blocked", "attempt_id": None, "client_request_id": None}
+            row["state"] = "possibly_sent"
+            row["attempt_count"] += 1
+            attempt_id = uuid4()
+            self.attempts[attempt_id] = step_id
+            if self.break_reserve:
+                raise Crash
+            return {"status": "reserved", "attempt_id": attempt_id, "client_request_id": attempt_id}
+
+    def record_receipt(self, attempt_id, outcome, evidence):
+        with self.lock:
+            if self.break_receipt:
+                raise Crash
+            row = self.rows[self.attempts[attempt_id]]
+            self.receipts.append((attempt_id, outcome, evidence))
+            if row["state"] != "unknown":
+                row.update(
+                    state="prepared" if evidence.get("safe_to_retry") else outcome,
+                    result_ref=evidence.get("result_ref"),
+                    actual_model=evidence.get("actual_model"),
+                )
+            return "recorded"
+
+    def mark_unknown(self, attempt_id, reason):
+        with self.lock:
+            self.rows[self.attempts[attempt_id]]["state"] = "unknown"
+            self.unknown_reasons.append(reason)
+            return "recorded"
+
+    def current_token(self):
+        return self.token
+
+    def recover(self):
+        with self.lock:
+            self.token = uuid4()
+            for row in self.rows.values():
+                if row["state"] == "possibly_sent":
+                    row["state"] = "unknown"
+
+    def store_result(self, attempt_id, payload):
+        ref = f"pg:{attempt_id}"
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        self.artifacts[ref] = (digest, payload)
+        return {"result_ref": ref, "result_hash": digest}
+
+    def read_result(self, result_ref):
+        digest, data = self.artifacts[result_ref]
+        encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        assert hashlib.sha256(encoded.encode()).hexdigest() == digest
+        return data
+
+
+@pytest.fixture
+def bench(monkeypatch):
+    settings = get_settings()
+    for key, value in {
+        "llm_base_url": "https://synthetic.invalid/v1",
+        "llm_api_key": SecretStr("fixture-only"),
+        "llm_model": "main",
+        "llm_model_final": "final",
+        "decisions_model": "decider",
+        "embedding_model": "vectors",
+        "embedding_dimensions": 2,
+    }.items():
+        monkeypatch.setattr(settings, key, value)
+    ledger = Ledger()
+    return ledger, PaidStepContext(uuid4(), ledger.token, "validation", "final", ledger, ledger)
+
+
+def register_transport(monkeypatch, send):
+    def make_transport(*, retries):
+        assert retries == 0
+        return httpx.MockTransport(send)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", make_transport)
+
+
+def check(context):
+    with paid_step_scope(context):
+        return client.run_skill(
+            client.SkillCall(
+                "persona-validator",
+                "1.0",
+                "Синтетический вход",
+                "Паспорт",
+                None,
+                "persona",
+                "fixture",
+                model="final",
+                require_model_match=True,
+            ),
+            ValidationOut,
+        )
+
+
+def answer(text='{"issues":[]}', model="final", usage=None):
+    return httpx.Response(
+        200,
+        headers={"x-request-id": "provider-request"},
+        json={
+            "id": "provider-result",
+            "model": model,
+            "choices": [{"message": {"content": text}}],
+            "usage": usage,
+        },
+    )
+
+
+def test_reuse_and_provider_receipt(bench, monkeypatch):
+    ledger, context = bench
+    requests = []
+
+    def send(request):
+        requests.append(request)
+        assert next(iter(ledger.rows.values()))["state"] == "possibly_sent"
+        return answer(usage={"cost_rub": 0, "prompt_tokens": 7})
+
+    register_transport(monkeypatch, send)
+    assert check(context)[1] == "final"
+    assert check(context)[1] == "final"
+    assert len(requests) == len(ledger.receipts) == 1
+    attempt, outcome, evidence = ledger.receipts[0]
+    assert requests[0].headers["x-client-request-id"] == str(attempt)
+    assert outcome == "confirmed_result"
+    assert evidence["provider_request_id"] == "provider-request"
+    assert evidence["provider_result_id"] == "provider-result"
+    assert evidence["actual_model"] == evidence["requested_model"] == "final"
+    assert evidence["amount"] == 0 and evidence["currency"] == "RUB"
+    assert evidence["prompt_tokens"] == 7 and evidence["result_hash"]
+    assert "fixture-only" not in repr(evidence) and "Паспорт" not in repr(evidence)
+    with session_factory()() as db:
+        trace = db.get(AiRun, attempt)
+        assert trace is not None and trace.cost_rub == 0 and trace.entity_id == "fixture"
+        assert trace.model == "final" and evidence["ai_run_id"] == str(attempt)
+
+
+@pytest.mark.parametrize(
+    "failure, expected", [("lost", 1), ("after_send", 1), ("before_send", 0), ("before_commit", 1)]
+)
+def test_unknown_never_resends(bench, monkeypatch, failure, expected):
+    ledger, context = bench
+    count = 0
+
+    def send(request):
+        nonlocal count
+        count += 1
+        if failure == "lost":
+            raise httpx.ReadTimeout("dropped response")
+        if failure == "after_send":
+            raise Crash
+        return answer()
+
+    register_transport(monkeypatch, send)
+    ledger.break_reserve = failure == "before_send"
+    ledger.break_receipt = failure == "before_commit"
+    with pytest.raises(PaidStepStopped if failure == "lost" else Crash):
+        check(context)
+    assert count == expected
+    for _ in range(4):
+        ledger.recover()
+        with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+            check(replace(context, token=ledger.token))
+        assert count == expected
+    assert not ledger.receipts
+
+
+def test_concurrent_delivery_and_late_receipt(bench, monkeypatch):
+    ledger, context = bench
+    entered, release = Event(), Event()
+    count = 0
+
+    def send(request):
+        nonlocal count
+        count += 1
+        entered.set()
+        assert release.wait(5)
+        return answer(usage={"cost_rub": 1.25})
+
+    register_transport(monkeypatch, send)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        pending = workers.submit(check, context)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+                check(context)
+            ledger.recover()
+            with pytest.raises(PaidStepStopped, match="lost_lease"):
+                check(context)
+            assert count == 1
+        finally:
+            release.set()
+        with pytest.raises(PaidStepStopped, match="lost_lease"):
+            pending.result(timeout=5)
+    assert len(ledger.receipts) == count == 1
+    assert ledger.receipts[0][2]["amount"] == 1.25
+    with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+        check(replace(context, token=ledger.token))
+    assert count == 1
+
+
+@pytest.mark.parametrize(
+    "outcome, code",
+    [
+        ("invalid_json", "invalid_result"),
+        ("critical_bad_path", "invalid_result"),
+        ("wrong_model", "model_mismatch"),
+        ("missing_model", "model_mismatch"),
+        ("403", "provider_rejected"),
+        ("503", "payment_outcome_unknown"),
+        ("307", "payment_outcome_unknown"),
+    ],
+)
+def test_nested_chat_retries_do_not_send(bench, monkeypatch, outcome, code):
+    ledger, context = bench
+    count = 0
+
+    def send(request):
+        nonlocal count
+        count += 1
+        if outcome.isdigit():
+            return httpx.Response(
+                int(outcome),
+                json={"error": {}},
+                headers={
+                    "location": "https://synthetic.invalid/elsewhere",
+                    "x-request-id": "rejected-request",
+                },
+            )
+        if outcome == "wrong_model":
+            return answer(model="other", usage={"cost_rub": 2})
+        if outcome == "missing_model":
+            return answer(model=None)
+        if outcome == "critical_bad_path":
+            return answer(
+                json.dumps(
+                    {
+                        "issues": [
+                            {
+                                "severity": "critical",
+                                "kind": "contradiction",
+                                "title": "Synthetic",
+                                "explanation": "Synthetic",
+                                "field_paths": ["unknown.field"],
+                            }
+                        ]
+                    }
+                )
+            )
+        return answer(text="invalid json")
+
+    register_transport(monkeypatch, send)
+    with pytest.raises(PaidStepStopped, match=code):
+        check(context)
+    with pytest.raises(PaidStepStopped):
+        check(context)
+    assert count == 1
+    if code != "payment_outcome_unknown":
+        _, status, evidence = ledger.receipts[0]
+        assert status == "confirmed_error" and evidence["safe_to_retry"] is False
+        assert evidence.get("amount") == (2 if outcome == "wrong_model" else None)
+    else:
+        assert ledger.unknown_reasons == ["provider_response_unclear"]
+        with session_factory()() as db:
+            trace = db.scalar(select(AiRun).where(AiRun.id.in_(list(ledger.attempts))))
+            assert (
+                trace
+                and trace.error
+                == "provider_response_unclear (provider_request_id=rejected-request)"
+            )
+            assert trace.cost_rub is None
+
+
+def test_safe_connect_errors_spend_at_most_three_reservations(bench, monkeypatch):
+    ledger, context = bench
+    connects = 0
+
+    def send(request):
+        nonlocal connects
+        connects += 1
+        raise httpx.ConnectTimeout("unreachable before sending data")
+
+    register_transport(monkeypatch, send)
+    for _ in range(3):
+        with pytest.raises(PaidStepStopped) as caught:
+            check(context)
+        assert caught.value.retryable
+    with pytest.raises(PaidStepStopped) as caught:
+        check(context)
+    assert not caught.value.retryable
+    assert connects == len(ledger.receipts) == 3
+    assert all(evidence.get("amount") is None for _, _, evidence in ledger.receipts)
+
+
+def test_decisions_empty_stops_instead_of_fallback(bench, monkeypatch):
+    ledger, context = bench
+    requests = []
+
+    def send(request):
+        requests.append(request)
+        return httpx.Response(200, json={"answers": {}, "usage": {"cost_rub": 0.2}})
+
+    register_transport(monkeypatch, send)
+    with paid_step_scope(replace(context, stage="decisions", unit_key="case-a")):
+        with pytest.raises(PaidStepStopped, match="invalid_result"):
+            decisions.decide(
+                "judge",
+                {},
+                {"a": {"type": "noul"}},
+                actor_id=None,
+                entity_type="persona",
+                entity_id="fixture",
+            )
+    assert len(requests) == 1
+    assert ledger.receipts[0][2]["amount"] == 0.2
+
+
+def test_embeddings_stop_at_unknown_batch_after_reusing_first(bench, monkeypatch):
+    ledger, context = bench
+    requests = []
+    monkeypatch.setattr(embeddings, "BATCH", 1)
+
+    def send(request):
+        requests.append(request)
+        if len(requests) == 2:
+            return httpx.Response(429, json={"error": {}})
+        return httpx.Response(
+            200, json={"model": "vectors", "data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+        )
+
+    register_transport(monkeypatch, send)
+    for _ in range(2):
+        with paid_step_scope(replace(context, stage="index", unit_key="document")):
+            with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+                embeddings.embed(["one", "two", "three"])
+    assert [json.loads(r.content)["input"] for r in requests] == [["one"], ["two"]]
+    assert len(ledger.receipts) == 1
+
+
+class LedgerManager(BaseManager):
+    pass
+
+
+LedgerManager.register("ledger", Ledger)
+
+
+def _crashing_worker(context, counter):
+    def send(request):
+        with counter.get_lock():
+            counter.value += 1
+        os._exit(73)
+
+    httpx.HTTPTransport = lambda *, retries: httpx.MockTransport(send)
+    execute_paid_step(
+        context,
+        PaidRequest(
+            "https://synthetic.invalid/v1/chat/completions",
+            "fixture",
+            {"model": "final"},
+            5,
+            "validator",
+            "1",
+        ),
+        lambda payload: payload,
+    )
+
+
+def test_process_exit_after_send_and_repeated_delivery(monkeypatch):
+    mp = get_context("spawn")
+    counter = mp.Value("i", 0)
+    with LedgerManager(ctx=mp) as manager:
+        ledger = manager.ledger()
+        context = PaidStepContext(
+            uuid4(), ledger.current_token(), "validation", "final", ledger, ledger
+        )
+        worker = mp.Process(target=_crashing_worker, args=(context, counter))
+        worker.start()
+        try:
+            worker.join(20)
+            assert worker.exitcode == 73
+            assert counter.value == 1
+
+            def unexpected(request):
+                with counter.get_lock():
+                    counter.value += 1
+                raise AssertionError("delivery sent again")
+
+            register_transport(monkeypatch, unexpected)
+            request = PaidRequest(
+                "https://synthetic.invalid/v1/chat/completions",
+                "fixture",
+                {"model": "final"},
+                5,
+                "validator",
+                "1",
+            )
+            for _ in range(3):
+                ledger.recover()
+                with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+                    execute_paid_step(
+                        replace(context, token=ledger.current_token()),
+                        request,
+                        lambda payload: payload,
+                    )
+            assert counter.value == 1
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(5)
