@@ -324,21 +324,9 @@ def activate(
 
     # Reload under the same row lock used by archive; the route may have read stale state.
     db.refresh(persona, with_for_update={"of": Persona})
-    if persona.status == "archived":
-        raise ApiError(
-            409,
-            "activation_blocked",
-            "Активация заблокирована: устраните блокирующие условия",
-            [
-                {
-                    "code": "persona_archived",
-                    "message": "Личность в архиве: сначала верните её из архива",
-                }
-            ],
-        )
     db.scalar(select(PersonaVersion.id).where(PersonaVersion.id == version.id).with_for_update())
     db.refresh(version)
-    blockers = activation_blockers(db, version)
+    blockers = activation_blockers(db, persona, version)
     if blockers:
         raise ApiError(
             409,

@@ -190,8 +190,8 @@ export function ValidationCard({
       {run?.status === "done" && (
         <div className="mt-3 space-y-3">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className={clsx("chip", run.is_current ? "border-success/40 text-success" : "border-warning/50 text-warning")}>
-              {run.is_current ? "актуальна" : "устарела: паспорт менялся"}
+            <span className={clsx("chip", run.is_current ? "text-muted" : "border-warning/50 text-warning")}>
+              {run.is_current ? "Содержимое версии совпадает" : "Содержимое версии изменилось"}
             </span>
             <span className="chip text-muted">{run.kind === "final" ? "финальная" : "обычная"}</span>
             {run.finished_at && <span className="text-muted">{fmtDateTime(run.finished_at)}</span>}
@@ -234,7 +234,7 @@ export function ValidationCard({
 export function FinalCheckBlock({ persona, canRun }: { persona: PersonaDetail; canRun: boolean }) {
   const runs = useValidations(persona.id);
   const start = useStartValidation(persona.id);
-  const final = (runs.data ?? []).find((r) => r.kind === "final");
+  const final = (runs.data ?? []).find((r) => r.kind === "final" && r.version_id === persona.draft_version?.id);
   const running = busy(final);
   const current = final?.status === "done" && final.is_current;
   return (
@@ -249,8 +249,8 @@ export function FinalCheckBlock({ persona, canRun }: { persona: PersonaDetail; c
         </p>
       )}
       {current && (
-        <p className={clsx("mt-2 text-sm", final.critical_count ? "text-danger" : "text-success")}>
-          {final.critical_count ? `Критических противоречий: ${final.critical_count}` : "Критических противоречий нет"}
+        <p className={clsx("mt-2 text-sm", final.critical_count ? "text-danger" : "text-muted")}>
+          {final.critical_count ? `Критических противоречий: ${final.critical_count}` : "В отчёте нет критических противоречий"}
           {final.warning_count > 0 && <span className="text-muted"> · уточнить: {final.warning_count}</span>}
         </p>
       )}

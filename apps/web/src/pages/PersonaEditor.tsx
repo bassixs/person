@@ -141,7 +141,7 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
       onOpenChange(false);
     },
   });
-  const rejected = act.error instanceof ApiError && act.error.code === "activation_blocked" && Array.isArray(act.error.details)
+  const rejected = act.submittedAt >= check.dataUpdatedAt && act.error instanceof ApiError && act.error.code === "activation_blocked" && Array.isArray(act.error.details)
     ? act.error.details as ActivationCheck["blockers"]
     : null;
   const blockers = rejected ?? check.data?.blockers ?? [];

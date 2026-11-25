@@ -122,8 +122,8 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
         {run?.status === "done" && (
           <>
             <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span className={clsx("chip", run.is_current ? "border-success/40 text-success" : "border-warning/50 text-warning")}>
-                {run.is_current ? "актуален" : `устарел: v${run.version_label ?? "?"} менялась`}
+              <span className={clsx("chip", run.is_current ? "text-muted" : "border-warning/50 text-warning")}>
+                {run.is_current ? "Содержимое версии совпадает" : "Содержимое версии изменилось"}
               </span>
               <VerdictChip v="pass" /> {run.pass_count}
               <VerdictChip v="warning" /> {run.warning_count}
@@ -178,7 +178,7 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
                     )}
                   </div>
                   <div className="text-[11px] text-muted">
-                    {fmtDateTime(r.created_at)} {r.is_current ? "· актуален" : ""}
+                    {fmtDateTime(r.created_at)} {r.is_current ? "· содержимое версии совпадает" : ""}
                   </div>
                 </button>
               </li>
@@ -201,7 +201,7 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
 /** Статус лаборатории для диалога активации. */
 export function LabStatusBlock({ persona }: { persona: PersonaDetail }) {
   const q = useLab(persona.id);
-  const run = q.data?.runs.find((r) => r.status === "done" && r.is_current) ?? q.data?.runs[0];
+  const run = q.data?.runs.find((r) => r.version_id === persona.draft_version?.id);
   return (
     <div className="rounded-ui border border-line p-3">
       <div className="text-sm font-semibold text-fg">Лаборатория</div>
@@ -212,12 +212,12 @@ export function LabStatusBlock({ persona }: { persona: PersonaDetail }) {
         </p>
       )}
       {run?.status === "done" && (
-        <p className={clsx("mt-1 text-sm", !run.is_current ? "text-warning" : run.critical_count ? "text-danger" : "text-success")}>
+        <p className={clsx("mt-1 text-sm", !run.is_current ? "text-warning" : run.critical_count ? "text-danger" : "text-muted")}>
           {!run.is_current
             ? "Последний прогон устарел — паспорт менялся"
             : run.critical_count
               ? `Critical: ${run.critical_count}`
-              : `Critical нет · warning: ${run.warning_count}`}
+              : `В отчёте нет критических замечаний. Предупреждений: ${run.warning_count}`}
         </p>
       )}
     </div>

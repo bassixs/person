@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.ai import lab as lab_skill
 from app.ai import report_rules
 from app.config import model_for
-from app.models import AuditEvent, LabRun, PersonaVersion, ValidationRun
+from app.models import AuditEvent, LabRun, Persona, PersonaVersion, ValidationRun
 from app.passport import Passport
 
 
@@ -54,7 +54,9 @@ def _confirmed(
     return all(events[0].details.get(key) == value for key, value in expected.items())
 
 
-def activation_blockers(db: Session, version: PersonaVersion) -> list[Blocker]:
+def activation_blockers(db: Session, persona: Persona, version: PersonaVersion) -> list[Blocker]:
+    if persona.status == "archived":
+        return [Blocker("persona_archived", "Личность в архиве: сначала верните её из архива")]
     blockers: list[Blocker] = []
     if version.state != "draft":
         blockers.append(Blocker("not_draft", "Активировать можно только черновик"))

@@ -309,7 +309,7 @@ def create_version(persona_id: UUID, db: DB, p: CurrentUser, request: Request) -
 def activation_check(persona_id: UUID, version_id: UUID, db: DB, p: CurrentUser) -> dict:
     persona = svc.visible_persona(db, p, persona_id)
     v = svc.visible_version(db, p, persona, version_id)
-    blockers = activation_blockers(db, v)
+    blockers = activation_blockers(db, persona, v)
     return {
         "version_id": str(v.id),
         "content_hash": v.content_hash,

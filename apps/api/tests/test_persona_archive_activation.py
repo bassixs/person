@@ -1,56 +1,38 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from threading import Event
-from uuid import UUID
 
 import pytest
 
-from app.ai.lab import SUITE, SUITE_VERSION
-from app.db import session_factory
-from app.models import LabResult, LabRun, ValidationRun
+from app.ai.client import set_provider_override
+from app.config import get_settings
 from app.services import personas
+from tests.test_lab_activation import CLEAN, SIM, ScriptedLLM, judge
 
 
-def _completed_checks(persona_id, version):
-    # Persist successful reports independently of the AI providers.
-    run_fields = {
-        "persona_id": UUID(persona_id),
-        "version_id": UUID(version["id"]),
-        "content_hash": version["content_hash"],
-        "status": "done",
-        "finished_at": datetime.now(UTC),
-    }
-    with session_factory()() as db:
-        db.add(ValidationRun(kind="final", summary="Проверка пройдена", **run_fields))
-        db.add(
-            LabRun(
-                suite_version=SUITE_VERSION,
-                pass_count=len(SUITE),
-                results=[
-                    LabResult(
-                        position=position,
-                        lab_group=case.group,
-                        case_key=case.key,
-                        prompt=case.prompt,
-                        response="Тестовый ответ",
-                        verdict="pass",
-                    )
-                    for position, case in enumerate(SUITE)
-                ],
-                **run_fields,
-            )
-        )
-        db.commit()
+def _completed_checks(api, path):
+    set_provider_override(ScriptedLLM(CLEAN, SIM, judge()))
+    try:
+        for url, body in (("validations", {"kind": "final"}), ("lab/runs", {})):
+            response = api.post(f"{path}/{url}", json=body)
+            assert response.status_code == 202, response.text
+        version_id = api.get(path).json()["draft_version"]["id"]
+        check = api.get(f"{path}/activation-check", params={"version_id": version_id})
+        assert check.json()["blockers"] == []
+    finally:
+        set_provider_override(None)
 
 
 @pytest.fixture
-def ready_persona(client_for):
+def ready_persona(client_for, monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_base_url", "https://synthetic.invalid")
+    monkeypatch.setattr(get_settings(), "llm_model_final", ScriptedLLM.model)
     api = client_for("editor@example.org", ["editor"])
     response = api.post("/api/v1/personas", json={"display_name": "Готовая персона"})
     assert response.status_code == 201, response.text
     data = response.json()
-    _completed_checks(data["id"], data["draft_version"])
-    return api, f"/api/v1/personas/{data['id']}", data["draft_version"]["id"]
+    path = f"/api/v1/personas/{data['id']}"
+    _completed_checks(api, path)
+    return api, path, data["draft_version"]["id"]
 
 
 def _assert_archive_blocker(response):
@@ -66,7 +48,7 @@ def test_archived_persona_cannot_replace_active_version(ready_persona):
     response = api.post(f"{path}/versions")
     assert response.status_code == 201, response.text
     version = response.json()
-    _completed_checks(path.rsplit("/", 1)[1], version)
+    _completed_checks(api, path)
     body = {"version_id": version["id"]}
 
     response = api.post(f"{path}/archive")
@@ -76,6 +58,8 @@ def test_archived_persona_cannot_replace_active_version(ready_persona):
     assert before["active_version"]["id"] == original_id
     assert before["draft_version"]["id"] == version["id"]
 
+    preview = api.get(f"{path}/activation-check", params=body)
+    assert [b["code"] for b in preview.json()["blockers"]] == ["persona_archived"]
     _assert_archive_blocker(api.post(f"{path}/activate", json=body))
     assert api.get(path).json() == before
     events = api.get(f"{path}/history").json()

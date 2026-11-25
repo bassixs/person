@@ -15,8 +15,8 @@ const TONE: Record<ClaimStatus, string> = {
   stale: "border-warning/40 text-warning",
 };
 
-export function ClaimStatusChip({ status }: { status: ClaimStatus }) {
-  return <span className={clsx("chip", TONE[status])}>{CLAIM_STATUS_LABEL[status]}</span>;
+export function ClaimStatusChip({ status, outsideValidity = false }: { status: ClaimStatus; outsideValidity?: boolean }) {
+  return <span className={clsx("chip", TONE[status])}>{outsideValidity ? "Вне срока действия" : CLAIM_STATUS_LABEL[status]}</span>;
 }
 
 const emptySource = (): ClaimSource => ({ title: "", url: "", quote: "", location: "" });
@@ -281,7 +281,7 @@ export function ClaimsPanel({
           <article key={c.id} className={clsx("panel p-4", e?.flag && "border-warning/50")}>
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <ClaimStatusChip status={status} />
+                <ClaimStatusChip status={status} outsideValidity={status === "stale" && c.status === "verified" && !e?.flag} />
                 {status !== c.status && <span className="text-xs text-muted">в версии: {CLAIM_STATUS_LABEL[c.status]}</span>}
                 <span className="chip border-line text-muted">{c.kind === "operational" ? "оперативное" : "устойчивое"}</span>
                 {c.origin !== "editor" && <span className="chip border-line text-muted">{c.origin === "ai_suggestion" ? "из предложения ИИ" : c.origin}</span>}
