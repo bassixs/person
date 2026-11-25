@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     max_bot_token: SecretStr | None = None
     max_api_base_url: str = "https://platform-api2.max.ru"
 
+    # External dispatch remains disabled after restoring a database, even if its epoch was open.
+    queue_execution_enabled: bool = False
+    queue_max_attempts: int = Field(default=3, ge=1, le=10)
+    queue_heartbeat_seconds: int = Field(default=10, ge=1, le=60)
+    queue_lease_seconds: int = Field(default=60, ge=5, le=600)
+    queue_retry_delay_seconds: int = Field(default=15, ge=1, le=300)
+    queue_redispatch_seconds: int = Field(default=60, ge=5, le=600)
+
     redis_url: str = "redis://localhost:6379/0"
 
 

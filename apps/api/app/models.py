@@ -7,6 +7,7 @@
 
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -20,6 +21,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -57,6 +59,271 @@ class TimestampMixin:
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+# E-040. Queue state and the payment ledger are separate from domain reports.
+QUEUE_KINDS = ("validation", "lab", "understanding", "monitor", "index", "signal")
+QUEUE_ACTIVE = ("queued", "running", "retry")
+QUEUE_STATES = ("held", *QUEUE_ACTIVE, "unknown", "done", "failed")
+RUN_KINDS_SQL = "kind IN ('validation','lab','understanding','monitor')"
+
+
+class QueueEpoch(Base):
+    __tablename__ = "queue_epochs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    actor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    reason: Mapped[str] = mapped_column(String(500))
+
+
+class QueueControl(Base):
+    __tablename__ = "queue_control"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint("mode IN ('closed','open','draining')", name="mode_valid"),
+        CheckConstraint("mode = 'closed' OR epoch_id IS NOT NULL", name="open_requires_epoch"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    mode: Mapped[str] = mapped_column(String(16), server_default="closed")
+    epoch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("queue_epochs.id"))
+    maintenance_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        CheckConstraint(f"kind IN {QUEUE_KINDS}", name="kind_valid"),
+        CheckConstraint(f"state IN {QUEUE_STATES}", name="state_valid"),
+        CheckConstraint(
+            "attempt BETWEEN 0 AND max_attempts AND max_attempts BETWEEN 1 AND 10 AND revision > 0",
+            name="limits_valid",
+        ),
+        CheckConstraint(
+            "(state = 'running') = (claim_token IS NOT NULL AND lease_until IS NOT NULL "
+            "AND lock_pid IS NOT NULL AND lock_backend_start IS NOT NULL)",
+            name="lease_valid",
+        ),
+        CheckConstraint(
+            "state NOT IN ('queued','running','retry') OR (epoch_id IS NOT NULL "
+            "AND queued_at IS NOT NULL AND available_at IS NOT NULL)",
+            name="admission_required",
+        ),
+        CheckConstraint(
+            "scheduled_for IS NULL OR (kind = 'monitor' AND trigger = 'schedule')",
+            name="schedule_valid",
+        ),
+        CheckConstraint(
+            "kind <> 'monitor' OR (domain_key = scope_key AND "
+            "(trigger = 'schedule') = (scheduled_for IS NOT NULL))",
+            name="monitor_key_valid",
+        ),
+        Index("ix_jobs_due", "epoch_id", "state", "available_at"),
+        Index("ix_jobs_lease", "state", "lease_until"),
+        Index("ix_jobs_scope", "kind", "scope_key"),
+        Index(
+            "uq_jobs_active_key",
+            "kind",
+            "domain_key",
+            unique=True,
+            postgresql_where=text(f"state IN {QUEUE_ACTIVE}"),
+        ),
+        Index(
+            "uq_jobs_domain_run",
+            "kind",
+            "domain_id",
+            unique=True,
+            postgresql_where=text(RUN_KINDS_SQL),
+        ),
+        Index(
+            "uq_jobs_generation",
+            "kind",
+            "domain_id",
+            "domain_key",
+            unique=True,
+            postgresql_where=text("kind IN ('index','signal') AND parent_id IS NULL"),
+        ),
+        UniqueConstraint("kind", "scope_key", "scheduled_for", name="uq_jobs_schedule"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    kind: Mapped[str] = mapped_column(String(32))
+    domain_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    domain_key: Mapped[str] = mapped_column(String(256))
+    scope_key: Mapped[str] = mapped_column(String(256))
+    input_digest: Mapped[str] = mapped_column(String(64))
+    inputs: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    trigger: Mapped[str] = mapped_column(String(32))
+    admission: Mapped[str] = mapped_column(String(32))
+    epoch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("queue_epochs.id"))
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("background_jobs.id"), unique=True
+    )
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(16))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    claim_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lock_pid: Mapped[int | None] = mapped_column(Integer)
+    lock_backend_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason_code: Mapped[str | None] = mapped_column(String(48))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class QueueScope(Base):
+    __tablename__ = "queue_scopes"
+
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    blocked_operation_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("background_jobs.id"))
+
+
+class QueueScheduleSlot(Base):
+    __tablename__ = "queue_schedule_slots"
+
+    scope_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    operation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("background_jobs.id"))
+
+
+class QueueIntent(Base):
+    __tablename__ = "queue_intents"
+
+    actor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    key: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    operation_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("background_jobs.id"))
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class QueueRetryAuthorization(Base):
+    __tablename__ = "queue_retry_authorizations"
+    __table_args__ = (
+        CheckConstraint("length(btrim(reason)) BETWEEN 1 AND 500", name="reason_valid"),
+        CheckConstraint("acknowledged", name="risk_acknowledged"),
+    )
+
+    parent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("background_jobs.id"), primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("background_jobs.id"), unique=True)
+    attempt_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("queue_paid_attempts.id"), unique=True
+    )
+    actor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    intent_key: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    reason: Mapped[str] = mapped_column(String(500))
+    acknowledged: Mapped[bool] = mapped_column(Boolean)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class QueueJobEvent(Base):
+    __tablename__ = "queue_job_events"
+
+    operation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("background_jobs.id"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    state: Mapped[str] = mapped_column(String(16))
+    attempt: Mapped[int] = mapped_column(Integer)
+    reason_code: Mapped[str | None] = mapped_column(String(48))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PaidStep(Base):
+    __tablename__ = "queue_paid_steps"
+    __table_args__ = (
+        UniqueConstraint(
+            "operation_id", "stage", "unit_key", "input_digest", name="uq_paid_step_input"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    operation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("background_jobs.id"))
+    stage: Mapped[str] = mapped_column(String(64))
+    unit_key: Mapped[str] = mapped_column(String(256))
+    input_digest: Mapped[str] = mapped_column(String(64))
+    requested_model: Mapped[str | None] = mapped_column(String(200))
+    provider: Mapped[str] = mapped_column(String(128))
+    request_meta: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    reused_from_step_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("queue_paid_steps.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PaidAttempt(Base):
+    __tablename__ = "queue_paid_attempts"
+    __table_args__ = (
+        UniqueConstraint("step_id", "attempt_no", name="uq_paid_attempt_number"),
+        CheckConstraint("attempt_no BETWEEN 1 AND 3", name="attempt_limit"),
+        CheckConstraint(
+            "amount IS NULL OR (amount >= 0 AND currency IS NOT NULL AND cost_kind IS NOT NULL)",
+            name="known_cost_valid",
+        ),
+        CheckConstraint(
+            "state IN ('possibly_sent','unknown','confirmed_result','confirmed_error')",
+            name="state_valid",
+        ),
+        Index(
+            "uq_paid_attempt_unresolved",
+            "step_id",
+            unique=True,
+            postgresql_where=text("state = 'possibly_sent'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("queue_paid_steps.id"))
+    attempt_no: Mapped[int] = mapped_column(Integer)
+    operation_attempt: Mapped[int] = mapped_column(Integer)
+    client_request_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), unique=True, default=_uuid
+    )
+    state: Mapped[str] = mapped_column(String(24))
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(26, 12))
+    currency: Mapped[str | None] = mapped_column(String(16))
+    cost_kind: Mapped[str | None] = mapped_column(String(64))
+    ai_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("ai_runs.id"), unique=True)
+    reconcile_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    reason_code: Mapped[str | None] = mapped_column(String(48))
+    reserved_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class PaidReceipt(Base):
+    __tablename__ = "queue_paid_receipts"
+    __table_args__ = (UniqueConstraint("attempt_id", "digest", name="uq_paid_receipt_evidence"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("queue_paid_attempts.id"))
+    digest: Mapped[str] = mapped_column(String(64))
+    outcome: Mapped[str] = mapped_column(String(24))
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    conflict: Mapped[bool] = mapped_column(Boolean)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class PaidArtifact(Base):
+    __tablename__ = "queue_paid_artifacts"
+    __table_args__ = (UniqueConstraint("attempt_id", "digest", name="uq_paid_artifact_digest"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("queue_paid_attempts.id"))
+    digest: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Role(Base):
