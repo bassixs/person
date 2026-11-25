@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { OperationLabel, OperationReadError, OperationStatus, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import clsx from "clsx";
 import { Archive, Database, Download, ExternalLink, FileText, Globe, Link2, Plus, Search, Upload } from "lucide-react";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { ApiError, get, post, upload } from "../../api/client";
+import { ApiError, get, post, postOperationIntent, upload } from "../../api/client";
 import type { IndexStatus, KnowledgeItem, KnowledgeItemDetail, Page, SearchOut, SourceOut, TopicListItem } from "../../api/types";
 import { useAuth } from "../../lib/auth";
 import { EXTRACTION_LABEL, fmtBytes, fmtDate } from "../../lib/format";
-import { EmptyState, ErrorState, Field, Modal, Spinner } from "../ui";
+import { EmptyState, Field, Modal, Spinner } from "../ui";
 
 const EX_TONE: Record<string, string> = {
   ok: "border-success/40 text-success",
@@ -214,7 +215,7 @@ export function AddMaterialDialog({ open, onOpenChange, presetTopic }: { open: b
 function ItemDialog({ id, onClose }: { id: string; onClose: () => void }) {
   const qc = useQueryClient();
   const { me, can } = useAuth();
-  const q = useQuery({ queryKey: ["knowledge", "item", id], queryFn: () => get<KnowledgeItemDetail>(`/knowledge/${id}`) });
+  const q = useQuery({ queryKey: ["knowledge", "item", id], queryFn: () => get<KnowledgeItemDetail>(`/knowledge/${id}`), refetchInterval: (q) => pollOperations(operationBusy(q.state.data, q.state.data?.index_status === "pending"), q.state.error) });
   const archive = useMutation({
     mutationFn: () => post(`/knowledge/${id}/${q.data?.archived_at ? "unarchive" : "archive"}`),
     onSuccess: () => {
@@ -227,6 +228,7 @@ function ItemDialog({ id, onClose }: { id: string; onClose: () => void }) {
   return (
     <Modal open onOpenChange={(v) => !v && onClose()} title={it?.title ?? "Материал"} wide>
       {q.isLoading && <Spinner />}
+      {!it?.operation && <OperationReadError error={q.error} refresh={() => void q.refetch()} />}
       {it && (
         <div className="space-y-3 text-sm">
           <div className="flex flex-wrap items-center gap-2">
@@ -237,10 +239,14 @@ function ItemDialog({ id, onClose }: { id: string; onClose: () => void }) {
             </span>
           </div>
           <p className="text-muted">{it.extraction_note}</p>
-          <p className="text-xs text-muted">
+          {it.operation ? (
+            <OperationStatus operation={it.operation} refresh={() => void q.refetch()} readError={q.error}
+              doneLabel={it.index_status === "skipped" ? "Индексация пропущена" : "Индекс готов"} />
+          ) : <p className="text-xs text-muted">
             Смысловой индекс:{" "}
             {{ ok: `готов, ${it.chunks_count} фрагм.`, pending: "в очереди", failed: `ошибка — ${it.index_error ?? ""}`, skipped: "нет текста", none: "не подключён" }[it.index_status]}
-          </p>
+          </p>}
+          {it.operation && it.index_status === "ok" && <p className="text-xs text-muted">Фрагментов в индексе: {it.chunks_count}</p>}
           <dl className="grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[140px_1fr]">
             {it.url && (
               <>
@@ -301,7 +307,7 @@ function ItemDialog({ id, onClose }: { id: string; onClose: () => void }) {
 }
 
 export function KnowledgeList({ topicId }: { topicId?: string }) {
-  const { can } = useAuth();
+  const { can, me } = useAuth();
   const [q, setQ] = useState("");
   const [dq, setDq] = useState("");
   const [layer, setLayer] = useState("");
@@ -316,17 +322,19 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
     queryKey: ["knowledge", "list", topicId, layer],
     queryFn: () => get<Page<KnowledgeItem>>("/knowledge", { topic_id: topicId, layer: layer || undefined, page_size: 200 }),
     enabled: !searching,
+    refetchInterval: (q) => pollOperations(q.state.data?.items.some((item) => operationBusy(item)) ?? false, q.state.error),
   });
   const search = useQuery({
     queryKey: ["knowledge", "search", dq, topicId, layer],
     queryFn: () => get<SearchOut>("/knowledge/search", { q: dq, topic_id: topicId, layer: layer || undefined }),
     enabled: searching,
+    refetchInterval: (q) => pollOperations(q.state.data?.hits.some(({ item }) => operationBusy(item)) ?? false, q.state.error),
   });
   const idx = useQuery({ queryKey: ["knowledge", "index-status"], queryFn: () => get<IndexStatus>("/knowledge/index-status"), enabled: !topicId });
   const qc = useQueryClient();
   const reindex = useMutation({
-    mutationFn: () => post<{ queued: number }>("/knowledge/reindex"),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["knowledge"] }),
+    mutationFn: () => postOperationIntent<{ queued: number }>(me?.id ?? "", "/knowledge/reindex"),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["knowledge"] }),
   });
   const rows: { item: KnowledgeItem; excerpt?: string; match?: string; page?: number | null }[] = searching
     ? (search.data?.hits ?? []).map((h) => ({ item: h.item, excerpt: h.excerpt, match: h.match, page: h.page }))
@@ -375,12 +383,14 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
           )}
         </div>
       )}
+      {reindex.error && <p className="mb-3 text-sm text-danger" role="alert">{operationError(reindex.error, true)}</p>}
+      {reindex.data && <p className="mb-3 text-xs text-muted">Поставлено в очередь: {reindex.data.queued}</p>}
       {searching && search.data && !search.data.semantic && idx.data?.configured && (
         <p className="mb-3 text-xs text-warning">Смысловой поиск сейчас недоступен — показаны совпадения по словам.</p>
       )}
       {loading && <Spinner />}
-      {error ? <ErrorState error={error} /> : null}
-      {!loading && rows.length === 0 && (
+      <OperationReadError error={error} refresh={() => void (searching ? search.refetch() : list.refetch())} />
+      {!loading && !error && rows.length === 0 && (
         <EmptyState icon={<Database className="h-8 w-8" />} title={searching ? "Ничего не найдено" : "Материалов пока нет"}>
           {searching ? "Поиск учитывает формы слов. Попробуйте другие слова." : "Загрузите документ, добавьте ссылку или текст. Текст извлекается автоматически; статус показывает, что удалось разобрать."}
         </EmptyState>
@@ -394,6 +404,7 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
                   <KindIcon kind={item.kind} />
                   <span className="font-medium text-fg">{item.title}</span>
                   <ExtractionChip status={item.extraction_status} />
+                  {item.operation && <OperationLabel operation={item.operation} doneLabel={item.index_status === "skipped" ? "Индексация пропущена" : "Индекс готов"} />}
                   {item.layer === "topic" && <span className="chip border-line text-muted">тема</span>}
                   {match && <span className="chip border-line text-muted">{match === "both" ? "по смыслу и словам" : match === "semantic" ? "по смыслу" : "по словам"}</span>}
                   {page && <span className="font-mono text-[11px] text-muted">стр. {page}</span>}

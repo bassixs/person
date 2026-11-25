@@ -188,12 +188,53 @@ export interface PassportSchema {
   sections: { key: string; title: string; description: string; fields: SchemaField[] }[];
 }
 
+export type OperationKind = "validation" | "lab" | "understanding" | "monitor" | "index" | "signal";
+export type OperationState = "held" | "queued" | "running" | "retry" | "unknown" | "done" | "failed";
+
+export interface OperationView {
+  id: string;
+  parent_id: string | null;
+  kind: OperationKind;
+  state: OperationState;
+  revision: number;
+  attempt: number;
+  max_attempts: number;
+  queued_at: string | null;
+  next_attempt_at: string | null;
+  reason_code: string | null;
+  message: string | null;
+  can_authorize_retry: boolean;
+}
+
+export interface OperationRetry {
+  acknowledge_possible_charge: true;
+  expected_revision: number;
+  reason: string;
+}
+
+export interface OperationRetryResult {
+  operation_id: string;
+  parent_id: string;
+  kind: OperationKind;
+  domain_id: string;
+  status_url: string;
+}
+
+export interface JobsStatus {
+  backend: string;
+  mode: "closed" | "open" | "draining";
+  counts: Partial<Record<OperationState, number>>;
+  oldest_queued_seconds: number | null;
+  stale_running: number;
+  maintenance_at: string | null;
+}
+
 export interface IntegrationStatus {
-  name: "llm" | "search" | "max";
+  name: "llm" | "search" | "max" | "queue";
   title: string;
   status: "configured" | "not_configured";
   verified: boolean;
-  detail: Record<string, string | null>;
+  detail: Record<string, string | number | null>;
   how_to_connect: string;
   ok?: boolean;
   error?: string | null;
@@ -257,6 +298,7 @@ export interface ValidationIssue {
 }
 
 export interface ValidationRun {
+  operation?: OperationView | null;
   id: string;
   version_id: string;
   content_hash: string;
@@ -276,6 +318,7 @@ export interface ValidationRun {
 }
 
 export interface ConsistencySignal {
+  operation?: OperationView | null;
   status: "ready" | "pending" | "unavailable";
   level: "green" | "yellow" | "red" | "unavailable" | "error" | null;
   p_conflict: number | null;
@@ -301,6 +344,7 @@ export interface LabResult {
 }
 
 export interface LabRun {
+  operation?: OperationView | null;
   id: string;
   version_id: string;
   content_hash: string;
@@ -469,6 +513,7 @@ export interface ClaimHistoryEntry {
 export type ExtractionStatus = "ok" | "partial" | "failed" | "unsupported";
 
 export interface KnowledgeItem {
+  operation?: OperationView | null;
   id: string;
   title: string;
   kind: "file" | "url" | "text";
@@ -573,6 +618,7 @@ export interface MonitorSettings {
 }
 
 export interface MonitorRun {
+  operation?: OperationView | null;
   id: string;
   topic_id: string;
   trigger: "schedule" | "manual";
