@@ -1,0 +1,81 @@
+# Private, disposable E040 QA stack. No host ports or production env files.
+x-env: &env
+  APP_ENV: test
+  JOBS_BACKEND: celery
+  REDIS_URL: redis://redis:6379/0
+  DATABASE_URL: postgresql+psycopg://qa:synthetic@postgres:5432/qa
+  LLM_BASE_URL: http://provider:8080/v1
+  LLM_API_KEY: synthetic
+  LLM_MODEL: qa-model
+  LLM_MODEL_FINAL: qa-model
+  LLM_MODEL_CHECK: qa-model
+  EMBEDDING_MODEL: qa-embed
+  DECISIONS_MODEL: qa-decisions
+x-app: &app
+  build:
+    context: ../..
+    args: {QA_PROBE_DEPS: "${QA_PROBE_DEPS:-0}"}
+    dockerfile_inline: |
+      FROM python:3.12-slim
+      WORKDIR /app
+      COPY apps/api/requirements.txt .
+      ARG QA_PROBE_DEPS
+      RUN pip install --no-cache-dir -r requirements.txt && if [ "$$QA_PROBE_DEPS" = 1 ]; then pip install --no-cache-dir "celery[redis]==5.4.0" redis==5.3.1; fi && python -c "import celery,redis"
+      COPY apps/api/ .
+  environment: *env
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg16
+    environment: {POSTGRES_USER: qa, POSTGRES_PASSWORD: synthetic, POSTGRES_DB: qa}
+    volumes: [pg:/var/lib/postgresql/data]
+    cpus: 0.4
+    mem_limit: 640m
+    healthcheck:
+      test: [CMD, pg_isready, -U, qa, -d, qa]
+      interval: 2s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
+    volumes: [broker:/data]
+    cpus: 0.15
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      retries: 30
+  provider:
+    image: python:3.12-slim
+    working_dir: /state
+    volumes:
+      - evidence:/state
+      - ../../apps/api/scripts/verify_queue.py:/qa/provider.py:ro
+    command: python /qa/provider.py serve
+    cpus: 0.1
+    mem_limit: 96m
+  api:
+    <<: *app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    cpus: 0.45
+    mem_limit: 704m
+  long:
+    <<: *app
+    command: celery -A ${QA_CELERY_APP:-tests.queue_fixture} worker -Q ${QA_LONG_QUEUE:-qa-long} --hostname=long@%h --concurrency=1 --prefetch-multiplier=1
+    cpus: 0.6
+    mem_limit: 1024m
+  service:
+    <<: *app
+    command: celery -A ${QA_CELERY_APP:-tests.queue_fixture} worker -Q ${QA_SERVICE_QUEUE:-qa-service} --hostname=service@%h --concurrency=1 --prefetch-multiplier=1
+    cpus: 0.2
+    mem_limit: 384m
+  beat:
+    <<: *app
+    command: celery -A ${QA_CELERY_APP:-tests.queue_fixture} beat --schedule=/tmp/qa-beat
+    cpus: 0.1
+    mem_limit: 192m
+networks:
+  default: {internal: true}
+volumes:
+  pg: {}
+  broker: {}
+  evidence: {}
