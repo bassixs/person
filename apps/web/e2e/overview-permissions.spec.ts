@@ -54,21 +54,34 @@ async function fixtures(request: APIRequestContext, activateTopic = false) {
   return { headers, topic, topicApi, topicPath: "/context/topics/" + topic.id, persona };
 }
 
-test("обзор пустого стенда показывает настоящие нули и статус заданий", async ({ page, request }, info) => {
-  await login(page);
-  await editorHeaders(request);
-  const topics = await (await request.get("/api/v1/topics?page_size=1")).json();
-  const monitored = await (await request.get("/api/v1/monitoring/overview")).json();
-  const overview = await (await request.get("/api/v1/overview")).json();
-  expect(topics.total).toBe(0);
-  expect(monitored.topics).toHaveLength(0);
-  expect(overview.personas.with_active_version).toBe(0);
-  await expect(page.getByRole("group", { name: "Персоны с активной версией" })).toContainText("0");
-  await expect(page.getByRole("group", { name: "Темы", exact: true })).toContainText("Каталог тем пока пуст");
-  await expect(page.getByRole("group", { name: "Мониторинг" })).toContainText("Расписание тем пока не настроено");
-  await expect(page.getByRole("group", { name: "Задания" })).toContainText("В разработке");
-  await expect(page.getByText("Черновиков пока нет.")).toBeVisible();
-  await page.screenshot({ path: info.outputPath("FE-003-overview-empty.png"), fullPage: true });
+test.describe("Пустой обзор на отдельном стенде", () => {
+  const emptyBaseURL = process.env.E2E_EMPTY_BASE_URL;
+  // Both the browser and the API request fixture must use the empty stack.
+  test.use({ baseURL: emptyBaseURL });
+
+  test("обзор пустого стенда показывает настоящие нули и статус заданий", async ({ page, request }, info) => {
+    if (!emptyBaseURL) {
+      throw new Error("Задайте E2E_EMPTY_BASE_URL для отдельного стенда с пустой БД (см. e2e/README.md).");
+    }
+    const sharedBaseURL = process.env.E2E_BASE_URL ?? "http://localhost:5173";
+    if (new URL(emptyBaseURL).origin === new URL(sharedBaseURL).origin) {
+      throw new Error("E2E_EMPTY_BASE_URL должен указывать на отдельный стенд.");
+    }
+    await login(page);
+    await editorHeaders(request);
+    const topics = await (await request.get("/api/v1/topics?page_size=1")).json();
+    const monitored = await (await request.get("/api/v1/monitoring/overview")).json();
+    const overview = await (await request.get("/api/v1/overview")).json();
+    expect(topics.total).toBe(0);
+    expect(monitored.topics).toHaveLength(0);
+    expect(overview.personas.with_active_version).toBe(0);
+    await expect(page.getByRole("group", { name: "Персоны с активной версией" })).toContainText("0");
+    await expect(page.getByRole("group", { name: "Темы", exact: true })).toContainText("Каталог тем пока пуст");
+    await expect(page.getByRole("group", { name: "Мониторинг" })).toContainText("Расписание тем пока не настроено");
+    await expect(page.getByRole("group", { name: "Задания" })).toContainText("В разработке");
+    await expect(page.getByText("Черновиков пока нет.")).toBeVisible();
+    await page.screenshot({ path: info.outputPath("FE-003-overview-empty.png"), fullPage: true });
+  });
 });
 
 test("обзор редактора показывает темы, черновики и включённый мониторинг из API", async ({ page, request }, info) => {
