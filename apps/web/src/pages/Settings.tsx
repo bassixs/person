@@ -7,7 +7,8 @@ import { ApiError, get, patch, post } from "../api/client";
 import type { AuditEvent, Page, Role, UserOut } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { IntegrationsList } from "../components/Integrations";
-import { EmptyState, ErrorState, Field, LocalTabs, Modal, PageHeader, Spinner } from "../components/ui";
+import { AccessDenied } from "../components/AccessDenied";
+import { ErrorState, Field, LocalTabs, Modal, PageHeader, Spinner } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { ACTION_LABEL, fmtDateTime, ROLE_LABEL } from "../lib/format";
 
@@ -249,9 +250,9 @@ export function SettingsPage() {
       <Routes>
         <Route index element={<Navigate to="profile" replace />} />
         <Route path="profile" element={<Profile />} />
-        <Route path="users" element={can("users.manage") ? <Users /> : <EmptyState title="Нет доступа">Раздел доступен администратору.</EmptyState>} />
+        <Route path="users" element={can("users.manage") ? <Users /> : <AccessDenied />} />
         <Route path="integrations" element={<IntegrationsList />} />
-        <Route path="audit" element={can("audit.read") ? <Audit /> : <EmptyState title="Нет доступа">Журнал доступен редактору и администратору.</EmptyState>} />
+        <Route path="audit" element={can("audit.read") ? <Audit /> : <AccessDenied />} />
       </Routes>
     </div>
   );

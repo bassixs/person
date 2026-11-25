@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, CopyPlus, PauseCircle, Plus, Save, Send, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, get, post, put } from "../api/client";
 import type { AuditEvent, Claim, Dossier, TopicCheck, TopicDetail, TopicVersionDetail } from "../api/types";
@@ -10,8 +10,13 @@ import { ClaimsPanel } from "../components/topic/Claims";
 import { TopicStatusBadge } from "../components/topic/TopicsCatalog";
 import { UnderstandingPanel } from "../components/topic/Understanding";
 import { TopicMonitoringPanel } from "../components/monitoring/Monitoring";
-import { ErrorState, Field, Modal, Spinner } from "../components/ui";
+import { Field, Modal } from "../components/ui";
+import { AccessDenied } from "../components/AccessDenied";
+import { useAuth } from "../lib/auth";
+import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoadState";
+import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
+import { useUnsavedChanges } from "../lib/useUnsavedChanges";
 
 type Tab = "dossier" | "claims" | "materials" | "understanding" | "monitoring" | "versions";
 const TABS: Tab[] = ["dossier", "claims", "materials", "understanding", "monitoring", "versions"];
@@ -110,8 +115,8 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
   const blockers = check.data?.blockers ?? [];
   return (
     <Modal open onOpenChange={(v) => !v && onClose()} title={`Утвердить тему v${version.label}`} description="Версия станет активной и неизменной. Предыдущая активная — заменённой.">
-      {check.isLoading && <Spinner label="Проверка условий…" />}
-      {check.data && (
+      <EditorLoadState resource="условия утверждения" query={check} />
+      {check.data && !check.error && (
         <div className="space-y-3 text-sm">
           {blockers.length === 0 ? (
             <p className="flex items-center gap-2 text-success">
@@ -147,7 +152,7 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
         <button className="btn-ghost" onClick={onClose}>
           Отмена
         </button>
-        <button className="btn-primary" disabled={!check.data || blockers.length > 0 || m.isPending} onClick={() => m.mutate()}>
+        <button className="btn-primary" disabled={!check.data || !!check.error || blockers.length > 0 || m.isPending} onClick={() => m.mutate()}>
           {m.isPending ? "Утверждение…" : "Утвердить"}
         </button>
       </div>
@@ -157,7 +162,21 @@ function ApproveDialog({ topic, version, onClose }: { topic: TopicDetail; versio
 
 export function TopicEditorPage() {
   const { id = "" } = useParams();
+  return <TopicEditor key={id} id={id} />;
+}
+
+function TopicEditor({ id }: { id: string }) {
   const qc = useQueryClient();
+  const { can } = useAuth();
+  const readAll = can("topic.read_all");
+  const allowedTabs: Record<Tab, boolean> = {
+    dossier: true,
+    claims: true,
+    materials: can("knowledge.read"),
+    understanding: readAll,
+    monitoring: readAll && can("monitor.read"),
+    versions: readAll,
+  };
   const [params, setParams] = useSearchParams();
   const initialTab = params.get("tab") as Tab | null;
   const tab: Tab = initialTab && TABS.includes(initialTab) ? initialTab : "dossier";
@@ -167,29 +186,34 @@ export function TopicEditorPage() {
     return next;
   }, { replace: true });
   const [viewId, setViewId] = useState<string | null>(null);
+  const [pendingVersion, setPendingVersion] = useState<string | null>(null);
   const [approveOpen, setApproveOpen] = useState(false);
+  const [edit, setEdit] = useState<{ base: TopicVersionDetail; dossier: Dossier } | null>(null);
   const topic = useQuery({ queryKey: ["topic", id], queryFn: () => get<TopicDetail>(`/topics/${id}`) });
-  const t = topic.data;
+  const t = editorDataUnavailable(topic.error) ? undefined : topic.data;
   const defaultVersion = t?.draft_version?.id ?? t?.active_version?.id ?? t?.versions[0]?.id ?? null;
-  const versionId = viewId && t?.versions.some((v) => v.id === viewId) ? viewId : defaultVersion;
+  const versionId = edit?.base.id ?? (viewId && t?.versions.some((v) => v.id === viewId) ? viewId : defaultVersion);
   const version = useQuery({
     queryKey: ["topic-version", id, versionId],
     queryFn: () => get<TopicVersionDetail>(`/topics/${id}/versions/${versionId}`),
-    enabled: !!versionId,
+    enabled: !!versionId && allowedTabs[tab],
   });
   const history = useQuery({
     queryKey: ["topic-history", id],
     queryFn: () => get<AuditEvent[]>(`/topics/${id}/history`),
-    enabled: tab === "versions",
+    enabled: tab === "versions" && allowedTabs.versions,
   });
-  const v = version.data;
+  const v = editorDataUnavailable(version.error) ? undefined : version.data;
   const editable = !!t && !!v && v.state === "draft" && t.capabilities.can_edit;
 
-  const [draft, setDraft] = useState<Dossier | null>(null);
-  useEffect(() => {
-    if (v) setDraft(v.dossier);
-  }, [v]);
-  const dirty = useMemo(() => !!v && !!draft && JSON.stringify(cleanDossier(draft)) !== JSON.stringify(cleanDossier(v.dossier)), [draft, v]);
+  const currentEdit = edit && edit.base.id === versionId ? edit : null;
+  const draft = currentEdit?.dossier ?? v?.dossier;
+  const dirty = !!currentEdit && JSON.stringify(cleanDossier(currentEdit.dossier)) !== JSON.stringify(cleanDossier(currentEdit.base.dossier));
+  const blocker = useUnsavedChanges(dirty);
+  const setDraft = (dossier: Dossier) => {
+    if (!v) return;
+    setEdit({ base: dirty && currentEdit ? currentEdit.base : v, dossier });
+  };
   const [notes, setNotes] = useState<string[]>([]);
 
   const invalidate = () => {
@@ -199,13 +223,27 @@ export function TopicEditorPage() {
     qc.invalidateQueries({ queryKey: ["topics"] });
   };
   const save = useMutation({
-    mutationFn: (d: Dossier) => put<{ version: TopicVersionDetail; notes: string[] }>(`/topics/${id}/versions/${v!.id}`, { dossier: cleanDossier(d), expected_revision: v!.revision }),
+    mutationFn: (d: Dossier) => put<{ version: TopicVersionDetail; notes: string[] }>(`/topics/${id}/versions/${v!.id}`, { dossier: cleanDossier(d), expected_revision: dirty && currentEdit ? currentEdit.base.revision : v!.revision }),
     onSuccess: (r) => {
+      setEdit(null);
       setNotes(r.notes);
       qc.setQueryData(["topic-version", id, r.version.id], r.version);
       invalidate();
     },
   });
+  const continueTransition = () => {
+    if (blocker.state === "blocked") {
+      setPendingVersion(null);
+      blocker.proceed();
+    } else if (pendingVersion) {
+      setViewId(pendingVersion);
+      setPendingVersion(null);
+    }
+  };
+  const stay = () => {
+    if (blocker.state === "blocked") blocker.reset();
+    setPendingVersion(null);
+  };
   const saveClaims = (claims: Claim[], done: () => void) => {
     if (!draft) return;
     save.mutate({ ...draft, claims }, { onSuccess: done });
@@ -228,8 +266,33 @@ export function TopicEditorPage() {
   });
   const actionError = (submit.error || newVersion.error || suspend.error || archive.error) as ApiError | null;
 
-  if (topic.isLoading) return <div className="shell"><Spinner /></div>;
-  if (topic.error || !t) return <div className="shell"><ErrorState error={topic.error} onRetry={() => topic.refetch()} /></div>;
+  const leaveDialog = (
+    <UnsavedChangesDialog
+      open={blocker.state === "blocked" || pendingVersion !== null}
+      description="Сохраните изменения досье перед переходом или продолжите редактирование."
+      saving={save.isPending}
+      error={save.error?.message}
+      onStay={stay}
+      onDiscard={() => {
+        setEdit(null);
+        continueTransition();
+      }}
+      onSave={editable ? () => {
+        if (dirty && draft) save.mutate(draft, { onSuccess: continueTransition });
+        else continueTransition();
+      } : undefined}
+    />
+  );
+  const topicState = <EditorLoadState resource="карточку темы" query={topic} empty={t ? undefined : "Карточка темы недоступна"} />;
+  if (!t) {
+    return (
+      <div className="space-y-4">
+        <Link to="/context/topics" className="btn-secondary">Все темы</Link>
+        {topicState}
+        {leaveDialog}
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -247,7 +310,15 @@ export function TopicEditorPage() {
             {t.versions.map((x) => (
               <button
                 key={x.id}
-                onClick={() => setViewId(x.id)}
+                aria-pressed={x.id === versionId}
+                onClick={() => {
+                  if (x.id === versionId) return;
+                  if (dirty) setPendingVersion(x.id);
+                  else {
+                    setEdit(null);
+                    setViewId(x.id);
+                  }
+                }}
                 className={clsx("chip font-mono", x.id === versionId ? "border-accent/60 bg-accent/10 text-fg" : "border-line text-muted hover:text-fg")}
               >
                 v{x.label} · {VERSION_STATE_LABEL[x.state] ?? x.state}
@@ -294,6 +365,7 @@ export function TopicEditorPage() {
           )}
         </div>
       </div>
+      {topic.error && <div className="mb-4">{topicState}</div>}
       {actionError && (
         <div className="mb-4 rounded-ui border border-danger/40 bg-danger/5 p-3 text-sm text-danger" role="alert">
           {actionError.message}
@@ -317,7 +389,7 @@ export function TopicEditorPage() {
             ["monitoring", "Мониторинг"],
             ["versions", "Версии и журнал"],
           ] as [Tab, string][]
-        ).map(([k, label]) => (
+        ).filter(([key]) => allowedTabs[key]).map(([k, label]) => (
           <button key={k} onClick={() => setTab(k)} className={clsx("relative shrink-0 whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium", tab === k ? "text-fg" : "text-muted hover:text-fg-soft")}>
             {label}
             {tab === k && <span className="absolute inset-x-2 -bottom-px h-[3px] rounded-full bg-accent" />}
@@ -325,7 +397,9 @@ export function TopicEditorPage() {
         ))}
       </nav>
 
-      {version.isLoading && <Spinner />}
+      {(tab === "dossier" || tab === "claims") && (
+        <EditorLoadState resource="версию досье" query={version} empty={v ? undefined : "Версия досье отсутствует"} />
+      )}
       {v && !editable && (tab === "dossier" || tab === "claims") && (
         <p className="mb-4 text-sm text-muted">
           {v.state === "draft" ? "Только просмотр." : `Версия v${v.label} ${VERSION_STATE_LABEL[v.state] ?? v.state} и неизменна.`}
@@ -342,7 +416,7 @@ export function TopicEditorPage() {
 
       {v && draft && tab === "dossier" && (
         <div className="panel p-5">
-          <DossierForm draft={draft} setDraft={setDraft} editable={editable} />
+          <DossierForm draft={draft} setDraft={setDraft} editable={editable && !save.isPending} />
           {editable && (
             <div className="mt-5 flex items-center justify-end gap-3">
               {save.error && <span className="text-sm text-danger">{(save.error as ApiError).message}</span>}
@@ -356,22 +430,24 @@ export function TopicEditorPage() {
       )}
 
       {v && tab === "claims" && (
-        <ClaimsPanel topic={t} version={v} editable={editable && !dirty} onSaveClaims={saveClaims} saving={save.isPending} saveError={save.error} />
+        <ClaimsPanel topic={t} version={v} editable={editable && !dirty && !save.isPending} onSaveClaims={saveClaims} saving={save.isPending} saveError={save.error} />
       )}
       {v && tab === "claims" && editable && dirty && <p className="mt-3 text-sm text-warning">Сначала сохраните изменения досье.</p>}
 
-      {tab === "materials" && (
+      {!allowedTabs[tab] && <AccessDenied />}
+
+      {tab === "materials" && allowedTabs.materials && (
         <div>
           <p className="mb-4 text-sm text-muted">Документы и ссылки по теме. Материал — не факт: подтверждённые утверждения вносятся во вкладке «Утверждения».</p>
           <KnowledgeList topicId={t.id} />
         </div>
       )}
 
-      {tab === "understanding" && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} editable={t.capabilities.can_edit} />}
+      {tab === "understanding" && allowedTabs.understanding && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} editable={t.capabilities.can_edit} />}
 
-      {tab === "monitoring" && <TopicMonitoringPanel key={t.id} topic={t} />}
+      {tab === "monitoring" && allowedTabs.monitoring && <TopicMonitoringPanel key={t.id} topic={t} />}
 
-      {tab === "versions" && (
+      {tab === "versions" && allowedTabs.versions && (
         <div className="grid gap-5 lg:grid-cols-2">
           <div className="panel p-5">
             <h3 className="mb-3 text-base font-semibold text-fg">Версии</h3>
@@ -391,9 +467,9 @@ export function TopicEditorPage() {
           </div>
           <div className="panel p-5">
             <h3 className="mb-3 text-base font-semibold text-fg">Журнал</h3>
-            {history.isLoading && <Spinner />}
+            <EditorLoadState resource="журнал темы" query={history} empty={history.data?.length ? undefined : "Записей пока нет"} />
             <ul className="space-y-2 text-sm">
-              {history.data?.map((e) => (
+              {!editorDataUnavailable(history.error) && history.data?.map((e) => (
                 <li key={e.id} className="border-b border-line pb-2 last:border-0">
                   <span className="text-fg">{e.actor?.display_name ?? "система"}</span> <span className="text-muted">{ACTION_LABEL[e.action] ?? e.action}</span>
                   {e.entity_version && <span className="font-mono text-xs text-muted"> v{e.entity_version}</span>}
@@ -406,6 +482,7 @@ export function TopicEditorPage() {
         </div>
       )}
 
+      {leaveDialog}
       {approveOpen && v && <ApproveDialog topic={t} version={v} onClose={() => setApproveOpen(false)} />}
     </div>
   );

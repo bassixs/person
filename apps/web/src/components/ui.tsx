@@ -105,18 +105,20 @@ export function EmptyState({
   );
 }
 
-export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+export function ErrorState({
+  error, onRetry, title = "Не удалось загрузить данные", retrying = false,
+}: { error: unknown; onRetry?: () => void; title?: string; retrying?: boolean }) {
   const msg = error instanceof Error ? error.message : "Неизвестная ошибка";
   return (
     <div className="panel flex items-start gap-3 border-danger/30 p-4 text-sm" role="alert">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-danger" aria-hidden />
       <div className="flex-1">
-        <div className="font-semibold text-fg">Не удалось загрузить данные</div>
+        <div className="font-semibold text-fg">{title}</div>
         <div className="text-muted">{msg}</div>
       </div>
       {onRetry && (
-        <button className="btn-secondary btn-sm" onClick={onRetry}>
-          Повторить
+        <button className="btn-secondary btn-sm" onClick={onRetry} disabled={retrying}>
+          {retrying ? "Загрузка…" : "Повторить"}
         </button>
       )}
     </div>
