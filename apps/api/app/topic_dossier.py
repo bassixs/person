@@ -116,16 +116,19 @@ def dossier_hash(d: Dossier) -> str:
 
 
 def effective_status(claim: Claim, today: date, flag: str | None = None) -> str:
-    """Статус для использования в ответах: срочная пометка и истёкший срок важнее сохранённого."""
+    """Статус на указанную дату с учётом срочной пометки и включительных границ срока."""
     if flag in ("refuted", "disputed", "stale"):
         return flag
-    if claim.status == "verified" and claim.valid_until is not None and claim.valid_until < today:
-        return "stale"
+    if claim.status == "verified":
+        before_start = claim.valid_from is not None and today < claim.valid_from
+        after_end = claim.valid_until is not None and today > claim.valid_until
+        if before_start or after_end:
+            return "stale"
     return claim.status
 
 
 def safe_to_use(status: str) -> bool:
-    """Подтверждённым можно называть только verified (без пометки и не просроченное)."""
+    """Утверждение допустимо как факт при эффективном статусе verified."""
     return status == "verified"
 
 

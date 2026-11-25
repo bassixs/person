@@ -34,7 +34,8 @@ def login(body: LoginIn, request: Request, response: Response, db: DB) -> MeOut:
     key = f"{request.client.host if request.client else '-'}|{email}"
     if not login_limiter.check_and_hit(key, s.login_max_attempts, s.login_window_seconds):
         raise ApiError(429, "too_many_attempts", "Слишком много попыток входа, попробуйте позже")
-    user = db.scalar(select(User).where(func.lower(User.email) == email))
+    # FOR SHARE keeps the password stable until the new session is committed.
+    user = db.scalar(select(User).where(func.lower(User.email) == email).with_for_update(read=True))
     ok = verify_password(user.password_hash if user else None, body.password)
     if not ok or user is None or not user.is_active:
         audit.record(
