@@ -10,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import job_queue
@@ -181,7 +182,7 @@ def load_compatible_result(step_id: UUID) -> StepView | None:
 
 
 def reserve(step_id: UUID, token: UUID) -> Reservation:
-    """A successful return is a one-use permit. A replay never returns the previous permit."""
+    """Persist a reservation for one send. The caller must confirm it at the transport boundary."""
     with session_factory().begin() as db:
         job_queue.control(db)
         step = db.get(PaidStep, step_id)
@@ -213,10 +214,13 @@ def reserve(step_id: UUID, token: UUID) -> Reservation:
             )
         ):
             return _reservation("blocked")
+        assert job.epoch_id is not None
         attempt = PaidAttempt(
             step_id=step.id,
             attempt_no=latest.attempt_no + 1 if latest else 1,
             operation_attempt=job.attempt,
+            reservation_token=token,
+            reservation_epoch_id=job.epoch_id,
             state="possibly_sent",
         )
         db.add(attempt)
@@ -226,6 +230,57 @@ def reserve(step_id: UUID, token: UUID) -> Reservation:
             "attempt_id": attempt.id,
             "client_request_id": attempt.client_request_id,
         }
+
+
+def confirm_send(
+    operation_id: UUID, token: UUID, attempt_id: UUID, client_request_id: UUID
+) -> bool:
+    """Consume an existing reservation immediately before a single transport call.
+
+    True is returned only after commit. The marker records local consumption, even if the
+    caller crashes before sending. The external call is outside the database transaction.
+    """
+    try:
+        with session_factory().begin() as db:
+            job_queue.control(db)
+            identity = db.get(BackgroundJob, operation_id)
+            if identity is None:
+                return False
+            scope = db.get(QueueScope, (identity.kind, identity.scope_key), with_for_update=True)
+            if scope is None or scope.blocked_operation_id not in (None, operation_id):
+                return False
+            job = job_queue.lock_job(db, operation_id)
+            if job is None:
+                return False
+            attempt = db.scalar(
+                select(PaidAttempt)
+                .join(PaidStep)
+                .where(
+                    PaidAttempt.id == attempt_id,
+                    PaidAttempt.client_request_id == client_request_id,
+                    PaidStep.operation_id == operation_id,
+                )
+                .with_for_update(of=PaidAttempt)
+            )
+            if (
+                attempt is None
+                or attempt.state != "possibly_sent"
+                or attempt.reconcile_required
+                or attempt.send_consumed_at is not None
+                or attempt.operation_attempt != job.attempt
+                or attempt.reservation_token != token
+                or attempt.reservation_epoch_id != job.epoch_id
+                or not job_queue.live(db, job, token, starting=True)
+            ):
+                return False
+            now = job_queue.db_now(db)
+            if job.lease_until is None or job.lease_until <= now:
+                return False
+            attempt.send_consumed_at = now
+        return True
+    except SQLAlchemyError:
+        # The commit may already have succeeded. Do not turn that ambiguity into a send.
+        return False
 
 
 def _digest(value: Any) -> str:

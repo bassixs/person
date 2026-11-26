@@ -284,6 +284,9 @@ class PaidAttempt(Base):
     step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("queue_paid_steps.id"))
     attempt_no: Mapped[int] = mapped_column(Integer)
     operation_attempt: Mapped[int] = mapped_column(Integer)
+    reservation_token: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    reservation_epoch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("queue_epochs.id"))
+    send_consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     client_request_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), unique=True, default=_uuid
     )
