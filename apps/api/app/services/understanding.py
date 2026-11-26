@@ -21,11 +21,25 @@ from sqlalchemy.orm import Session
 from app import audit, jobs
 from app.ai import topic_researcher as skill
 from app.ai.client import SkillCall, llm_configured, run_skill
+from app.ai.paid_steps import (
+    PaidStepStopped,
+    background_execution,
+    complete_background,
+    fence_background,
+    paid_unit,
+)
 from app.config import model_for
 from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError, not_found
-from app.models import KnowledgeItem, KnowledgeItemTopic, Topic, TopicUnderstandingRun, TopicVersion
+from app.models import (
+    KnowledgeItem,
+    KnowledgeItemTopic,
+    PaidStep,
+    Topic,
+    TopicUnderstandingRun,
+    TopicVersion,
+)
 from app.services import semantic
 from app.services import topics as tsvc
 from app.topic_dossier import Claim, ClaimSource, dossier_hash
@@ -52,7 +66,7 @@ def topic_materials(db: Session, topic_id: UUID) -> list[KnowledgeItem]:
                 ),
                 KnowledgeItem.archived_at.is_(None),
             )
-            .order_by(KnowledgeItem.created_at)
+            .order_by(KnowledgeItem.created_at, KnowledgeItem.id)
         ).all()
     )
 
@@ -151,7 +165,9 @@ def _refs(refs: list[skill.RefOut], by_ref: dict[str, KnowledgeItem]) -> list[di
 
 
 def execute(run_id: UUID) -> None:
+    execution = background_execution("understanding")
     with session_factory()() as db:
+        fence_background(db, execution, run_id)
         run = db.get(TopicUnderstandingRun, run_id)
         if run is None or run.status != "queued":
             return
@@ -169,9 +185,21 @@ def execute(run_id: UUID) -> None:
             query = " ".join(
                 [topic.title, d.get("summary", ""), *d.get("residents_questions", [])[:10]]
             )
-            texts, fragmented = semantic.select_context(
-                db, list(by_ref.values()), query, skill.MATERIALS_BUDGET
+            # If earlier analysis used full texts, a newly available index must not insert
+            # another paid step before replaying the original analysis.
+            stages = (
+                set(db.scalars(select(PaidStep.stage).where(PaidStep.operation_id == execution.id)))
+                if execution is not None
+                else set()
             )
+            if "understanding" in stages and "understanding-context" not in stages:
+                texts = {item.id: item.text for item in by_ref.values()}
+                fragmented: set[UUID] = set()
+            else:
+                with paid_unit("understanding-context", "query"):
+                    texts, fragmented = semantic.select_context(
+                        db, list(by_ref.values()), query, skill.MATERIALS_BUDGET
+                    )
             mats = skill.budgeted(
                 [
                     {
@@ -186,28 +214,32 @@ def execute(run_id: UUID) -> None:
             )
             for m, it in zip(mats, by_ref.values(), strict=True):
                 m["fragments"] = it.id in fragmented
-            result, model = run_skill(
-                SkillCall(
-                    skill=skill.SKILL,
-                    version=skill.VERSION,
-                    system=skill.SYSTEM,
-                    user=skill.prompt(
-                        version.dossier,
-                        {
-                            "title": topic.title,
-                            "geography": topic.geography,
-                            "category": topic.category,
-                        },
-                        mats,
+            with paid_unit("understanding", "card"):
+                result, model = run_skill(
+                    SkillCall(
+                        skill=skill.SKILL,
+                        version=skill.VERSION,
+                        system=skill.SYSTEM,
+                        user=skill.prompt(
+                            version.dossier,
+                            {
+                                "title": topic.title,
+                                "geography": topic.geography,
+                                "category": topic.category,
+                            },
+                            mats,
+                        ),
+                        actor_id=run.started_by_id,
+                        entity_type="topic",
+                        entity_id=str(topic.id),
+                        model=run.model,
                     ),
-                    actor_id=run.started_by_id,
-                    entity_type="topic",
-                    entity_id=str(topic.id),
-                    model=run.model,
-                ),
-                skill.CardOut,
-            )
+                    skill.CardOut,
+                )
         except ApiError as e:
+            if execution is not None:
+                reason = "input_changed" if e.code == "content_changed" else "operation_failed"
+                raise PaidStepStopped(reason) from None
             run.status = "failed"
             run.error = e.message
             run.finished_at = datetime.now(UTC)
@@ -239,6 +271,10 @@ def execute(run_id: UUID) -> None:
                 for (ref, it), m in zip(by_ref.items(), mats, strict=True)
             ],
         }
+        fence_background(db, execution, run_id)
+        db.refresh(run)
+        if run.status != "running":
+            return
         run.card = card
         run.model = model or run.model
         run.status = "done"
@@ -251,6 +287,9 @@ def execute(run_id: UUID) -> None:
             entity_id=version.id,
             entity_version=version.label,
             details={
+                "run_id": str(run.id),
+                "content_hash": run.content_hash,
+                "materials_hash": run.materials_hash,
                 "facts": len(card["known_facts"]),
                 "quotes_not_found": sum(
                     1 for f in card["known_facts"] for r in f["refs"] if not r["quote_found"]
@@ -258,7 +297,7 @@ def execute(run_id: UUID) -> None:
                 "understood": result.understood,
             },
         )
-        db.commit()
+        complete_background(db, execution)
 
 
 def latest(db: Session, topic_id: UUID) -> TopicUnderstandingRun | None:

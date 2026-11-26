@@ -20,6 +20,13 @@ from sqlalchemy.orm import Session
 
 from app import jobs
 from app.ai import embeddings
+from app.ai.paid_steps import (
+    PaidStepStopped,
+    background_execution,
+    complete_background,
+    fence_background,
+    paid_unit,
+)
 from app.config import get_settings
 from app.db import session_factory
 from app.errors import ApiError
@@ -52,28 +59,41 @@ def mark_pending(item: KnowledgeItem) -> None:
 
 
 def index_item(item_id: UUID) -> None:
+    execution = background_execution("index")
     with session_factory()() as db:
+        fence_background(db, execution, item_id)
         item = db.get(KnowledgeItem, item_id)
         if item is None:
             return
         if not item.text:
+            if execution is not None:
+                raise PaidStepStopped("input_changed")
             item.index_status, item.index_error = "skipped", "Нет текста — индексировать нечего"
             db.commit()
             return
         if embeddings.dimensions() != VECTOR_DIM:
+            if execution is not None:
+                raise PaidStepStopped("input_changed")
             item.index_status = "failed"
             item.index_error = f"EMBEDDING_DIMENSIONS должен быть {VECTOR_DIM}"
             db.commit()
             return
         parts = split(item.text)
+        title = item.title
+        if execution is not None:
+            db.commit()  # Release the material lock before the provider call.
         try:
             # Название в каждом куске — контекст для модели («о чём документ»).
-            vecs = embeddings.embed([f"{item.title}\n{c.text}" for c in parts])
+            with paid_unit("index", "chunks"):
+                vecs = embeddings.embed([f"{title}\n{c.text}" for c in parts])
         except (ApiError, httpx.HTTPError, KeyError, ValueError) as e:
+            if execution is not None:
+                raise PaidStepStopped("invalid_result") from None
             item.index_status = "failed"
             item.index_error = getattr(e, "message", None) or f"Ошибка: {type(e).__name__}"
             db.commit()
             return
+        fence_background(db, execution, item_id)
         db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.item_id == item.id))
         model = embeddings.model_name()
         for c, v in zip(parts, vecs, strict=True):
@@ -93,7 +113,7 @@ def index_item(item_id: UUID) -> None:
         item.index_model = model
         item.indexed_at = datetime.now(UTC)
         item.chunks_count = len(parts)
-        db.commit()
+        complete_background(db, execution)
 
 
 def reindex(db: Session, only_missing: bool = True) -> int:
@@ -145,7 +165,10 @@ def semantic_chunks(
     stmt = (
         select(KnowledgeChunk, dist.label("dist"))
         .join(KnowledgeItem, KnowledgeItem.id == KnowledgeChunk.item_id)
-        .where(KnowledgeItem.archived_at.is_(None))
+        .where(
+            KnowledgeItem.archived_at.is_(None),
+            KnowledgeChunk.model == embeddings.model_name(),
+        )
         .order_by(dist)
         .limit(limit)
     )
@@ -251,7 +274,9 @@ def select_context(
     total = sum(len(i.text) for i in items)
     if total <= budget or not embeddings.embeddings_configured():
         return {i.id: i.text for i in items}, set()
-    indexed = [i for i in items if i.index_status == "ok"]
+    indexed = [
+        i for i in items if i.index_status == "ok" and i.index_model == embeddings.model_name()
+    ]
     if not indexed:
         return {i.id: i.text for i in items}, set()
     try:

@@ -9,19 +9,23 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Literal, Never, Protocol, TypedDict, TypeVar
+from typing import Any, Literal, Never, Protocol, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
+from app import job_queue, jobs
+from app.config import get_settings
 from app.db import session_factory
-from app.job_queue import LeaseLost
-from app.models import AiRun
+from app.job_queue import Execution, LeaseLost
+from app.models import AiRun, BackgroundJob, PaidStep
 
 T = TypeVar("T")
 Disposition = Literal["recorded", "already_recorded", "reconciliation_required"]
@@ -128,6 +132,64 @@ def paid_step_scope(context: PaidStepContext) -> Iterator[None]:
 
 def current_paid_step() -> PaidStepContext | None:
     return _current.get()
+
+
+class _JobFence(Protocol):
+    # E040-10B owns and implements this runtime boundary.
+    def fence(self, db: Session, execution: Execution) -> BackgroundJob: ...
+
+
+def background_execution(kind: str) -> Execution | None:
+    execution = job_queue.current_execution.get()
+    context = current_paid_step()
+    if execution is None and context is None:
+        settings = get_settings()
+        if settings.app_env == "test" and not settings.queue_execution_enabled:
+            return None  # Existing inline regression harness.
+    if (
+        execution is None
+        or context is None
+        or context.operation_id != execution.id
+        or context.token != execution.token
+        or context.stage != kind
+    ):
+        raise LeaseLost
+    return execution
+
+
+def fence_background(db: Session, execution: Execution | None, domain_id: UUID) -> None:
+    if execution is not None:
+        # The session may still hold the snapshot used to build the prompt.
+        db.expire_all()
+        job = cast(_JobFence, jobs).fence(db, execution)
+        if job.domain_id != domain_id:
+            raise LeaseLost
+
+
+def complete_background(db: Session, execution: Execution | None) -> None:
+    if execution is not None:
+        job_queue.finish(db, execution.id, execution.token, "done")
+    db.commit()
+
+
+_domain_step: ContextVar[bool] = ContextVar("domain_paid_step", default=False)
+
+
+@contextmanager
+def paid_unit(stage: str, unit_key: str, *, schema_version: str = "1") -> Iterator[None]:
+    """Use a stable unit for this step, retaining the job identity and one-use send port."""
+    context = current_paid_step()
+    if context is None:
+        yield
+        return
+    token = _domain_step.set(True)
+    try:
+        with paid_step_scope(
+            replace(context, stage=stage, unit_key=unit_key, schema_version=schema_version)
+        ):
+            yield
+    finally:
+        _domain_step.reset(token)
 
 
 @dataclass(frozen=True)
@@ -286,6 +348,28 @@ def execute_paid_step(
         }
     )
     store = context.store
+    if _domain_step.get() or context.stage == "monitor":
+        execution = job_queue.current_execution.get()
+        if (
+            execution is None
+            or execution.id != context.operation_id
+            or execution.token != context.token
+        ):
+            raise LeaseLost
+        with session_factory()() as db:
+            cast(_JobFence, jobs).fence(db, execution)
+            changed = db.scalar(
+                select(PaidStep.id)
+                .where(
+                    PaidStep.operation_id == execution.id,
+                    PaidStep.stage == context.stage,
+                    PaidStep.unit_key == unit,
+                    PaidStep.input_digest != fingerprint,
+                )
+                .limit(1)
+            )
+            if changed is not None:
+                raise PaidStepStopped("input_changed")
     try:
         step_id = store.prepare(
             context.operation_id,

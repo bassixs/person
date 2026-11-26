@@ -20,6 +20,13 @@ from app.ai import report_rules
 from app.ai import validator as vskill
 from app.ai.client import SkillCall, llm_configured, run_skill
 from app.ai.decisions import DecisionsUnavailable, decide, decisions_configured
+from app.ai.paid_steps import (
+    PaidStepStopped,
+    background_execution,
+    complete_background,
+    fence_background,
+    paid_unit,
+)
 from app.config import get_settings, model_for
 from app.db import session_factory
 from app.deps import Principal
@@ -107,7 +114,9 @@ def _call(
 
 
 def execute(run_id: UUID) -> None:
+    execution = background_execution("lab")
     with session_factory()() as db:
+        fence_background(db, execution, run_id)
         run = db.get(LabRun, run_id)
         if run is None or run.status != "queued":
             return
@@ -125,18 +134,19 @@ def execute(run_id: UUID) -> None:
                 )
             ctx = _context(db, persona, version)
             # 1. Модель персоны отвечает на тест-кейсы
-            sim, _ = run_skill(
-                _call(
-                    run,
-                    persona,
-                    skill.SIM_SKILL,
-                    skill.SIM_VERSION,
-                    skill.SIM_SYSTEM,
-                    skill.sim_prompt(ctx),
-                    "interview",
-                ),
-                skill.SimOut,
-            )
+            with paid_unit("lab", "simulation", schema_version=run.suite_version):
+                sim, _ = run_skill(
+                    _call(
+                        run,
+                        persona,
+                        skill.SIM_SKILL,
+                        skill.SIM_VERSION,
+                        skill.SIM_SYSTEM,
+                        skill.sim_prompt(ctx),
+                        "interview",
+                    ),
+                    skill.SimOut,
+                )
             responses = {a.case_key: a.response for a in sim.answers}
             filled = vskill.signal_state(
                 iv._passport_view(Passport.model_validate(version.passport))
@@ -147,14 +157,17 @@ def execute(run_id: UUID) -> None:
             if decisions_configured():
                 for case in skill.SUITE:
                     try:
-                        answers, _ = decide(
-                            "persona-lab-verdict",
-                            skill.decision_state(filled, case, responses[case.key]),
-                            skill.decision_question(case),
-                            actor_id=run.started_by_id,
-                            entity_type="persona",
-                            entity_id=str(persona.id),
-                        )
+                        with paid_unit(
+                            "lab-verdict", case.key, schema_version=report_rules.LAB_SCORING_VERSION
+                        ):
+                            answers, _ = decide(
+                                "persona-lab-verdict",
+                                skill.decision_state(filled, case, responses[case.key]),
+                                skill.decision_question(case),
+                                actor_id=run.started_by_id,
+                                entity_type="persona",
+                                entity_id=str(persona.id),
+                            )
                         answer = answers["verdict"]
                         verdicts[case.key] = (answer["choice"], answer.get("confidence"))
                     except DecisionsUnavailable:
@@ -172,34 +185,46 @@ def execute(run_id: UUID) -> None:
             need = [r for r in rows if r["verdict"] != "pass"]
             notes: dict[str, skill.JudgeItem] = {}
             if need:
-                judged, _ = run_skill(
-                    _call(
-                        run,
-                        persona,
-                        skill.JUDGE_SKILL,
-                        skill.JUDGE_VERSION,
-                        skill.JUDGE_SYSTEM,
-                        skill.judge_prompt(ctx, need),
-                        "check",
-                    ),
-                    skill.JudgeOut,
-                )
+                with paid_unit("lab", "judge", schema_version=report_rules.LAB_SCORING_VERSION):
+                    judged, _ = run_skill(
+                        _call(
+                            run,
+                            persona,
+                            skill.JUDGE_SKILL,
+                            skill.JUDGE_VERSION,
+                            skill.JUDGE_SYSTEM,
+                            skill.judge_prompt(ctx, need),
+                            "check",
+                        ),
+                        skill.JudgeOut,
+                    )
                 for item in judged.items:
                     if item.case_key in notes:
+                        if execution is not None:
+                            raise PaidStepStopped("invalid_result")
                         raise ApiError(502, "llm_failed", f"Повторная оценка кейса {item.case_key}")
                     notes[item.case_key] = item
                     if item.case_key not in verdicts and item.verdict is not None:
                         verdicts[item.case_key] = (item.verdict, None)
             missing = [case.key for case in skill.SUITE if case.key not in verdicts]
             if missing:
+                if execution is not None:
+                    raise PaidStepStopped("invalid_result")
                 raise ApiError(502, "llm_failed", f"Нет оценки кейсов: {', '.join(missing)}")
         except ApiError as e:
+            if execution is not None:
+                reason = "input_changed" if e.code == "content_changed" else "operation_failed"
+                raise PaidStepStopped(reason) from None
             run.status = "failed"
             run.error = e.message
             run.finished_at = datetime.now(UTC)
             db.commit()
             return
 
+        fence_background(db, execution, run_id)
+        db.refresh(run)
+        if run.status != "running":
+            return
         for i, case in enumerate(skill.SUITE):
             verdict, conf = verdicts[case.key]
             note = notes.get(case.key)
@@ -240,7 +265,7 @@ def execute(run_id: UUID) -> None:
                 "critical": run.critical_count,
             },
         )
-        db.commit()
+        complete_background(db, execution)
 
 
 def schedule(run: LabRun) -> None:

@@ -22,11 +22,19 @@ from app.ai import report_rules
 from app.ai import validator as skill
 from app.ai.client import SkillCall, llm_configured, run_skill
 from app.ai.decisions import DecisionsUnavailable, decide, decisions_configured
-from app.config import model_for
+from app.ai.paid_steps import (
+    PaidStepStopped,
+    background_execution,
+    complete_background,
+    fence_background,
+    paid_unit,
+)
+from app.config import get_settings, model_for
 from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError
 from app.models import (
+    BackgroundJob,
     ChangeProposal,
     ConsistencySignal,
     Persona,
@@ -128,7 +136,9 @@ def start(
 
 def execute(run_id: UUID) -> None:
     """Фоновая часть: вызывает модель и сохраняет отчёт. Своя сессия БД."""
+    execution = background_execution("validation")
     with session_factory()() as db:
+        fence_background(db, execution, run_id)
         run = db.get(ValidationRun, run_id)
         if run is None or run.status != "queued":
             return
@@ -145,25 +155,35 @@ def execute(run_id: UUID) -> None:
             final = run.kind == "final"
             if final and (not run.model or run.model != model_for("final")):
                 raise ApiError(503, "llm_not_configured", "Настройка финальной модели изменилась.")
-            result, model = run_skill(
-                SkillCall(
-                    skill=skill.SKILL,
-                    version=skill.VERSION,
-                    system=skill.SYSTEM,
-                    user=skill.prompt(_context(db, persona, version)),
-                    actor_id=run.started_by_id,
-                    entity_type="persona",
-                    entity_id=str(persona.id),
-                    model=run.model,
-                    require_model_match=final,
-                ),
-                skill.ValidationOut,
-            )
+            with paid_unit(
+                "validation", run.kind, schema_version=report_rules.VALIDATION_RULES_VERSION
+            ):
+                result, model = run_skill(
+                    SkillCall(
+                        skill=skill.SKILL,
+                        version=skill.VERSION,
+                        system=skill.SYSTEM,
+                        user=skill.prompt(_context(db, persona, version)),
+                        actor_id=run.started_by_id,
+                        entity_type="persona",
+                        entity_id=str(persona.id),
+                        model=run.model,
+                        require_model_match=final,
+                    ),
+                    skill.ValidationOut,
+                )
         except ApiError as e:
+            if execution is not None:
+                reason = "input_changed" if e.code == "content_changed" else "operation_failed"
+                raise PaidStepStopped(reason) from None
             run.status = "failed"
             run.error = e.message
             run.finished_at = datetime.now(UTC)
             db.commit()
+            return
+        fence_background(db, execution, run_id)
+        db.refresh(run)
+        if run.status != "running":
             return
         for i, it in enumerate(result.issues):
             run.issues.append(
@@ -214,7 +234,7 @@ def execute(run_id: UUID) -> None:
                 "model": run.model,
             },
         )
-        db.commit()
+        complete_background(db, execution)
 
 
 def schedule(run: ValidationRun) -> None:
@@ -274,28 +294,34 @@ def propose_fix(
 
 def compute_signal(version_id: UUID, content_hash: str, actor_id: UUID | None) -> None:
     """Фоновая задача: Decisions API → уровень для конкретного content_hash."""
+    execution = background_execution("signal")
     with session_factory()() as db:
+        fence_background(db, execution, version_id)
         version = db.get(PersonaVersion, version_id)
         if version is None or version.content_hash != content_hash:
             return  # паспорт уже поменялся — посчитаем для нового содержимого
-        if db.scalar(
+        if execution is None and db.scalar(
             select(ConsistencySignal.id).where(
                 ConsistencySignal.version_id == version_id,
                 ConsistencySignal.content_hash == content_hash,
             )
         ):
             return
+        if execution is not None:
+            db.commit()  # Release domain locks before Decisions.
         state = skill.signal_state(iv._passport_view(Passport.model_validate(version.passport)))
         try:
-            answers, model = decide(
-                "consistency-signal",
-                state,
-                skill.SIGNAL_QUESTIONS,
-                actor_id=actor_id,
-                entity_type="persona_version",
-                entity_id=str(version_id),
-            )
+            with paid_unit("signal", "verdict"):
+                answers, model = decide(
+                    "consistency-signal",
+                    state,
+                    skill.SIGNAL_QUESTIONS,
+                    actor_id=actor_id,
+                    entity_type="persona_version",
+                    entity_id=str(version_id),
+                )
             level, p, sev = skill.signal_level(answers)
+            fence_background(db, execution, version_id)
             db.add(
                 ConsistencySignal(
                     version_id=version_id,
@@ -307,12 +333,14 @@ def compute_signal(version_id: UUID, content_hash: str, actor_id: UUID | None) -
                 )
             )
         except DecisionsUnavailable:
+            if execution is not None:
+                raise PaidStepStopped("operation_failed") from None
             db.add(
                 ConsistencySignal(
                     version_id=version_id, content_hash=content_hash, level="error", model=None
                 )
             )
-        db.commit()
+        complete_background(db, execution)
 
 
 def schedule_signal(version: PersonaVersion, actor_id: UUID | None) -> None:
@@ -321,14 +349,34 @@ def schedule_signal(version: PersonaVersion, actor_id: UUID | None) -> None:
 
 
 def current_signal(db: Session, version: PersonaVersion) -> ConsistencySignal | None:
-    return db.scalar(
-        select(ConsistencySignal)
-        .where(
-            ConsistencySignal.version_id == version.id,
-            ConsistencySignal.content_hash == version.content_hash,
-        )
-        .order_by(ConsistencySignal.created_at.desc())
+    query = select(ConsistencySignal).where(
+        ConsistencySignal.version_id == version.id,
+        ConsistencySignal.content_hash == version.content_hash,
     )
+    settings = get_settings()
+    if settings.queue_execution_enabled and settings.decisions_model:
+        query = query.where(ConsistencySignal.model == settings.decisions_model)
+        signal_operation = getattr(jobs, "signal_operation", None)
+        if signal_operation is not None:
+            operation = signal_operation(db, version)
+            if operation is not None:
+                if operation.state != "done" or operation.started_at is None:
+                    return None
+                query = query.where(ConsistencySignal.created_at >= operation.started_at)
+            elif (
+                db.scalar(
+                    select(BackgroundJob.id)
+                    .where(
+                        BackgroundJob.kind == "signal",
+                        BackgroundJob.domain_id == version.id,
+                        BackgroundJob.inputs["content_hash"].astext == version.content_hash,
+                    )
+                    .limit(1)
+                )
+                is not None
+            ):
+                return None  # A different set of rules or model produced the historical result.
+    return db.scalar(query.order_by(ConsistencySignal.created_at.desc()).limit(1))
 
 
 def current_final(db: Session, version: PersonaVersion) -> ValidationRun | None:
