@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import job_queue, jobs
+from app import job_queue
 from app.config import get_settings
 from app.db import session_factory
 from app.job_queue import Execution, LeaseLost
@@ -139,6 +139,13 @@ class _JobFence(Protocol):
     def fence(self, db: Session, execution: Execution) -> BackgroundJob: ...
 
 
+def _fence(db: Session, execution: Execution) -> BackgroundJob:
+    # The worker imports the adapters to dispatch operations.
+    from app import jobs
+
+    return cast(_JobFence, jobs).fence(db, execution)
+
+
 def background_execution(kind: str) -> Execution | None:
     execution = job_queue.current_execution.get()
     context = current_paid_step()
@@ -161,7 +168,7 @@ def fence_background(db: Session, execution: Execution | None, domain_id: UUID) 
     if execution is not None:
         # The session may still hold the snapshot used to build the prompt.
         db.expire_all()
-        job = cast(_JobFence, jobs).fence(db, execution)
+        job = _fence(db, execution)
         if job.domain_id != domain_id:
             raise LeaseLost
 
@@ -357,7 +364,7 @@ def execute_paid_step(
         ):
             raise LeaseLost
         with session_factory()() as db:
-            cast(_JobFence, jobs).fence(db, execution)
+            _fence(db, execution)
             changed = db.scalar(
                 select(PaidStep.id)
                 .where(

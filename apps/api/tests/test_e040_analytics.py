@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
@@ -382,6 +384,8 @@ def test_execution_without_paid_context_cannot_send(runtime, client_for, monkeyp
         assert paid_steps.current_paid_step() is None
         with pytest.raises(queue.LeaseLost):
             validation.execute(read(job).domain_id)
+        with session_factory().begin() as db:
+            queue.finish(db, job, execution.token, "failed", "operation_failed")
 
 
 @pytest.mark.parametrize("kind", ["validation", "lab", "signal"])
@@ -530,3 +534,8 @@ def test_lab_explanations_are_a_distinct_paid_step(runtime, client_for, monkeypa
     with session_factory()() as db:
         units = set(db.scalars(select(PaidStep.unit_key).where(PaidStep.operation_id == job)))
     assert units == {"simulation", "judge", *(case.key for case in SUITE)}
+
+
+@pytest.mark.parametrize("adapter", ["client", "decisions", "embeddings"])
+def test_adapter_can_be_imported_before_worker(adapter):
+    subprocess.run([sys.executable, "-B", "-c", f"import app.ai.{adapter}"], check=True)
