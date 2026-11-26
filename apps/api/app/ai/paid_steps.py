@@ -17,8 +17,10 @@ from uuid import UUID
 
 import httpx
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import session_factory
+from app.job_queue import LeaseLost
 from app.models import AiRun
 
 T = TypeVar("T")
@@ -49,6 +51,10 @@ class PaidStepStore(Protocol):
         input_digest: str,
         requested_model: str | None,
         provider: str,
+        *,
+        endpoint: str | None = None,
+        instruction_version: str | None = None,
+        schema_version: str | None = None,
     ) -> UUID: ...
 
     def load(self, step_id: UUID) -> StepState | None: ...
@@ -58,6 +64,10 @@ class PaidStepStore(Protocol):
         step_id: UUID,
         token: UUID,
     ) -> Reservation: ...
+
+    def confirm_send(
+        self, operation_id: UUID, token: UUID, attempt_id: UUID, client_request_id: UUID
+    ) -> bool: ...
 
     def record_receipt(
         self,
@@ -276,16 +286,22 @@ def execute_paid_step(
         }
     )
     store = context.store
-    step_id = store.prepare(
-        context.operation_id,
-        context.token,
-        context.stage,
-        unit,
-        fingerprint,
-        model,
-        provider,
-    )
-    reservation = store.reserve(step_id, context.token)
+    try:
+        step_id = store.prepare(
+            context.operation_id,
+            context.token,
+            context.stage,
+            unit,
+            fingerprint,
+            model,
+            provider,
+            endpoint=endpoint.path,
+            instruction_version=request.instruction_version,
+            schema_version=context.schema_version,
+        )
+        reservation = store.reserve(step_id, context.token)
+    except LeaseLost:
+        raise PaidStepStopped("lost_lease") from None
     if reservation["status"] == "reused":
         return _reuse(context, step_id, fingerprint, decode)
     if reservation["status"] == "lost_lease":
@@ -312,30 +328,43 @@ def execute_paid_step(
         "instruction_version": request.instruction_version,
         "schema_version": context.schema_version,
     }
-    try:
-        with httpx.Client(
-            transport=httpx.HTTPTransport(retries=0),
-            follow_redirects=False,
-            trust_env=False,
-            timeout=request.timeout,
-        ) as client:
-            response = client.post(
-                request.url,
-                json=request.body,
-                headers={
-                    "Authorization": f"Bearer {request.key}",
-                    "X-Client-Request-Id": str(client_request_id),
-                },
-            )
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-        evidence.update(
-            error_code="connection_not_established",
-            safe_to_retry=True,
+    with httpx.Client(
+        transport=httpx.HTTPTransport(retries=0),
+        follow_redirects=False,
+        trust_env=False,
+        timeout=request.timeout,
+    ) as client:
+        prepared = client.build_request(
+            "POST",
+            request.url,
+            json=request.body,
+            headers={
+                "Authorization": f"Bearer {request.key}",
+                "X-Client-Request-Id": str(client_request_id),
+            },
         )
-        _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
-        raise PaidStepStopped("connection_not_established", retryable=True) from None
-    except httpx.RequestError:
-        _unknown(context, attempt_id, "provider_response_lost")
+        try:
+            allowed = store.confirm_send(
+                context.operation_id, context.token, attempt_id, client_request_id
+            )
+        except LeaseLost:
+            raise PaidStepStopped("lost_lease") from None
+        except SQLAlchemyError:
+            raise PaidStepStopped("operation_failed") from None
+        if allowed is not True:
+            # A lost confirmation can hide a committed permit. Leave recovery to the ledger.
+            raise PaidStepStopped("lost_lease")
+        try:
+            response = client.send(prepared)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            evidence.update(
+                error_code="connection_not_established",
+                safe_to_retry=True,
+            )
+            _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
+            raise PaidStepStopped("connection_not_established", retryable=True) from None
+        except httpx.RequestError:
+            _unknown(context, attempt_id, "provider_response_lost")
 
     request_id = _identifier(
         response.headers.get("x-request-id") or response.headers.get("request-id")
