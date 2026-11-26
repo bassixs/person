@@ -15,19 +15,18 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import threading
-import time
 import xml.etree.ElementTree as ET
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import audit, jobs
+from app import job_queue as queue
 from app.ai import monitor_analyst as skill
 from app.ai.client import SkillCall, llm_configured, run_skill
 from app.config import model_for
@@ -39,11 +38,16 @@ from app.knowledge.extract import Extracted, UnsupportedFormat, extract
 from app.knowledge.fetch import FetchBlocked, FetchFailed, fetch
 from app.models import (
     AiRun,
+    BackgroundJob,
     KnowledgeItem,
     KnowledgeItemTopic,
     MonitorFinding,
     MonitorRun,
     Notification,
+    PaidAttempt,
+    PaidStep,
+    QueueControl,
+    QueueEpoch,
     Source,
     Topic,
     TopicClaimFlag,
@@ -90,9 +94,23 @@ def settings_of(db: Session, topic_id: UUID) -> TopicMonitorSettings:
     )
 
 
+def lock_configuration(db: Session, topic: Topic) -> None:
+    # Topic -> settings -> dependent rows everywhere, including maintenance and recovery.
+    jobs.lock_topic(db, topic)
+    db.execute(
+        select(TopicMonitorSettings.topic_id)
+        .where(TopicMonitorSettings.topic_id == topic.id)
+        .with_for_update()
+    )
+    st = db.get(TopicMonitorSettings, topic.id)
+    if st is not None:
+        db.refresh(st)
+
+
 def update_settings(
     db: Session, p: Principal, topic: Topic, data: dict[str, Any], request: Request | None
 ) -> TopicMonitorSettings:
+    lock_configuration(db, topic)
     st = db.get(TopicMonitorSettings, topic.id)
     if st is None:
         st = settings_of(db, topic.id)
@@ -142,15 +160,53 @@ def update_settings(
     return st
 
 
-def month_spend(db: Session, topic_id: UUID) -> float:
-    start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    return float(
-        db.scalar(
-            select(func.coalesce(func.sum(MonitorRun.cost_rub), 0.0)).where(
-                MonitorRun.topic_id == topic_id, MonitorRun.created_at >= start
-            )
+def month_spend(db: Session, topic_id: UUID, *, exclude_run: UUID | None = None) -> float:
+    start = queue.db_now(db).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    job_ids = select(BackgroundJob.domain_id).where(
+        BackgroundJob.kind == "monitor",
+        BackgroundJob.admission != "inventory",
+    )
+    legacy = select(func.coalesce(func.sum(MonitorRun.cost_rub), 0.0)).where(
+        MonitorRun.topic_id == topic_id,
+        MonitorRun.created_at >= start,
+        MonitorRun.id.not_in(job_ids),
+    )
+    paid = (
+        select(func.coalesce(func.sum(PaidAttempt.amount), 0))
+        .join(PaidStep)
+        .join(BackgroundJob)
+        .where(
+            BackgroundJob.kind == "monitor",
+            BackgroundJob.scope_key == str(topic_id),
+            PaidAttempt.reserved_at >= start,
         )
-        or 0.0
+    )
+    if exclude_run is not None:
+        legacy = legacy.where(MonitorRun.id != exclude_run)
+        paid = paid.where(BackgroundJob.domain_id != exclude_run)
+    return float(db.scalar(legacy) or 0) + float(db.scalar(paid) or 0)
+
+
+def unpriced_uncertainty(db: Session, topic_id: UUID) -> bool:
+    start = queue.db_now(db).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (
+        db.scalar(
+            select(PaidAttempt.id)
+            .join(PaidStep)
+            .join(BackgroundJob)
+            .where(
+                BackgroundJob.kind == "monitor",
+                BackgroundJob.scope_key == str(topic_id),
+                PaidAttempt.reserved_at >= start,
+                PaidAttempt.amount.is_(None),
+                (
+                    PaidAttempt.state.in_(("possibly_sent", "unknown"))
+                    | PaidAttempt.reconcile_required
+                ),
+            )
+            .limit(1)
+        )
+        is not None
     )
 
 
@@ -184,8 +240,7 @@ def expire_stuck(db: Session, topic_id: UUID | None = None) -> None:
 
 def create_run(db: Session, topic: Topic, trigger: str, actor_id: UUID | None) -> MonitorRun:
     # Ручной запуск и планировщик не могут одновременно создать два прогона темы.
-    db.execute(select(Topic.id).where(Topic.id == topic.id).with_for_update()).one()
-    expire_stuck(db, topic.id)
+    lock_configuration(db, topic)
     st = settings_of(db, topic.id)
     busy = db.scalar(
         select(MonitorRun).where(
@@ -214,8 +269,8 @@ def create_run(db: Session, topic: Topic, trigger: str, actor_id: UUID | None) -
     return run
 
 
-def start_manual(db: Session, p: Principal, topic: Topic, request: Request | None) -> MonitorRun:
-    """Ручной тестовый запуск (DoD 7). Работает и при выключенном расписании."""
+def manual_guard(db: Session, topic: Topic) -> TopicMonitorSettings:
+    lock_configuration(db, topic)
     if topic.status in ("archived", "suspended"):
         raise ApiError(409, "topic_unavailable", "Тема в архиве или приостановлена")
     if topic.active_version_id is None:
@@ -227,6 +282,11 @@ def start_manual(db: Session, p: Principal, topic: Topic, request: Request | Non
     st = settings_of(db, topic.id)
     if not st.source_ids:
         raise ApiError(422, "no_sources", "Выберите хотя бы один источник из реестра")
+    return st
+
+
+def start_manual(db: Session, p: Principal, topic: Topic, request: Request | None) -> MonitorRun:
+    manual_guard(db, topic)
     run = create_run(db, topic, "manual", p.user.id)
     audit.record(
         db,
@@ -246,57 +306,101 @@ def schedule(run: MonitorRun) -> None:
 
 
 def tick() -> int:
-    """Проверка расписания: ставит в очередь прогоны тем, у которых подошло время."""
-    started = 0
+    """Read due IDs, then recheck each slot in Topic -> settings order."""
+    legacy = jobs.legacy_test_inline()
     with session_factory()() as db:
-        expire_stuck(db)
-        now = datetime.now(UTC)
-        due = db.scalars(
-            select(TopicMonitorSettings)
-            .where(
-                TopicMonitorSettings.enabled.is_(True),
-                TopicMonitorSettings.next_run_at.is_not(None),
-                TopicMonitorSettings.next_run_at <= now,
+        if not legacy and not queue.accepting(db):
+            return 0
+        now = queue.db_now(db)
+        due = list(
+            db.scalars(
+                select(TopicMonitorSettings.topic_id)
+                .where(
+                    TopicMonitorSettings.enabled.is_(True),
+                    TopicMonitorSettings.next_run_at <= now,
+                )
+                .order_by(TopicMonitorSettings.topic_id)
+                .limit(100)
             )
-            .with_for_update(skip_locked=True)
-        ).all()
-        runs = []
-        for st in due:
-            topic = db.get(Topic, st.topic_id)
-            st.next_run_at = now + INTERVALS[st.frequency]
-            if (
-                topic is None
-                or topic.active_version_id is None
-                or topic.status in ("archived", "suspended")
-            ):
+        )
+    started = 0
+    for topic_id in due:
+        with session_factory()() as db:
+            topic = db.scalar(
+                select(Topic)
+                .where(Topic.id == topic_id)
+                .with_for_update(skip_locked=True, of=Topic)
+            )
+            if topic is None:
                 continue
-            runs.append(create_run(db, topic, "schedule", None))
-        db.commit()
-        for r in runs:
-            schedule(r)
-            started += r.status == "queued"
-    return started
-
-
-_scheduler_started = False
-
-
-def start_scheduler(interval_seconds: int = 60) -> None:
-    """Планировщик в процессе API (до перехода на Celery beat, E-029)."""
-    global _scheduler_started
-    if _scheduler_started:
-        return
-    _scheduler_started = True
-
-    def loop() -> None:
-        while True:
+            lock_configuration(db, topic)
+            st = settings_of(db, topic.id)
+            due_at = st.next_run_at
+            if not st.enabled or due_at is None or due_at > now:
+                continue
+            st.next_run_at = now + INTERVALS[st.frequency]
+            if topic.active_version_id is None or topic.status in ("archived", "suspended"):
+                db.commit()
+                continue
+            if legacy:
+                run = create_run(db, topic, "schedule", None)
+                db.commit()
+                schedule(run)
+                started += run.status == "done" or run.status == "partial" or run.status == "queued"
+                continue
+            gate = db.get(QueueControl, 1)
+            epoch = db.get(QueueEpoch, gate.epoch_id) if gate and gate.epoch_id else None
+            if not queue.accepting(db):
+                db.rollback()
+                continue
+            if epoch is None or due_at < epoch.opened_at:
+                db.commit()
+                continue
             try:
-                tick()
-            except Exception:  # noqa: BLE001 — планировщик не должен останавливаться
-                log.exception("Ошибка планировщика мониторинга")
-            time.sleep(interval_seconds)
-
-    threading.Thread(target=loop, name="lichnosti-monitor-scheduler", daemon=True).start()
+                with db.begin_nested():
+                    queue.control(db)
+                    queue.assert_scope_available(db, "monitor", str(topic.id))
+                    busy = db.scalar(
+                        select(MonitorRun)
+                        .where(
+                            MonitorRun.topic_id == topic_id,
+                            MonitorRun.status.in_(("queued", "running")),
+                        )
+                        .limit(1)
+                    )
+                    if busy and jobs.latest_operation(db, "monitor", busy.id) is None:
+                        raise ApiError(409, "operation_held", "Исторический прогон удержан")
+                    if busy is None and month_spend(db, topic_id) >= st.monthly_budget_rub:
+                        create_run(db, topic, "schedule", None)
+                    else:
+                        inputs = jobs.monitor_inputs(db, topic)
+                        key = str(topic.id)
+                        jobs.admit(
+                            db,
+                            queue.JobSpec(
+                                "monitor",
+                                uuid4(),
+                                key,
+                                key,
+                                jobs.digest(inputs),
+                                "schedule",
+                                inputs=inputs,
+                                scheduled_for=due_at,
+                            ),
+                            create_domain=lambda topic=topic: create_run(
+                                db, topic, "schedule", None
+                            ).id,
+                        )
+                        started += 1
+            except ApiError as exc:
+                if exc.code not in (
+                    "operation_held",
+                    "payment_confirmation_required",
+                    "queue_paused",
+                ):
+                    raise
+            jobs.commit(db, deliver=False)
+    return started
 
 
 # ---------- сбор ----------
@@ -385,7 +489,8 @@ def _new_item(
         created_by_id=run.started_by_id,
     )
     item.topic_links = [KnowledgeItemTopic(topic_id=topic.id)]
-    semantic.mark_pending(item)
+    if jobs.legacy_test_inline():
+        semantic.mark_pending(item)
     db.add(item)
     db.flush()
     return item, True
@@ -403,12 +508,19 @@ def _collect_source(
     if not source.url:
         entry.update(ok=False, error="У источника нет ссылки")
         return [], 0, entry
+    execution = queue.current_execution.get()
+    if execution is not None:
+        db.commit()  # Release read locks before HTTP.
     try:
         res = fetch(source.url)
     except (FetchBlocked, FetchFailed) as e:
+        if execution is not None:
+            jobs.fence(db, execution)
         ksvc._log_fetch(db, None, source, "monitor", ok=False, error=str(e))
-        entry.update(ok=False, error=str(e))
+        entry.update(ok=False, error=str(e), retryable=isinstance(e, FetchFailed))
         return [], 0, entry
+    if execution is not None:
+        jobs.fence(db, execution)
     new: list[KnowledgeItem] = []
     dup = 0
     added = 0
@@ -527,6 +639,9 @@ def _analyze(
         {"ref": ref, "title": it.title, "url": it.url, "text": (it.text or "")[:share]}
         for ref, it in mat_refs.items()
     ]
+    keywords = settings_of(db, topic.id).keywords
+    if queue.current_execution.get() is not None:
+        db.commit()  # The paid adapter owns the SQL/HTTP boundary.
     result, model = run_skill(
         SkillCall(
             skill=skill.SKILL,
@@ -537,7 +652,7 @@ def _analyze(
                     "title": topic.title,
                     "geography": topic.geography,
                     "summary": d.summary,
-                    "keywords": settings_of(db, topic.id).keywords,
+                    "keywords": keywords,
                 },
                 claims,
                 d.residents_questions,
@@ -678,6 +793,11 @@ def _analyzed_items(db: Session, run: MonitorRun) -> set[UUID]:
 
 
 def execute(run_id: UUID) -> None:
+    if queue.current_execution.get() is not None:
+        _execute(run_id)
+        return
+    if not jobs.legacy_test_inline():
+        return
     try:
         _execute(run_id)
     except Exception:  # noqa: BLE001 — фиксируем неожиданный сбой, не оставляем вечный running
@@ -706,10 +826,24 @@ def execute(run_id: UUID) -> None:
 
 
 def _execute(run_id: UUID) -> None:
+    execution = queue.current_execution.get()
     with session_factory()() as db:
-        run = db.scalar(select(MonitorRun).where(MonitorRun.id == run_id).with_for_update())
+        identity = db.get(MonitorRun, run_id)
+        if identity is None:
+            return
+        parent = db.get(Topic, identity.topic_id)
+        assert parent is not None
+        lock_configuration(db, parent)
+        run = db.scalar(
+            select(MonitorRun)
+            .where(MonitorRun.id == run_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if run is None or run.status != "queued":
             return
+        if execution is not None:
+            jobs.fence(db, execution)
         run.status = "running"
         db.commit()
         topic = db.get(Topic, run.topic_id)
@@ -723,13 +857,31 @@ def _execute(run_id: UUID) -> None:
             db.commit()
             return
         analyzed_ids = _analyzed_items(db, run)
-        entries: list[dict[str, Any]] = []
-        new_items: list[KnowledgeItem] = []
+        entries: list[dict[str, Any]] = list(run.log) if execution is not None else []
+        previous_ids = list(
+            dict.fromkeys(UUID(key) for entry in entries for key in entry.get("item_ids", []))
+        )
+        known = (
+            {
+                item.id: item
+                for item in db.scalars(
+                    select(KnowledgeItem).where(KnowledgeItem.id.in_(previous_ids))
+                )
+            }
+            if previous_ids
+            else {}
+        )
+        new_items = [known[key] for key in previous_ids if key in known and key not in analyzed_ids]
+        analyzed_ids.update(item.id for item in new_items)
+        collected = {entry.get("source_id") for entry in entries if entry.get("ok")}
+        entries = [entry for entry in entries if entry.get("ok")]
         ids = [UUID(x) for x in st.source_ids]
         by_id = {s.id: s for s in db.scalars(select(Source).where(Source.id.in_(ids))).all()}
         sources = [by_id[i] for i in ids if i in by_id]
         run.sources_total = len(sources)
         for src in sources:
+            if str(src.id) in collected:
+                continue
             if src.status != "active":
                 entries.append(
                     {
@@ -748,6 +900,11 @@ def _execute(run_id: UUID) -> None:
             run.items_duplicate += dup
             run.items_new += entry.get("items_new", 0)
             entries.append(entry)
+            if execution is not None:
+                for it in items:
+                    jobs.record_index(db, it, run.started_by_id)
+                run.log = list(entries)
+                jobs.commit(db)
             if len(new_items) >= st.max_items_per_run:
                 break
         run.sources_ok = sum(1 for e in entries if e.get("ok"))
@@ -763,10 +920,19 @@ def _execute(run_id: UUID) -> None:
         analysis_error = None
         findings: list[MonitorFinding] = []
         # Материалы и трасса получения переживают сбой ИИ или перезапуск API.
+        if execution is not None:
+            jobs.fence(db, execution)
         run.log = entries
         db.commit()
-        for it in new_items:
-            semantic.schedule_index(it)
+        if execution is None:
+            for it in new_items:
+                semantic.schedule_index(it)
+        elif execution.attempt < execution.max_attempts and any(
+            e.get("retryable") for e in entries
+        ):
+            from app.ai.paid_steps import PaidStepStopped
+
+            raise PaidStepStopped("retry_scheduled", retryable=True)
         if new_items and active is not None:
             if not llm_configured():
                 analysis_error = "ИИ не подключён: материалы собраны, но не сравнены с досье"
@@ -776,10 +942,12 @@ def _execute(run_id: UUID) -> None:
                     run.findings_duplicate = fdup
                 except ApiError as e:
                     analysis_error = f"Анализ не удался: {e.message}"
+        lock_configuration(db, topic)
+        if execution is not None:
+            jobs.fence(db, execution)
         for f in findings:
             db.add(f)
         db.flush()
-        db.refresh(topic, with_for_update={"of": Topic})
         flagged = 0
         if active is not None:
             for f in findings:
@@ -869,6 +1037,14 @@ def _execute(run_id: UUID) -> None:
                 "flagged": flagged,
             },
         )
+        if execution is not None:
+            queue.finish(
+                db,
+                execution.id,
+                execution.token,
+                "failed" if run.status == "failed" else "done",
+                "operation_failed" if run.status == "failed" else None,
+            )
         db.commit()
 
 
@@ -992,6 +1168,11 @@ def decide(
 
 
 def get_finding(db: Session, finding_id: UUID) -> MonitorFinding:
+    topic_id = db.scalar(select(MonitorFinding.topic_id).where(MonitorFinding.id == finding_id))
+    if topic_id is not None:
+        topic = db.get(Topic, topic_id)
+        if topic is not None:
+            lock_configuration(db, topic)
     f = db.scalar(
         select(MonitorFinding)
         .where(MonitorFinding.id == finding_id)

@@ -1,18 +1,21 @@
 """Обзор, интеграции, аудит, health/ready."""
 
 from typing import Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Header, Query, Request
 from sqlalchemy import func, select, text
 
+from app import jobs
 from app.deps import DB, CurrentUser
 from app.errors import ApiError
 from app.integrations.llm import llm_check, llm_status
 from app.integrations.max import max_check, max_status
+from app.integrations.queue import aggregates, queue_check, queue_status
 from app.integrations.search import search_status
 from app.models import AuditEvent, Persona
 from app.rbac import Perm
-from app.schemas import AuditOut, Page, UserRef
+from app.schemas import AuditOut, OperationRetryIn, OperationRetryOut, Page, UserRef
 
 router = APIRouter(tags=["system"])
 health_router = APIRouter(tags=["health"])
@@ -34,7 +37,7 @@ def ready(db: DB) -> dict:
 
 
 def _integrations() -> list[dict]:
-    return [llm_status(), search_status(), max_status()]
+    return [llm_status(), search_status(), max_status(), queue_status()]
 
 
 @router.get("/integrations/status")
@@ -43,9 +46,35 @@ def integrations_status(_: CurrentUser) -> list[dict]:
 
 
 @router.post("/integrations/{name}/check")
-def integrations_check(name: Literal["llm", "max"], p: CurrentUser) -> dict:
+def integrations_check(name: Literal["llm", "max", "queue"], p: CurrentUser) -> dict:
     p.require(Perm.INTEGRATIONS_DIAGNOSE)
-    return llm_check() if name == "llm" else max_check()
+    return {"llm": llm_check, "max": max_check, "queue": queue_check}[name]()
+
+
+@router.get("/jobs/status")
+def queue_status_endpoint(db: DB, p: CurrentUser) -> dict:
+    p.require(Perm.AUDIT_READ)
+    return aggregates(db)
+
+
+@router.post("/jobs/{operation_id}/retry", response_model=OperationRetryOut, status_code=202)
+def retry_job(
+    db: DB,
+    p: CurrentUser,
+    request: Request,
+    operation_id: UUID,
+    body: OperationRetryIn,
+    _intent_key: UUID = Header(alias="Idempotency-Key"),
+) -> dict:
+    return jobs.authorize(
+        db,
+        p,
+        request,
+        operation_id,
+        body.expected_revision,
+        body.reason.strip(),
+        body.acknowledge_possible_charge,
+    )
 
 
 def audit_out(e: AuditEvent) -> AuditOut:

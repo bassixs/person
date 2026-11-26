@@ -4,16 +4,17 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from app import jobs
 from app.ai.client import llm_configured
 from app.deps import DB, CurrentUser
 from app.errors import not_found
 from app.models import MonitorFinding, MonitorRun, Notification, Source, Topic, TopicMonitorSettings
 from app.rbac import Perm
-from app.schemas import UserRef
+from app.schemas import OperationView, UserRef
 from app.services import monitoring as svc
 from app.services import topics as tsvc
 
@@ -47,6 +48,7 @@ class SettingsIn(BaseModel):
 
 
 class RunOut(BaseModel):
+    operation: OperationView | None = None
     id: UUID
     topic_id: UUID
     trigger: str
@@ -147,8 +149,10 @@ def _settings_out(db: DB, topic_id: UUID) -> SettingsOut:
     )
 
 
-def _run_out(r: MonitorRun) -> RunOut:
-    return RunOut.model_validate(r, from_attributes=True)
+def _run_out(r: MonitorRun, p: CurrentUser) -> RunOut:
+    return RunOut.model_validate(
+        {**RunOut.model_validate(r, from_attributes=True).model_dump(), **jobs.project_run(r, p)}
+    )
 
 
 def _finding_out(db: DB, f: MonitorFinding) -> FindingOut:
@@ -211,28 +215,30 @@ def put_settings(
 
 
 @router.post("/topics/{topic_id}/monitoring/run", response_model=RunOut, status_code=202)
-def run_now(topic_id: UUID, request: Request, db: DB, p: CurrentUser) -> RunOut:
+def run_now(
+    topic_id: UUID,
+    request: Request,
+    db: DB,
+    p: CurrentUser,
+    _intent_key: UUID | None = Header(None, alias="Idempotency-Key"),
+) -> RunOut:
     topic = _topic(db, p, topic_id)
     p.require(Perm.MONITOR_MANAGE)
-    run = svc.start_manual(db, p, topic, request)
-    db.commit()
-    svc.schedule(run)
-    db.refresh(run)
-    return _run_out(run)
+    run = jobs.start(db, p, request, "monitor", topic)
+    assert isinstance(run, MonitorRun)
+    return _run_out(run, p)
 
 
 @router.get("/topics/{topic_id}/monitoring/runs", response_model=list[RunOut])
 def topic_runs(topic_id: UUID, db: DB, p: CurrentUser) -> list[RunOut]:
     topic = _topic(db, p, topic_id)
-    svc.expire_stuck(db, topic.id)
-    db.commit()
     rows = db.scalars(
         select(MonitorRun)
         .where(MonitorRun.topic_id == topic.id)
         .order_by(MonitorRun.created_at.desc())
         .limit(30)
     ).all()
-    return [_run_out(r) for r in rows]
+    return [_run_out(r, p) for r in rows]
 
 
 @router.get("/monitoring/runs/{run_id}", response_model=RunOut)
@@ -241,7 +247,7 @@ def get_run(run_id: UUID, db: DB, p: CurrentUser) -> RunOut:
     r = db.get(MonitorRun, run_id)
     if r is None:
         raise not_found("Прогон мониторинга")
-    return _run_out(r)
+    return _run_out(r, p)
 
 
 # ---------- очередь находок ----------
@@ -295,8 +301,6 @@ def reject(
 @router.get("/monitoring/overview", response_model=OverviewOut)
 def overview(db: DB, p: CurrentUser) -> OverviewOut:
     p.require(Perm.MONITOR_READ)
-    svc.expire_stuck(db)
-    db.commit()
     rows = db.scalars(
         select(TopicMonitorSettings).where(TopicMonitorSettings.enabled.is_(True))
     ).all()
@@ -322,7 +326,7 @@ def overview(db: DB, p: CurrentUser) -> OverviewOut:
                 status=t.status,
                 frequency=st.frequency,
                 next_run_at=st.next_run_at,
-                last_run=_run_out(last) if last else None,
+                last_run=_run_out(last, p) if last else None,
                 pending_findings=pending or 0,
                 month_spent_rub=round(svc.month_spend(db, t.id), 2),
                 monthly_budget_rub=st.monthly_budget_rub,

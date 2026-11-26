@@ -224,7 +224,12 @@ def test_ai_draft_honest_when_llm_missing(client_for):
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "llm_not_configured"
     st = {i["name"]: i["status"] for i in api.get("/api/v1/integrations/status").json()}
-    assert st == {"llm": "not_configured", "search": "not_configured", "max": "not_configured"}
+    assert st == {
+        "llm": "not_configured",
+        "search": "not_configured",
+        "max": "not_configured",
+        "queue": "configured",
+    }
 
 
 def test_catalog_search_filter_sort_archive(client_for):

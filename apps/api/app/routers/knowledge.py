@@ -4,19 +4,20 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
+from app import jobs
 from app.ai.embeddings import embeddings_configured
 from app.ai.embeddings import model_name as embedding_model_name
-from app.deps import DB, CurrentUser
+from app.deps import DB, CurrentUser, Principal
 from app.errors import ApiError, not_found
 from app.knowledge import storage
 from app.models import KnowledgeItem, KnowledgeItemTopic, Source, SourceFetch, Topic
 from app.rbac import Perm
-from app.schemas import Page, UserRef
+from app.schemas import OperationView, Page, UserRef
 from app.services import knowledge as svc
 from app.services import semantic
 
@@ -37,6 +38,7 @@ class SourceRef(BaseModel):
 
 
 class KnowledgeItemOut(BaseModel):
+    operation: OperationView | None = None
     id: UUID
     title: str
     kind: str
@@ -118,7 +120,7 @@ def _ref(u) -> UserRef | None:  # type: ignore[no-untyped-def]
     return UserRef(id=u.id, display_name=u.display_name) if u else None
 
 
-def _item_out(db: DB, it: KnowledgeItem) -> KnowledgeItemOut:
+def _item_out(db: DB, it: KnowledgeItem, p: Principal) -> KnowledgeItemOut:
     ids = [link.topic_id for link in it.topic_links]
     topics = (
         [
@@ -128,7 +130,17 @@ def _item_out(db: DB, it: KnowledgeItem) -> KnowledgeItemOut:
         if ids
         else []
     )
+    job = jobs.index_operation(db, it)
+    operation_fields = jobs.operation_fields(db, p, job)
+    operation = OperationView.model_validate(operation_fields) if operation_fields else None
+    index_status, index_error = it.index_status, it.index_error
+    if operation is not None:
+        if operation.state in ("unknown", "failed"):
+            index_status, index_error = "failed", operation.message or index_error
+        elif operation.state in ("queued", "running", "retry"):
+            index_status, index_error = "pending", None
     return KnowledgeItemOut(
+        operation=operation,
         id=it.id,
         title=it.title,
         kind=it.kind,
@@ -150,8 +162,8 @@ def _item_out(db: DB, it: KnowledgeItem) -> KnowledgeItemOut:
         pages_with_text=it.pages_with_text,
         published_at=it.published_at,
         has_file=it.file_id is not None,
-        index_status=it.index_status,
-        index_error=it.index_error,
+        index_status=index_status,
+        index_error=index_error,
         chunks_count=it.chunks_count,
         created_by=_ref(it.created_by),
         created_at=it.created_at,
@@ -159,8 +171,8 @@ def _item_out(db: DB, it: KnowledgeItem) -> KnowledgeItemOut:
     )
 
 
-def _detail(db: DB, it: KnowledgeItem) -> KnowledgeItemDetail:
-    return KnowledgeItemDetail(**_item_out(db, it).model_dump(), text=it.text)
+def _detail(db: DB, it: KnowledgeItem, p: Principal) -> KnowledgeItemDetail:
+    return KnowledgeItemDetail(**_item_out(db, it, p).model_dump(), text=it.text)
 
 
 @router.get("/knowledge", response_model=Page[KnowledgeItemOut])
@@ -207,7 +219,9 @@ def list_items(
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
-    return Page(items=[_item_out(db, r) for r in rows], total=total, page=page, page_size=page_size)
+    return Page(
+        items=[_item_out(db, r, p) for r in rows], total=total, page=page, page_size=page_size
+    )
 
 
 @router.get("/knowledge/search", response_model=SearchOut)
@@ -229,7 +243,7 @@ def search(
         semantic=used,
         hits=[
             SearchHit(
-                item=_item_out(db, h.item),
+                item=_item_out(db, h.item, p),
                 score=h.score,
                 excerpt=h.excerpt,
                 match=h.match,  # type: ignore[arg-type]
@@ -257,11 +271,18 @@ def index_status(db: DB, p: CurrentUser) -> IndexStatusOut:
 
 
 @router.post("/knowledge/reindex")
-def reindex(db: DB, p: CurrentUser, all: bool = False) -> dict:
+def reindex(
+    db: DB,
+    p: CurrentUser,
+    request: Request,
+    all: bool = False,
+    _intent_key: UUID | None = Header(None, alias="Idempotency-Key"),
+) -> dict:
     """Проиндексировать материалы без индекса (или все — после смены модели)."""
     p.require(Perm.KNOWLEDGE_MANAGE)
-    n = semantic.reindex(db, only_missing=not all)
-    return {"queued": n}
+    if jobs.legacy_test_inline():
+        return {"queued": semantic.reindex(db, only_missing=not all)}
+    return jobs.reindex(db, p, request, all)
 
 
 @router.post("/knowledge/files", response_model=KnowledgeItemDetail, status_code=201)
@@ -290,11 +311,15 @@ async def upload_file(
         published_at=published_at,
         request=request,
     )
-    semantic.mark_pending(item)
-    db.commit()
-    semantic.schedule_index(item)
+    if jobs.legacy_test_inline():
+        semantic.mark_pending(item)
+    else:
+        jobs.record_index(db, item, p.user.id)
+    jobs.commit(db)
+    if jobs.legacy_test_inline():
+        semantic.schedule_index(item)
     db.refresh(item)
-    return _detail(db, item)
+    return _detail(db, item, p)
 
 
 @router.post("/knowledge/urls", response_model=KnowledgeItemDetail, status_code=201)
@@ -311,11 +336,15 @@ def add_url(body: UrlIn, request: Request, db: DB, p: CurrentUser) -> KnowledgeI
         published_at=body.published_at,
         request=request,
     )
-    semantic.mark_pending(item)
-    db.commit()
-    semantic.schedule_index(item)
+    if jobs.legacy_test_inline():
+        semantic.mark_pending(item)
+    else:
+        jobs.record_index(db, item, p.user.id)
+    jobs.commit(db)
+    if jobs.legacy_test_inline():
+        semantic.schedule_index(item)
     db.refresh(item)
-    return _detail(db, item)
+    return _detail(db, item, p)
 
 
 @router.post("/knowledge/texts", response_model=KnowledgeItemDetail, status_code=201)
@@ -332,16 +361,20 @@ def add_text(body: TextIn, request: Request, db: DB, p: CurrentUser) -> Knowledg
         published_at=body.published_at,
         request=request,
     )
-    semantic.mark_pending(item)
-    db.commit()
-    semantic.schedule_index(item)
+    if jobs.legacy_test_inline():
+        semantic.mark_pending(item)
+    else:
+        jobs.record_index(db, item, p.user.id)
+    jobs.commit(db)
+    if jobs.legacy_test_inline():
+        semantic.schedule_index(item)
     db.refresh(item)
-    return _detail(db, item)
+    return _detail(db, item, p)
 
 
 @router.get("/knowledge/{item_id}", response_model=KnowledgeItemDetail)
 def get_item(item_id: UUID, db: DB, p: CurrentUser) -> KnowledgeItemDetail:
-    return _detail(db, svc.visible_item(db, p, item_id))
+    return _detail(db, svc.visible_item(db, p, item_id), p)
 
 
 @router.get("/knowledge/{item_id}/file")
@@ -373,10 +406,15 @@ def patch_item(
     item_id: UUID, body: ItemPatch, request: Request, db: DB, p: CurrentUser
 ) -> KnowledgeItemDetail:
     item = svc.visible_item(db, p, item_id)
+    db.refresh(item, with_for_update={"of": KnowledgeItem})
+    old_title = item.title
     svc.update_meta(db, p, item, body.model_dump(exclude_unset=True), request)
-    db.commit()
+    if old_title != item.title and not jobs.legacy_test_inline():
+        item.index_status, item.index_error = "none", None
+        jobs.record_index(db, item, p.user.id)
+    jobs.commit(db)
     db.refresh(item)
-    return _detail(db, item)
+    return _detail(db, item, p)
 
 
 @router.post("/knowledge/{item_id}/archive", response_model=KnowledgeItemOut)
@@ -385,7 +423,7 @@ def archive_item(item_id: UUID, request: Request, db: DB, p: CurrentUser) -> Kno
     svc.set_archived(db, p, item, True, request)
     db.commit()
     db.refresh(item)
-    return _item_out(db, item)
+    return _item_out(db, item, p)
 
 
 @router.post("/knowledge/{item_id}/unarchive", response_model=KnowledgeItemOut)
@@ -394,7 +432,7 @@ def unarchive_item(item_id: UUID, request: Request, db: DB, p: CurrentUser) -> K
     svc.set_archived(db, p, item, False, request)
     db.commit()
     db.refresh(item)
-    return _item_out(db, item)
+    return _item_out(db, item, p)
 
 
 # ---------- реестр источников ----------

@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 from sqlalchemy import func, or_, select
 
-from app import audit
+from app import audit, jobs
 from app.activation import activation_blockers
 from app.ai.client import llm_configured
 from app.deps import DB, CurrentUser, Principal
@@ -210,7 +210,10 @@ def create_persona(body: PersonaCreate, db: DB, p: CurrentUser, request: Request
         legend_text=body.legend_text,
         request=request,
     )
-    db.commit()
+    version = svc.current_draft(db, persona.id)
+    if version is not None:
+        jobs.record_signal(db, version, p.user.id)
+    jobs.commit(db)
     db.refresh(persona)
     return _detail(db, persona, p)
 
@@ -290,9 +293,14 @@ def update_version(
     p.require(Perm.PERSONA_EDIT)
     persona = svc.visible_persona(db, p, persona_id)
     v = svc.visible_version(db, p, persona, version_id)
+    jobs.lock_persona(db, persona)
+    previous_hash = v.content_hash
     svc.update_draft(db, p, persona, v, body.passport, body.expected_revision, request)
-    db.commit()
-    schedule_signal(v, p.user.id)  # «светофор» для нового содержимого, в фоне
+    if v.content_hash != previous_hash:
+        jobs.record_signal(db, v, p.user.id)
+    jobs.commit(db)
+    if jobs.legacy_test_inline():
+        schedule_signal(v, p.user.id)
     return get_version(persona_id, version_id, db, p)
 
 
@@ -300,8 +308,10 @@ def update_version(
 def create_version(persona_id: UUID, db: DB, p: CurrentUser, request: Request) -> VersionDetail:
     p.require(Perm.PERSONA_EDIT)
     persona = svc.visible_persona(db, p, persona_id)
+    jobs.lock_persona(db, persona)
     draft = svc.new_draft_from_latest(db, p, persona, request)
-    db.commit()
+    jobs.record_signal(db, draft, p.user.id)
+    jobs.commit(db)
     return get_version(persona_id, draft.id, db, p)
 
 

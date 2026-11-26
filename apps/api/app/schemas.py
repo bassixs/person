@@ -2,7 +2,13 @@ from datetime import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 from app.models import ROLE_CODES
 from app.passport import Passport
@@ -320,7 +326,37 @@ class ValidationIssueOut(BaseModel):
     proposal_id: UUID | None
 
 
+class OperationView(BaseModel):
+    id: UUID
+    parent_id: UUID | None
+    kind: Literal["validation", "lab", "understanding", "monitor", "index", "signal"]
+    state: Literal["held", "queued", "running", "retry", "unknown", "done", "failed"]
+    revision: int
+    attempt: int
+    max_attempts: int
+    queued_at: datetime | None
+    next_attempt_at: datetime | None
+    reason_code: str | None
+    message: str | None
+    can_authorize_retry: bool
+
+
+class OperationRetryIn(BaseModel):
+    acknowledge_possible_charge: Literal[True]
+    expected_revision: int = Field(ge=1)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class OperationRetryOut(BaseModel):
+    operation_id: UUID
+    parent_id: UUID
+    kind: str
+    domain_id: UUID
+    status_url: str
+
+
 class ValidationRunOut(BaseModel):
+    operation: OperationView | None = None
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     version_id: UUID
@@ -346,6 +382,7 @@ class ValidationStartIn(BaseModel):
 
 
 class SignalOut(BaseModel):
+    operation: OperationView | None = None
     status: Literal["ready", "pending", "unavailable"]
     level: Literal["green", "yellow", "red", "unavailable", "error"] | None = None
     p_conflict: float | None = None
@@ -371,6 +408,7 @@ class LabResultOut(BaseModel):
 
 
 class LabRunOut(BaseModel):
+    operation: OperationView | None = None
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     version_id: UUID

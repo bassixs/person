@@ -2,6 +2,7 @@
 
 import os
 from functools import lru_cache
+from uuid import UUID
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -59,6 +60,7 @@ class Settings(BaseSettings):
 
     # External dispatch remains disabled after restoring a database, even if its epoch was open.
     queue_execution_enabled: bool = False
+    queue_runtime_epoch: UUID | None = None
     queue_max_attempts: int = Field(default=3, ge=1, le=10)
     queue_heartbeat_seconds: int = Field(default=10, ge=1, le=60)
     queue_lease_seconds: int = Field(default=60, ge=5, le=600)

@@ -1,5 +1,6 @@
 """Transactional PostgreSQL outbox. Broker delivery and domain admission live above this module."""
 
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,6 +32,8 @@ from app.models import (
     QueueRetryAuthorization,
     QueueScheduleSlot,
     QueueScope,
+    Topic,
+    TopicMonitorSettings,
     TopicUnderstandingRun,
     ValidationRun,
 )
@@ -118,6 +121,15 @@ def lock_job(db: Session, operation_id: UUID) -> BackgroundJob | None:
 
 def lock_domain(db: Session, job: BackgroundJob) -> None:
     # Shared lock order: domain first, then scope/job/step. Reports can be absent in core tests.
+    if job.kind == "monitor":
+        topic_id = db.scalar(select(MonitorRun.topic_id).where(MonitorRun.id == job.domain_id))
+        if topic_id is not None:
+            db.execute(select(Topic.id).where(Topic.id == topic_id).with_for_update())
+            db.execute(
+                select(TopicMonitorSettings.topic_id)
+                .where(TopicMonitorSettings.topic_id == topic_id)
+                .with_for_update()
+            )
     model = RUN_MODELS.get(job.kind)
     if model is not None:
         db.execute(select(model.id).where(model.id == job.domain_id).with_for_update())
@@ -186,11 +198,50 @@ def _new_job(
     return job
 
 
+def runtime_enabled(epoch_id: UUID | None) -> bool:
+    settings = get_settings()
+    return bool(
+        settings.queue_execution_enabled
+        and epoch_id is not None
+        and (
+            settings.queue_runtime_epoch == epoch_id
+            or (
+                settings.app_env == "test"
+                and "PYTEST_CURRENT_TEST" in os.environ
+                and settings.queue_runtime_epoch is None
+            )
+        )
+    )
+
+
+def accepting(db: Session) -> bool:
+    gate = db.scalar(select(QueueControl).execution_options(populate_existing=True))
+    return gate is not None and gate.mode == "open" and runtime_enabled(gate.epoch_id)
+
+
+def require_admission(db: Session) -> None:
+    if not accepting(db):
+        raise ApiError(503, "queue_paused", "Приём фоновых операций закрыт")
+
+
 def _admitting_epoch(db: Session) -> UUID:
     gate = control(db)
-    if gate.mode != "open" or gate.epoch_id is None or not get_settings().queue_execution_enabled:
+    if gate.mode != "open" or gate.epoch_id is None or not runtime_enabled(gate.epoch_id):
         raise ApiError(503, "queue_paused", "Приём фоновых операций закрыт")
     return gate.epoch_id
+
+
+def assert_scope_available(db: Session, kind: str, scope_key: str) -> None:
+    scope = lock_scope(db, kind, scope_key)
+    if scope.blocked_operation_id:
+        blocked = db.get(BackgroundJob, scope.blocked_operation_id)
+        assert blocked is not None
+        raise ApiError(
+            409,
+            "payment_confirmation_required",
+            UNKNOWN_MESSAGE,
+            {"operation_id": str(blocked.id), "revision": blocked.revision},
+        )
 
 
 def enqueue(
@@ -199,6 +250,7 @@ def enqueue(
     intent: Intent | None = None,
     *,
     create_domain: Callable[[], UUID] | None = None,
+    require_intent_after_terminal: bool = False,
 ) -> BackgroundJob:
     """Find or persist an operation in the caller's domain transaction. Never publish here."""
     if spec.kind not in QUEUE_KINDS:
@@ -215,16 +267,7 @@ def enqueue(
             raise ValueError("Intent actor differs from operation actor")
         spec = replace(spec, actor_id=intent.actor_id)
     epoch = _admitting_epoch(db)
-    scope = lock_scope(db, spec.kind, spec.scope_key)
-    if scope.blocked_operation_id:
-        blocked = db.get(BackgroundJob, scope.blocked_operation_id)
-        assert blocked is not None
-        raise ApiError(
-            409,
-            "payment_confirmation_required",
-            UNKNOWN_MESSAGE,
-            {"operation_id": str(blocked.id), "revision": blocked.revision},
-        )
+    assert_scope_available(db, spec.kind, spec.scope_key)
     jobs = select(BackgroundJob).where(BackgroundJob.kind == spec.kind)
     domain_key = spec.scope_key if spec.kind == "monitor" else spec.domain_key
     if spec.kind in RUN_MODELS:
@@ -251,6 +294,28 @@ def enqueue(
             )
         )
     if job is None:
+        held = db.scalar(
+            jobs.where(
+                BackgroundJob.domain_key == domain_key,
+                BackgroundJob.state == "held",
+                BackgroundJob.reason_code.is_distinct_from("legacy_missed_slot"),
+            ).limit(1)
+        )
+        if held is not None:
+            raise ApiError(409, "operation_held", "Историческая операция удержана до сверки")
+        if (
+            require_intent_after_terminal
+            and intent is None
+            and db.scalar(
+                jobs.where(
+                    BackgroundJob.domain_key == domain_key,
+                    BackgroundJob.input_digest == spec.input_digest,
+                    BackgroundJob.state.in_(TERMINAL),
+                ).limit(1)
+            )
+            is not None
+        ):
+            raise ApiError(409, "intent_key_required", "Для нового запуска нужен Idempotency-Key")
         if create_domain is not None:
             spec = replace(spec, domain_id=create_domain())
         job = _new_job(db, spec, epoch)
@@ -338,11 +403,13 @@ def authorize_retry(
     return operation
 
 
-def dispatchable_ids(limit: int = 100) -> list[UUID]:
+def dispatchable_ids(limit: int = 100, *, operation_id: UUID | None = None) -> list[UUID]:
     """Read committed due IDs only. The caller performs Redis I/O after this session closes."""
     if not get_settings().queue_execution_enabled:
         return []
     with session_factory()() as db:
+        if not accepting(db):
+            return []
         now = db_now(db)
         return list(
             db.scalars(
@@ -355,6 +422,7 @@ def dispatchable_ids(limit: int = 100) -> list[UUID]:
                 )
                 .where(
                     QueueControl.mode == "open",
+                    BackgroundJob.id == operation_id if operation_id is not None else text("true"),
                     BackgroundJob.state.in_(DUE),
                     BackgroundJob.available_at <= now,
                     (QueueScope.blocked_operation_id.is_(None))
@@ -414,7 +482,7 @@ def live(db: Session, job: BackgroundJob, token: UUID, *, starting: bool = False
     gate = control(db)
     modes = ("open",) if starting else ("open", "draining")
     if (
-        not get_settings().queue_execution_enabled
+        not runtime_enabled(gate.epoch_id)
         or gate.mode not in modes
         or job.epoch_id != gate.epoch_id
         or job.state != "running"
@@ -458,6 +526,7 @@ def claim(operation_id: UUID) -> Iterator[Execution | None]:
                 identity = db.get(BackgroundJob, operation_id)
                 if (
                     gate.mode == "open"
+                    and runtime_enabled(gate.epoch_id)
                     and identity is not None
                     and identity.epoch_id == gate.epoch_id
                 ):
@@ -564,7 +633,7 @@ def _nonretryable_receipt(db: Session, operation_id: UUID) -> bool:
 def close_unknown(db: Session, job: BackgroundJob, scope: QueueScope) -> None:
     if scope.blocked_operation_id is None:
         scope.blocked_operation_id = job.id
-    if job.state not in QUEUE_ACTIVE:
+    if job.state not in (*QUEUE_ACTIVE, "held"):
         return
     now = db_now(db)
     transition(job, "unknown", now, PAYMENT_UNKNOWN)
@@ -627,10 +696,14 @@ def finish(
     if state in ("done", "failed") and scope.blocked_operation_id == job.id:
         scope.blocked_operation_id = None
     db.flush()
+    db.info["queue_finished"] = (db.get_transaction(), job.id)
 
 
 def recover(
-    operation_id: UUID, *, domain_committed: Callable[[Session, BackgroundJob], bool]
+    operation_id: UUID,
+    *,
+    domain_committed: Callable[[Session, BackgroundJob], bool | str | None],
+    synchronize: Callable[[Session, BackgroundJob, str, str | None], None] | None = None,
 ) -> str | None:
     """Reconcile one exact UUID after expiry; callers supply proof of a prior domain commit."""
     if not get_settings().queue_execution_enabled:
@@ -639,6 +712,7 @@ def recover(
         if owner is None:
             return None
         with session_factory().begin() as db:
+            db.execute(text("SET LOCAL lock_timeout = '500ms'"))
             identity = db.get(BackgroundJob, operation_id)
             if identity is None:
                 return None
@@ -650,6 +724,7 @@ def recover(
             if (
                 job is None
                 or gate.mode == "closed"
+                or not runtime_enabled(gate.epoch_id)
                 or job.epoch_id != gate.epoch_id
                 or job.state != "running"
                 or job.lease_until is None
@@ -663,7 +738,10 @@ def recover(
                 attempt.state, attempt.reason_code = "unknown", "worker_interrupted"
                 close_unknown(db, job, scope)
                 return job.state
-            if domain_committed(db, job):
+            outcome = domain_committed(db, job)
+            if outcome == "failed":
+                state, reason = "failed", "operation_failed"
+            elif outcome is True or outcome == "done":
                 state, reason = "done", None
             elif _nonretryable_receipt(db, job.id):
                 state, reason = "failed", "provider_rejected"
@@ -671,6 +749,8 @@ def recover(
                 state, reason = "failed", "retry_exhausted"
             else:
                 state, reason = "retry", "worker_interrupted"
+            if synchronize is not None:
+                synchronize(db, job, state, reason)
             transition(job, state, now, reason)
             if state in ("done", "failed") and scope.blocked_operation_id == job.id:
                 scope.blocked_operation_id = None

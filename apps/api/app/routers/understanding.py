@@ -4,15 +4,16 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Header, Request
 from pydantic import BaseModel, Field
 
+from app import jobs
 from app.ai.client import llm_configured
-from app.deps import DB, CurrentUser
+from app.deps import DB, CurrentUser, Principal
 from app.errors import not_found
 from app.models import TopicUnderstandingRun
 from app.rbac import Perm
-from app.schemas import UserRef
+from app.schemas import OperationView, UserRef
 from app.services import topics as tsvc
 from app.services import understanding as svc
 
@@ -20,6 +21,7 @@ router = APIRouter(prefix="/topics", tags=["understanding"])
 
 
 class UnderstandingRunOut(BaseModel):
+    operation: OperationView | None = None
     id: UUID
     version_id: UUID
     content_hash: str
@@ -47,9 +49,9 @@ class ApplyIn(BaseModel):
     index: int = Field(ge=0, le=1000)
 
 
-def _out(db: DB, run: TopicUnderstandingRun) -> UnderstandingRunOut:
+def _out(db: DB, run: TopicUnderstandingRun, p: Principal) -> UnderstandingRunOut:
     u = run.started_by
-    return UnderstandingRunOut(
+    data = UnderstandingRunOut(
         id=run.id,
         version_id=run.version_id,
         content_hash=run.content_hash,
@@ -64,6 +66,7 @@ def _out(db: DB, run: TopicUnderstandingRun) -> UnderstandingRunOut:
         created_at=run.created_at,
         finished_at=run.finished_at,
     )
+    return UnderstandingRunOut.model_validate({**data.model_dump(), **jobs.project_run(run, p)})
 
 
 def _topic(db: DB, p: CurrentUser, topic_id: UUID):  # type: ignore[no-untyped-def]
@@ -74,27 +77,28 @@ def _topic(db: DB, p: CurrentUser, topic_id: UUID):  # type: ignore[no-untyped-d
 @router.get("/{topic_id}/understanding", response_model=UnderstandingOverview)
 def overview(topic_id: UUID, db: DB, p: CurrentUser) -> UnderstandingOverview:
     topic = _topic(db, p, topic_id)
-    svc.expire_stuck(db, topic.id)
-    db.commit()
     run = svc.latest(db, topic.id)
     return UnderstandingOverview(
         available=llm_configured(),
         materials_count=len(svc.topic_materials(db, topic.id)),
         has_draft=tsvc.current_draft(db, topic.id) is not None,
-        latest=_out(db, run) if run else None,
+        latest=_out(db, run, p) if run else None,
     )
 
 
 @router.post("/{topic_id}/understanding", response_model=UnderstandingRunOut, status_code=202)
-def start(topic_id: UUID, request: Request, db: DB, p: CurrentUser) -> UnderstandingRunOut:
+def start(
+    topic_id: UUID,
+    request: Request,
+    db: DB,
+    p: CurrentUser,
+    _intent_key: UUID | None = Header(None, alias="Idempotency-Key"),
+) -> UnderstandingRunOut:
     topic = _topic(db, p, topic_id)
     p.require(Perm.TOPIC_EDIT)
-    run = svc.start(db, p, topic, request)
-    db.commit()
-    if run.status == "queued":
-        svc.schedule(run)
-    db.refresh(run)
-    return _out(db, run)
+    run = jobs.start(db, p, request, "understanding", topic)
+    assert isinstance(run, TopicUnderstandingRun)
+    return _out(db, run, p)
 
 
 @router.get("/{topic_id}/understanding/{run_id}", response_model=UnderstandingRunOut)
@@ -103,7 +107,7 @@ def get_run(topic_id: UUID, run_id: UUID, db: DB, p: CurrentUser) -> Understandi
     run = db.get(TopicUnderstandingRun, run_id)
     if run is None or run.topic_id != topic.id:
         raise not_found("Карточка понимания")
-    return _out(db, run)
+    return _out(db, run, p)
 
 
 @router.post("/{topic_id}/understanding/{run_id}/apply")

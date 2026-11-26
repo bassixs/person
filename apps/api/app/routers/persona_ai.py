@@ -10,6 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 from sqlalchemy import select
 
+from app import jobs
 from app.deps import DB, CurrentUser
 from app.errors import not_found
 from app.models import ChangeProposal, InterviewSession, Persona
@@ -156,6 +157,7 @@ def accept(
     persona = _persona(db, p, persona_id)
     p.require(Perm.PERSONA_EDIT)
     pr = _proposal(db, persona, prid)
+    jobs.lock_persona(db, persona)
     try:
         version = prsvc.accept(
             db,
@@ -175,8 +177,10 @@ def accept(
         else:
             db.rollback()
         raise
-    db.commit()
-    schedule_signal(version, p.user.id)
+    jobs.record_signal(db, version, p.user.id)
+    jobs.commit(db)
+    if jobs.legacy_test_inline():
+        schedule_signal(version, p.user.id)
     db.refresh(pr)
     return DecisionOut(
         proposal=ProposalApiOut.model_validate(pr),

@@ -6,15 +6,21 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Header, Request
 from sqlalchemy import select
 
-from app.ai.decisions import decisions_configured
-from app.deps import DB, CurrentUser
+from app import jobs
+from app.deps import DB, CurrentUser, Principal
 from app.errors import not_found
 from app.models import Persona, PersonaVersion, ValidationIssue, ValidationRun
 from app.rbac import Perm
-from app.schemas import ProposalApiOut, SignalOut, ValidationRunOut, ValidationStartIn
+from app.schemas import (
+    OperationView,
+    ProposalApiOut,
+    SignalOut,
+    ValidationRunOut,
+    ValidationStartIn,
+)
 from app.services import personas as psvc
 from app.services import validation as vsvc
 
@@ -26,12 +32,12 @@ def _persona(db: DB, p: CurrentUser, persona_id: UUID) -> Persona:
     return psvc.visible_persona(db, p, persona_id)
 
 
-def _out(run: ValidationRun, _current_hash: str | None = None) -> ValidationRunOut:
+def _out(run: ValidationRun, p: Principal) -> ValidationRunOut:
     out = ValidationRunOut.model_validate(run)
     # Проверка актуальна, пока содержимое её версии не менялось (в т.ч. после активации).
     v = object_session_version(run)
     out.is_current = v is not None and run.content_hash == v.content_hash
-    return out
+    return ValidationRunOut.model_validate({**out.model_dump(), **jobs.project_run(run, p)})
 
 
 def object_session_version(run: ValidationRun) -> PersonaVersion | None:
@@ -41,41 +47,32 @@ def object_session_version(run: ValidationRun) -> PersonaVersion | None:
     return s.get(PersonaVersion, run.version_id) if s is not None else None
 
 
-def _current_hash(db: DB, persona: Persona) -> str | None:
-    return db.scalar(
-        select(PersonaVersion.content_hash).where(
-            PersonaVersion.persona_id == persona.id, PersonaVersion.state == "draft"
-        )
-    )
-
-
 @router.get("/{persona_id}/validations", response_model=list[ValidationRunOut])
 def list_runs(persona_id: UUID, db: DB, p: CurrentUser) -> list[ValidationRunOut]:
     persona = _persona(db, p, persona_id)
-    vsvc.expire_stuck(db, persona.id)
-    db.commit()
     runs = db.scalars(
         select(ValidationRun)
         .where(ValidationRun.persona_id == persona.id)
         .order_by(ValidationRun.created_at.desc())
         .limit(20)
     ).all()
-    h = _current_hash(db, persona)
-    return [_out(r, h) for r in runs]
+    return [_out(r, p) for r in runs]
 
 
 @router.post("/{persona_id}/validations", response_model=ValidationRunOut, status_code=202)
 def start_run(
-    persona_id: UUID, body: ValidationStartIn, db: DB, p: CurrentUser, request: Request
+    persona_id: UUID,
+    body: ValidationStartIn,
+    db: DB,
+    p: CurrentUser,
+    request: Request,
+    _intent_key: UUID | None = Header(None, alias="Idempotency-Key"),
 ) -> ValidationRunOut:
     persona = _persona(db, p, persona_id)
     p.require(Perm.PERSONA_EDIT)
-    run = vsvc.start(db, p, persona, body.kind, request)
-    db.commit()
-    if run.status == "queued":
-        vsvc.schedule(run)
-    db.refresh(run)
-    return _out(run, _current_hash(db, persona))
+    run = jobs.start(db, p, request, "validation", persona, body.kind)
+    assert isinstance(run, ValidationRun)
+    return _out(run, p)
 
 
 @router.get("/{persona_id}/validations/{run_id}", response_model=ValidationRunOut)
@@ -84,7 +81,7 @@ def get_run(persona_id: UUID, run_id: UUID, db: DB, p: CurrentUser) -> Validatio
     run = db.get(ValidationRun, run_id)
     if run is None or run.persona_id != persona.id:
         raise not_found("Проверка")
-    return _out(run, _current_hash(db, persona))
+    return _out(run, p)
 
 
 @router.post(
@@ -118,16 +115,29 @@ def consistency(persona_id: UUID, db: DB, p: CurrentUser) -> SignalOut:
             PersonaVersion.persona_id == persona.id, PersonaVersion.state == "draft"
         )
     )
-    if version is None or not decisions_configured():
+    if version is None:
         return SignalOut(status="unavailable")
     sig = vsvc.current_signal(db, version)
-    if sig is None:
+    if sig is None and jobs.legacy_test_inline():
         vsvc.schedule_signal(version, p.user.id)
-        db.expire_all()
         sig = vsvc.current_signal(db, version)
-        if sig is None:
-            return SignalOut(status="pending", content_hash=version.content_hash)
+    job = jobs.signal_operation(db, version)
+    operation_fields = jobs.operation_fields(db, p, job)
+    operation = OperationView.model_validate(operation_fields) if operation_fields else None
+    if operation and operation.state in ("unknown", "failed"):
+        return SignalOut(
+            status="ready", level="error", content_hash=version.content_hash, operation=operation
+        )
+    if sig is None:
+        if operation and operation.state in ("queued", "running", "retry"):
+            return SignalOut(
+                status="pending", content_hash=version.content_hash, operation=operation
+            )
+        return SignalOut(
+            status="unavailable", operation=operation, content_hash=version.content_hash
+        )
     return SignalOut(
+        operation=operation,
         status="ready",
         level=sig.level,  # type: ignore[arg-type]
         p_conflict=sig.p_conflict,
