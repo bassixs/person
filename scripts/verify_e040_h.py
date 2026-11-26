@@ -147,8 +147,10 @@ with jobs.claim(job) as owner, fake(timeout):
     assert read(job).state == "unknown"
     for _ in range(3):
         assert store.reserve(lost[0].step_id, owner.token)["status"] == "lost_lease"
-        with pytest.raises(jobs.LeaseLost):
+        with pytest.raises((jobs.LeaseLost, paid.PaidStepStopped)) as stopped:
             invoke(context(owner))
+        if isinstance(stopped.value, paid.PaidStepStopped):
+            assert stopped.value.reason_code == "lost_lease"
 with fake(timeout):
     for _ in range(3):
         assert jobs.recover(job, domain_committed=lambda *_: False) is None
