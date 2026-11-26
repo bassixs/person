@@ -16,6 +16,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.ai import client, decisions, embeddings
 from app.ai.paid_steps import (
@@ -28,6 +29,7 @@ from app.ai.paid_steps import (
 from app.ai.validator import ValidationOut
 from app.config import get_settings
 from app.db import session_factory
+from app.job_queue import LeaseLost
 from app.models import AiRun
 
 
@@ -49,14 +51,28 @@ class Ledger:
         self.lock = Lock()
         self.break_reserve = False
         self.break_receipt = False
+        self.expired = False
+        self.confirmations = []
+        self.reservation_tokens = {}
+        self.consumed = set()
+        self.request_meta = {}
+        self.confirm_fault = None
 
     def prepare(
-        self, operation_id, token, stage, unit_key, input_digest, requested_model, provider
+        self,
+        operation_id,
+        token,
+        stage,
+        unit_key,
+        input_digest,
+        requested_model,
+        provider,
+        **request_meta,
     ):
         key = (operation_id, stage, unit_key, input_digest)
         with self.lock:
             if token != self.token:
-                raise PaidStepStopped("lost_lease")
+                raise LeaseLost
             if key not in self.steps:
                 self.steps[key] = uuid4()
                 self.rows[self.steps[key]] = {
@@ -66,7 +82,9 @@ class Ledger:
                     "actual_model": None,
                     "attempt_count": 0,
                 }
-            return self.steps[key]
+            step_id = self.steps[key]
+            self.request_meta[step_id] = request_meta
+            return step_id
 
     def load(self, step_id):
         with self.lock:
@@ -85,9 +103,31 @@ class Ledger:
             row["attempt_count"] += 1
             attempt_id = uuid4()
             self.attempts[attempt_id] = step_id
+            self.reservation_tokens[attempt_id] = token
             if self.break_reserve:
                 raise Crash
             return {"status": "reserved", "attempt_id": attempt_id, "client_request_id": attempt_id}
+
+    def confirm_send(self, operation_id, token, attempt_id, client_request_id):
+        with self.lock:
+            self.confirmations.append(attempt_id)
+            if self.confirm_fault == "store_unavailable":
+                raise OperationalError(None, None, OSError("synthetic"))
+            if token != self.token or self.expired or attempt_id in self.consumed:
+                return False
+            if self.reservation_tokens[attempt_id] != token or client_request_id != attempt_id:
+                return False
+            step_id = self.attempts[attempt_id]
+            if self.rows[step_id]["state"] != "possibly_sent":
+                return False
+            if not any(
+                key[0] == operation_id and value == step_id for key, value in self.steps.items()
+            ):
+                return False
+            self.consumed.add(attempt_id)
+            if self.confirm_fault == "commit_unknown":
+                return False
+            return True
 
     def record_receipt(self, attempt_id, outcome, evidence):
         with self.lock:
@@ -489,3 +529,159 @@ def test_process_exit_after_send_and_repeated_delivery(monkeypatch):
             if worker.is_alive():
                 worker.terminate()
                 worker.join(5)
+
+
+def invoke_adapter(adapter, context):
+    if adapter == "llm":
+        return check(context)
+    with paid_step_scope(context):
+        if adapter == "decisions":
+            return decisions.decide(
+                "signal",
+                {},
+                {"a": {"type": "noul"}},
+                actor_id=None,
+                entity_type="persona",
+                entity_id="fixture",
+            )
+        return embeddings.embed(["synthetic"])
+
+
+def provider_reply(adapter):
+    if adapter == "llm":
+        return answer(usage={"cost_rub": 1.25})
+    payload = (
+        {"model": "decider", "answers": {"a": {"noul": 0.1}}}
+        if adapter == "decisions"
+        else {"model": "vectors", "data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+    )
+    return httpx.Response(200, json={**payload, "usage": {"cost_rub": 1.25}})
+
+
+@pytest.mark.parametrize("adapter", ["llm", "decisions", "embeddings"])
+@pytest.mark.parametrize(
+    "fault, reason",
+    [
+        ("client_expiry", "lost_lease"),
+        ("build_token_lost", "lost_lease"),
+        ("store_unavailable", "operation_failed"),
+        ("commit_unknown", "lost_lease"),
+    ],
+)
+def test_h01_rejected_at_last_gate(bench, monkeypatch, adapter, fault, reason):
+    ledger, context = bench
+    calls = []
+    built = []
+    build = httpx.Client.build_request
+
+    def send(request):
+        calls.append(request)
+        return provider_reply(adapter)
+
+    def transport(*, retries):
+        assert retries == 0
+        if fault == "client_expiry":
+            ledger.expired = True
+        return httpx.MockTransport(send)
+
+    def build_request(self, *args, **kwargs):
+        result = build(self, *args, **kwargs)
+        if fault == "build_token_lost":
+            ledger.token = uuid4()
+        built.append(result)
+        return result
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    monkeypatch.setattr(httpx.Client, "build_request", build_request)
+    ledger.confirm_fault = fault
+    with pytest.raises(PaidStepStopped, match=reason) as stopped:
+        invoke_adapter(adapter, context)
+    assert not stopped.value.retryable
+    assert len(calls) == 0
+    assert len(built) == len(ledger.confirmations) == 1
+    assert built[0].headers["x-client-request-id"] == str(ledger.confirmations[0])
+    assert built[0].read()
+    assert not ledger.receipts
+    assert next(iter(ledger.rows.values()))["state"] == "possibly_sent"
+    assert bool(ledger.consumed) == (fault == "commit_unknown")
+    assert next(iter(ledger.request_meta.values())) == {
+        "endpoint": built[0].url.path,
+        "instruction_version": "1.0",
+        "schema_version": "1",
+    }
+    ledger.recover()
+    with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+        invoke_adapter(adapter, replace(context, token=ledger.token))
+    assert len(calls) == 0
+
+
+@pytest.mark.parametrize("adapter", ["llm", "decisions", "embeddings"])
+@pytest.mark.parametrize("outcome", ["success", "late_receipt", "lost_response", "post_check_gap"])
+def test_h01_one_dispatch_and_recovery(bench, monkeypatch, adapter, outcome):
+    ledger, context = bench
+    calls = []
+    send_prepared = httpx.Client.send
+
+    def send(client, request, **kwargs):
+        if outcome == "post_check_gap":
+            # Model suspension after the DB committed, before the first transport action.
+            assert len(ledger.consumed) == 1
+            ledger.recover()
+        return send_prepared(client, request, **kwargs)
+
+    def provider(request):
+        calls.append(request)
+        assert str(ledger.confirmations[0]) == request.headers["x-client-request-id"]
+        assert len(ledger.confirmations) == len(ledger.consumed) == 1
+        if outcome == "late_receipt":
+            ledger.recover()
+        if outcome in ("lost_response", "post_check_gap"):
+            raise httpx.ReadTimeout("synthetic")
+        return provider_reply(adapter)
+
+    register_transport(monkeypatch, provider)
+    monkeypatch.setattr(httpx.Client, "send", send)
+    if outcome == "success":
+        invoke_adapter(adapter, context)
+        invoke_adapter(adapter, context)
+        assert len(ledger.receipts) == 1
+    else:
+        reason = "lost_lease" if outcome == "late_receipt" else "payment_outcome_unknown"
+        with pytest.raises(PaidStepStopped, match=reason):
+            invoke_adapter(adapter, context)
+        ledger.recover()
+        for _ in range(3):
+            with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+                invoke_adapter(adapter, replace(context, token=ledger.token))
+        if outcome == "late_receipt":
+            _, state, evidence = ledger.receipts[0]
+            assert state == "confirmed_result" and evidence["amount"] == 1.25
+        else:
+            assert not ledger.receipts
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("adapter", ["llm", "decisions", "embeddings"])
+def test_h01_concurrent_delivery(bench, monkeypatch, adapter):
+    ledger, context = bench
+    entered, release = Event(), Event()
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        assert len(ledger.consumed) == 1
+        entered.set()
+        assert release.wait(10)
+        return provider_reply(adapter)
+
+    register_transport(monkeypatch, provider)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(invoke_adapter, adapter, context)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+                invoke_adapter(adapter, context)
+        finally:
+            release.set()
+        first.result(timeout=10)
+    assert len(calls) == len(ledger.confirmations) == len(ledger.receipts) == 1
