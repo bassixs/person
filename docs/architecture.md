@@ -7,10 +7,10 @@ backend и PostgreSQL.
 Браузер (React SPA) ──/api/v1──► FastAPI ──► PostgreSQL (JSONB, pgvector, триггеры неизменяемости)
                                    │
                                    ├── LLM (OpenAI-compatible), эмбеддинги, безопасный HTTP-загрузчик
-                                   ├── jobs.py: фоновые потоки ИИ и индексации
-                                   └── services/monitoring.py: планировщик избранных тем
+                                   ├── jobs.py → PostgreSQL outbox → Redis → jobs.execute(UUID)
+                                   └── beat → jobs.maintenance → восстановление доставки и мониторинг
 
-Celery + Redis — отдельный каркас, прикладные задачи пока не перенесены.
+Маршруты RC1: lichnosti-long и lichnosti-service. Исходный режим допуска closed.
 Веб-поиск и MAX — конфигурация/диагностика; рабочие сценарии ещё не подключены.
 ```
 
