@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sqlite3
+import ssl
 import time
 import urllib.request
 from contextlib import closing
@@ -50,7 +51,7 @@ class Provider(BaseHTTPRequestHandler):
                 (
                     self.path,
                     hashlib.sha256(raw).hexdigest(),
-                    self.headers.get("X-Request-ID"),
+                    self.headers.get("X-Client-Request-Id"),
                     time.time(),
                     plan["mode"],
                 ),
@@ -127,7 +128,11 @@ def measure(base, samples, interval):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_subparsers(dest="action", required=True)
-    action.add_parser("serve")
+    serve = action.add_parser("serve")
+    serve.add_argument("--cert", default="/qa/tls/provider.crt")
+    serve.add_argument("--key", default="/qa/tls/provider.key")
+    serve.add_argument("--host", default="0.0.0.0")
+    serve.add_argument("--port", type=int, default=8080)
     action.add_parser("events")
     config = action.add_parser("set")
     config.add_argument("path", choices=PATHS)
@@ -144,7 +149,12 @@ def main():
         return
     initialize()
     if args.action == "serve":
-        ThreadingHTTPServer(("0.0.0.0", 8080), Provider).serve_forever()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.cert, args.key)
+        with ThreadingHTTPServer((args.host, args.port), Provider) as server:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            print(f"HTTPS port {server.server_port}", flush=True)
+            server.serve_forever()
     else:
         with closing(connect()) as db, db:
             if args.action == "events":

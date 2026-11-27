@@ -44,9 +44,12 @@ class ProviderTest(unittest.TestCase):
                 cli("set", path, "hold")
 
                 def post():
-                    with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}{path}", data=b'{"model":"QA"}', timeout=10
-                    ) as response:
+                    request = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=b'{"model":"QA"}',
+                        headers={"X-Client-Request-Id": "qa-physical-id"},
+                    )
+                    with urllib.request.urlopen(request, timeout=10) as response:
                         return json.load(response)
 
                 with ThreadPoolExecutor(1) as pool:
@@ -68,7 +71,9 @@ class ProviderTest(unittest.TestCase):
                 self.assertEqual(len(json.loads(cli("events"))), 1)
                 cli("set", path, "reply")
                 self.assertEqual(post()["id"], "qa-2")
-                self.assertEqual(len(json.loads(cli("events"))), 2)
+                events = json.loads(cli("events"))
+                self.assertEqual([r["request_id"] for r in events], ["qa-physical-id"] * 2)
+                self.assertEqual([r["id"] for r in events], [1, 2])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

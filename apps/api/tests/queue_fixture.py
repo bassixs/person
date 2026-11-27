@@ -26,7 +26,7 @@ def tick():
 @app.task(name="qa.call")
 def call():
     request = urllib.request.Request(
-        "http://provider:8080/v1/chat/completions",
+        "https://provider:8080/v1/chat/completions",
         data=b'{"model":"qa-model"}',
         headers={"Content-Type": "application/json"},
     )

@@ -3,8 +3,9 @@ x-env: &env
   APP_ENV: test
   JOBS_BACKEND: celery
   REDIS_URL: redis://redis:6379/0
+  SSL_CERT_FILE: /qa/provider.crt
   DATABASE_URL: postgresql+psycopg://qa:synthetic@postgres:5432/qa
-  LLM_BASE_URL: http://provider:8080/v1
+  LLM_BASE_URL: https://provider:8080/v1
   LLM_API_KEY: synthetic
   LLM_MODEL: qa-model
   LLM_MODEL_FINAL: qa-model
@@ -23,6 +24,8 @@ x-app: &app
       RUN pip install --no-cache-dir -r requirements.txt && if [ "$$QA_PROBE_DEPS" = 1 ]; then pip install --no-cache-dir "celery[redis]==5.4.0" redis==5.3.1; fi && python -c "import celery,redis"
       COPY apps/api/ .
   environment: *env
+  volumes:
+    - ${QA_TLS_DIR:?}/provider.crt:/qa/provider.crt:ro
 services:
   postgres:
     image: pgvector/pgvector:0.8.0-pg16
@@ -49,6 +52,7 @@ services:
     working_dir: /state
     volumes:
       - evidence:/state
+      - ${QA_TLS_DIR:?}:/qa/tls:ro
       - ../../apps/api/scripts/verify_queue.py:/qa/provider.py:ro
     command: python /qa/provider.py serve
     cpus: 0.1
