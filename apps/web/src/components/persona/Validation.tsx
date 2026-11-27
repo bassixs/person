@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useAuth } from "../../lib/auth";
+import { blocksOperationStart, OperationReadError, OperationStatus, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import clsx from "clsx";
 import { AlertTriangle, ArrowRight, CircleCheck, Info, Loader2, ShieldCheck, Sparkles } from "lucide-react";
-import { ApiError, get, post } from "../../api/client";
+import { ApiError, get, post, postOperationIntent } from "../../api/client";
 import type { ConsistencySignal, PassportSchema, PersonaDetail, Proposal, ValidationIssue, ValidationRun } from "../../api/types";
 import { fmtDateTime } from "../../lib/format";
 import { fieldMeta } from "./AiWork";
@@ -11,14 +13,14 @@ import { fieldMeta } from "./AiWork";
  * Проверка действует только для своего content_hash; светофор — подсказка, на активацию не влияет.
  */
 
-const busy = (r?: ValidationRun) => r?.status === "queued" || r?.status === "running";
+const busy = (r?: ValidationRun) => operationBusy(r, r?.status === "queued" || r?.status === "running");
 
 export function useValidations(personaId: string, enabled = true) {
   return useQuery({
     queryKey: ["validations", personaId],
     enabled,
     queryFn: () => get<ValidationRun[]>(`/personas/${personaId}/validations`),
-    refetchInterval: (q) => ((q.state.data ?? []).some(busy) ? 3000 : false),
+    refetchInterval: (q) => pollOperations((q.state.data ?? []).some(busy), q.state.error),
   });
 }
 
@@ -40,9 +42,16 @@ export function issuesBySection(run?: ValidationRun) {
 
 export function useStartValidation(personaId: string) {
   const qc = useQueryClient();
+  const { me } = useAuth();
   return useMutation({
-    mutationFn: (kind: "check" | "final") => post<ValidationRun>(`/personas/${personaId}/validations`, { kind }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["validations", personaId] }),
+    mutationFn: (kind: "check" | "final") => {
+      const current = qc.getQueryData<ValidationRun[]>(["validations", personaId])?.find((run) => run.kind === kind && run.is_current);
+      if (blocksOperationStart(current)) {
+        throw new ApiError(409, current?.operation?.state === "held" ? "operation_held" : "payment_confirmation_required", "");
+      }
+      return postOperationIntent<ValidationRun>(me?.id ?? "", `/personas/${personaId}/validations`, { body: { kind }, scope: kind });
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ["validations", personaId] }),
   });
 }
 
@@ -59,25 +68,29 @@ export function SignalChip({ personaId, contentHash, aiConfigured }: { personaId
     queryKey: ["consistency", personaId, contentHash],
     queryFn: () => get<ConsistencySignal>(`/personas/${personaId}/consistency`),
     enabled: !!contentHash && aiConfigured,
-    refetchInterval: (s) => (s.state.data?.status === "pending" ? 2000 : false),
+    refetchInterval: (s) => pollOperations(operationBusy(s.state.data, s.state.data?.status === "pending"), s.state.error),
   });
   if (!aiConfigured || !contentHash) return null;
   const d = q.data;
+  const operation = d?.operation && <OperationStatus operation={d.operation} refresh={() => void q.refetch()} readError={q.error} />;
+  if (d?.operation && d.operation.state !== "done") return operation;
+  if (q.error && !operation) return <OperationReadError error={q.error} refresh={() => void q.refetch()} />;
   if (!d || d.status === "pending")
     return (
       <span className="chip text-[11px] text-muted" title="Быстрая оценка согласованности считается">
         <Loader2 className="h-3 w-3 animate-spin" /> светофор…
       </span>
     );
-  if (d.status === "unavailable" || !d.level || !(d.level in LIGHT)) return null;
+  if (d.status === "unavailable" || !d.level || !(d.level in LIGHT)) return operation ?? null;
   const l = LIGHT[d.level as keyof typeof LIGHT];
   return (
-    <span
-      className="chip text-[11px] text-fg-soft"
-      title={`Быстрая подсказка (${d.model ?? "Decisions"}): вероятность противоречия ${Math.round((d.p_conflict ?? 0) * 100)}%. Это не проверка — для активации нужна финальная проверка целостности.`}
-    >
-      <span className={clsx("h-2 w-2 rounded-full", l.cls)} /> {l.label}
-    </span>
+    <>
+      <span className="chip text-[11px] text-fg-soft"
+        title={d.model ? "Быстрая подсказка · " + d.model : "Быстрая подсказка согласованности"}>
+        <span className={clsx("h-2 w-2 rounded-full", l.cls)} /> {l.label}
+      </span>
+      {operation}
+    </>
   );
 }
 
@@ -172,6 +185,8 @@ export function ValidationCard({
   const start = useStartValidation(persona.id);
   const run = latest(runs.data);
   const running = busy(run);
+  const check = runs.data?.find((item) => item.is_current && item.kind === "check");
+  const blocked = blocksOperationStart(check);
   const problems = run?.issues.filter((i) => i.severity !== "info") ?? [];
   const infos = run?.issues.filter((i) => i.severity === "info") ?? [];
 
@@ -180,13 +195,22 @@ export function ValidationCard({
       <div className="flex items-center gap-2 text-sm font-semibold text-fg">
         <ShieldCheck className="h-4 w-4 text-accent" /> Проверка целостности
       </div>
-      {!run && <p className="mt-2 text-xs text-muted">Проверка ещё не запускалась. ИИ проверит весь паспорт на противоречия между разделами.</p>}
-      {running && (
+      {run?.operation
+        ? <OperationStatus operation={run.operation} refresh={() => void runs.refetch()} readError={runs.error} />
+        : <OperationReadError error={runs.error} refresh={() => void runs.refetch()} />}
+      {blocked && check?.id !== run?.id && check?.operation && (
+        <OperationStatus operation={check.operation} refresh={() => void runs.refetch()} readError={runs.error} />
+      )}
+      {run?.operation && (run.started_by || run.model) && (
+        <p className="mt-2 text-xs text-muted">{[run.started_by?.display_name, run.model].filter(Boolean).join(" · ")}</p>
+      )}
+      {runs.isSuccess && !run && <p className="mt-2 text-xs text-muted">Проверка ещё не запускалась. ИИ проверит весь паспорт на противоречия между разделами.</p>}
+      {running && !run?.operation && (
         <p className="mt-3 flex items-center gap-2 text-sm text-fg-soft">
-          <Loader2 className="h-4 w-4 animate-spin text-accent" /> {run?.kind === "final" ? "Финальная проверка" : "Проверка"} идёт… обычно до минуты
+          <Loader2 className="h-4 w-4 animate-spin text-accent" /> {run?.kind === "final" ? "Финальная проверка" : "Проверка"} идёт…
         </p>
       )}
-      {run?.status === "failed" && <p className="mt-3 text-sm text-danger">Проверка не удалась: {run.error}</p>}
+      {!run?.operation && run?.status === "failed" && <p className="mt-3 text-sm text-danger">Проверка не удалась: {run.error}</p>}
       {run?.status === "done" && (
         <div className="mt-3 space-y-3">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -221,11 +245,11 @@ export function ValidationCard({
         </div>
       )}
       {canRun && persona.ai_configured && (
-        <button className="btn-secondary mt-3 w-full justify-start" disabled={running || start.isPending} onClick={() => start.mutate("check")}>
+        <button className="btn-secondary mt-3 w-full justify-start" disabled={running || blocked || start.isPending || !!runs.error} onClick={() => start.mutate("check")}>
           <ShieldCheck className="h-4 w-4" /> {running ? "Проверка идёт…" : run ? "Проверить снова" : "Проверить целостность"}
         </button>
       )}
-      {start.error && <p className="mt-2 text-xs text-danger">{(start.error as ApiError).message}</p>}
+      {start.error && <p className="mt-2 text-xs text-danger">{operationError(start.error, true)}</p>}
     </div>
   );
 }
@@ -243,9 +267,12 @@ export function FinalCheckBlock({ persona, canRun }: { persona: PersonaDetail; c
       <p className="mt-1 text-xs text-muted">
         Самая тщательная модель проверяет весь паспорт. Нужна для активации и действует только для текущего содержимого.
       </p>
-      {running && (
+      {final?.operation
+        ? <OperationStatus operation={final.operation} refresh={() => void runs.refetch()} readError={runs.error} />
+        : <OperationReadError error={runs.error} refresh={() => void runs.refetch()} />}
+      {running && !final?.operation && (
         <p className="mt-2 flex items-center gap-2 text-sm text-fg-soft">
-          <Loader2 className="h-4 w-4 animate-spin text-accent" /> Идёт… обычно до минуты
+          <Loader2 className="h-4 w-4 animate-spin text-accent" /> Идёт…
         </p>
       )}
       {current && (
@@ -254,14 +281,14 @@ export function FinalCheckBlock({ persona, canRun }: { persona: PersonaDetail; c
           {final.warning_count > 0 && <span className="text-muted"> · уточнить: {final.warning_count}</span>}
         </p>
       )}
-      {final?.status === "failed" && <p className="mt-2 text-sm text-danger">Не удалась: {final.error}</p>}
-      {canRun && persona.ai_configured && !running && (
-        <button className="btn-secondary btn-sm mt-2" onClick={() => start.mutate("final")} disabled={start.isPending}>
+      {!final?.operation && final?.status === "failed" && <p className="mt-2 text-sm text-danger">Не удалась: {final.error}</p>}
+      {canRun && persona.ai_configured && !running && !blocksOperationStart(final) && (
+        <button className="btn-secondary btn-sm mt-2" onClick={() => start.mutate("final")} disabled={start.isPending || !!runs.error}>
           <ShieldCheck className="h-3.5 w-3.5" /> {current ? "Повторить финальную проверку" : "Запустить финальную проверку"}
         </button>
       )}
       {!persona.ai_configured && <p className="mt-2 text-xs text-muted">ИИ не подключён — финальная проверка недоступна.</p>}
-      {start.error && <p className="mt-2 text-xs text-danger">{(start.error as ApiError).message}</p>}
+      {start.error && <p className="mt-2 text-xs text-danger">{operationError(start.error, true)}</p>}
     </div>
   );
 }

@@ -1,8 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { OperationView } from "../../api/types";
+import { useAuth } from "../../lib/auth";
+import { blocksOperationStart, OperationReadError, OperationStatus, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import clsx from "clsx";
 import { AlertTriangle, Brain, Check, CheckCircle2, CircleHelp, Plus, Quote } from "lucide-react";
 import { useState } from "react";
-import { ApiError, get, post } from "../../api/client";
+import { ApiError, get, post, postOperationIntent } from "../../api/client";
 import type { TopicDetail } from "../../api/types";
 import { fmtDateTime, plural } from "../../lib/format";
 import { EmptyState, Spinner } from "../ui";
@@ -25,6 +28,7 @@ interface Card {
   sources: { ref: string; item_id: string; title: string; truncated: boolean }[];
 }
 interface Run {
+  operation?: OperationView | null;
   id: string;
   version_id: string;
   status: "queued" | "running" | "done" | "failed";
@@ -71,16 +75,17 @@ function Refs({ refs }: { refs: Ref[] }) {
 
 export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicDetail; draftId: string | null; editable: boolean }) {
   const qc = useQueryClient();
+  const { me } = useAuth();
   const [applied, setApplied] = useState<Set<string>>(new Set());
   const ov = useQuery({
     queryKey: ["topic-understanding", topic.id],
     queryFn: () => get<Overview>(`/topics/${topic.id}/understanding`),
-    refetchInterval: (q) => (q.state.data?.latest && ["queued", "running"].includes(q.state.data.latest.status) ? 3000 : false),
+    refetchInterval: (q) => pollOperations(operationBusy(q.state.data?.latest, ["queued", "running"].includes(q.state.data?.latest?.status ?? "")), q.state.error),
   });
   const start = useMutation({
-    mutationFn: () => post(`/topics/${topic.id}/understanding`),
-    onSuccess: () => {
-      setApplied(new Set());
+    mutationFn: () => postOperationIntent(me?.id ?? "", `/topics/${topic.id}/understanding`),
+    onSuccess: () => setApplied(new Set()),
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ["topic-understanding", topic.id] });
     },
   });
@@ -97,9 +102,9 @@ export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicD
 
   if (ov.isLoading) return <Spinner />;
   const o = ov.data;
-  if (!o) return null;
+  if (!o) return <OperationReadError error={ov.error} refresh={() => void ov.refetch()} />;
   const run = o.latest;
-  const busy = !!run && (run.status === "queued" || run.status === "running");
+  const busy = operationBusy(run, run?.status === "queued" || run?.status === "running");
   const card = run?.status === "done" ? run.card : null;
   const canApply = editable && !!run && run.version_id === draftId;
 
@@ -128,13 +133,13 @@ export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicD
           <p className="mt-1 text-xs text-muted">Цитаты сверяются с текстом материалов сервером. В досье ничего не попадает без вашего решения.</p>
         </div>
         {editable && o.has_draft && (
-          <button className="btn-primary shrink-0" onClick={() => start.mutate()} disabled={!o.available || busy || start.isPending} title={o.available ? undefined : "ИИ не подключён"}>
+          <button className="btn-primary shrink-0" onClick={() => start.mutate()} disabled={!o.available || busy || blocksOperationStart(run) || start.isPending || !!ov.error} title={o.available ? undefined : "ИИ не подключён"}>
             <Brain className="h-4 w-4" /> {busy ? "Разбор идёт…" : run ? "Разобрать заново" : "Разобрать тему"}
           </button>
         )}
       </div>
       {!o.available && <p className="text-sm text-warning">ИИ не подключён: карточка понимания недоступна.</p>}
-      {start.error && <p className="text-sm text-danger">{(start.error as ApiError).message}</p>}
+      {start.error && <p className="text-sm text-danger">{operationError(start.error, true)}</p>}
       {apply.error && <p className="text-sm text-danger">{(apply.error as ApiError).message}</p>}
 
       {!run && o.available && (
@@ -142,8 +147,14 @@ export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicD
           Добавьте материалы во вкладке «Материалы» и запустите разбор. Можно и без материалов — тогда ИИ честно перечислит пробелы.
         </EmptyState>
       )}
-      {busy && <Spinner label="ИИ разбирает тему… обычно до минуты" />}
-      {run?.status === "failed" && <p className="text-sm text-danger">Разбор не удался: {run.error}</p>}
+      {run?.operation
+        ? <OperationStatus operation={run.operation} refresh={() => void ov.refetch()} readError={ov.error} />
+        : <OperationReadError error={ov.error} refresh={() => void ov.refetch()} />}
+      {run?.operation && (run.started_by || run.model) && (
+        <p className="text-xs text-muted">{[run.started_by?.display_name, run.model].filter(Boolean).join(" · ")}</p>
+      )}
+      {busy && !run?.operation && <Spinner label="ИИ разбирает тему…" />}
+      {!run?.operation && run?.status === "failed" && <p className="text-sm text-danger">Разбор не удался: {run.error}</p>}
 
       {card && run && (
         <div className="space-y-4">

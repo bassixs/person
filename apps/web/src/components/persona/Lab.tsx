@@ -1,32 +1,35 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useAuth } from "../../lib/auth";
+import { blocksOperationStart, OperationLabel, OperationReadError, OperationStatus, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import clsx from "clsx";
 import { ChevronDown, FlaskConical, Loader2, Play } from "lucide-react";
 import { useState } from "react";
-import { ApiError, get, post } from "../../api/client";
+import { get, postOperationIntent } from "../../api/client";
 import type { LabOverview, LabResult, LabRun, PersonaDetail, Verdict } from "../../api/types";
 import { fmtDateTime } from "../../lib/format";
-import { EmptyState, ErrorState, Spinner } from "../ui";
+import { EmptyState, Spinner } from "../ui";
 
 /*
  * Лаборатория персоны (PROJECT_CONTEXT §7.3): 6 групп испытаний, вердикт pass / warning / critical
  * с объяснением по каждому тесту. Без «процента качества». Прогон действует только для своего content_hash.
  */
 
-const busy = (r?: LabRun) => r?.status === "queued" || r?.status === "running";
+const busy = (r?: LabRun) => operationBusy(r, r?.status === "queued" || r?.status === "running");
 
 export function useLab(personaId: string) {
   return useQuery({
     queryKey: ["lab", personaId],
     queryFn: () => get<LabOverview>(`/personas/${personaId}/lab`),
-    refetchInterval: (q) => (busy(q.state.data?.runs[0]) ? 3000 : false),
+    refetchInterval: (q) => pollOperations(q.state.data?.runs.some(busy) ?? false, q.state.error),
   });
 }
 
 export function useStartLab(personaId: string) {
   const qc = useQueryClient();
+  const { me } = useAuth();
   return useMutation({
-    mutationFn: () => post<LabRun>(`/personas/${personaId}/lab/runs`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["lab", personaId] }),
+    mutationFn: () => postOperationIntent<LabRun>(me?.id ?? "", `/personas/${personaId}/lab/runs`),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["lab", personaId] }),
   });
 }
 
@@ -75,11 +78,11 @@ function ResultRow({ r, baseline }: { r: LabResult; baseline?: LabResult }) {
 export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: boolean }) {
   const q = useLab(persona.id);
   const start = useStartLab(persona.id);
-  const [runIdx, setRunIdx] = useState(0);
+  const [runId, setRunId] = useState<string | null>(null);
   if (q.isLoading) return <Spinner />;
-  if (q.error) return <ErrorState error={q.error} onRetry={() => q.refetch()} />;
-  const data = q.data!;
-  const run = data.runs[runIdx];
+  if (!q.data) return <OperationReadError error={q.error} refresh={() => void q.refetch()} />;
+  const data = q.data;
+  const run = data.runs.find((item) => item.id === runId) ?? data.runs[0];
   const running = busy(data.runs[0]);
   const canRun = persona.capabilities.can_edit && !!persona.draft_version && persona.ai_configured;
   const base = data.baseline && data.baseline.id !== run?.id ? Object.fromEntries(data.baseline.results.map((r) => [r.case_key, r])) : {};
@@ -96,13 +99,13 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
             </div>
           </div>
           {canRun && (
-            <button className="btn-primary" disabled={running || start.isPending || dirty} onClick={() => start.mutate()} title={dirty ? "Сначала сохраните правки" : undefined}>
+            <button className="btn-primary" disabled={running || blocksOperationStart(data.runs[0]) || start.isPending || dirty || !!q.error} onClick={() => start.mutate()} title={dirty ? "Сначала сохраните правки" : undefined}>
               {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-              {running ? "Прогон идёт… 1–2 мин" : "Запустить лабораторию"}
+              {running ? "Прогон идёт…" : "Запустить лабораторию"}
             </button>
           )}
           {!persona.ai_configured && <span className="text-xs text-muted">ИИ не подключён</span>}
-          {start.error && <p className="w-full text-sm text-danger">{(start.error as ApiError).message}</p>}
+          {start.error && <p className="w-full text-sm text-danger">{operationError(start.error, true)}</p>}
         </div>
 
         {!run && (
@@ -112,8 +115,11 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
           </EmptyState>
         )}
 
-        {run?.status === "failed" && <div className="panel border-danger/40 p-4 text-sm text-danger">Прогон не удался: {run.error}</div>}
-        {run && busy(run) && (
+        {run?.operation
+          ? <OperationStatus operation={run.operation} refresh={() => void q.refetch()} readError={q.error} allowRetry={!dirty} />
+          : <OperationReadError error={q.error} refresh={() => void q.refetch()} />}
+        {!run?.operation && run?.status === "failed" && <div className="panel border-danger/40 p-4 text-sm text-danger">Прогон не удался: {run.error}</div>}
+        {run && !run.operation && busy(run) && (
           <div className="panel flex items-center gap-2 p-4 text-sm text-fg-soft">
             <Loader2 className="h-4 w-4 animate-spin text-accent" /> Модель персоны отвечает на тесты, затем идёт оценка…
           </div>
@@ -161,15 +167,15 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
           <div className="label-mono mb-2">Прогоны</div>
           {data.runs.length === 0 && <p className="text-muted">Пока нет.</p>}
           <ul className="space-y-1">
-            {data.runs.map((r, i) => (
+            {data.runs.map((r) => (
               <li key={r.id}>
                 <button
-                  className={clsx("w-full rounded-xl px-2.5 py-2 text-left", i === runIdx ? "bg-fg/[0.07]" : "hover:bg-fg/5")}
-                  onClick={() => setRunIdx(i)}
+                  className={clsx("w-full rounded-xl px-2.5 py-2 text-left", r.id === run?.id ? "bg-fg/[0.07]" : "hover:bg-fg/5")}
+                  onClick={() => setRunId(r.id)}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[13px] font-semibold text-fg">v{r.version_label}</span>
-                    {r.status === "done" ? (
+                    {r.operation && r.operation.state !== "done" ? <OperationLabel operation={r.operation} /> : r.status === "done" ? (
                       <span className="text-[11px] text-muted">
                         {r.critical_count ? `${r.critical_count} critical` : r.warning_count ? `${r.warning_count} warning` : "всё pass"}
                       </span>
@@ -205,8 +211,11 @@ export function LabStatusBlock({ persona }: { persona: PersonaDetail }) {
   return (
     <div className="rounded-ui border border-line p-3">
       <div className="text-sm font-semibold text-fg">Лаборатория</div>
-      {!run && <p className="mt-1 text-xs text-muted">Не запускалась. Откройте вкладку «Тесты».</p>}
-      {run && busy(run) && (
+      {run?.operation
+        ? <OperationStatus operation={run.operation} refresh={() => void q.refetch()} readError={q.error} />
+        : <OperationReadError error={q.error} refresh={() => void q.refetch()} />}
+      {q.isSuccess && !run && <p className="mt-1 text-xs text-muted">Не запускалась. Откройте вкладку «Тесты».</p>}
+      {run && !run.operation && busy(run) && (
         <p className="mt-1 flex items-center gap-2 text-sm text-fg-soft">
           <Loader2 className="h-4 w-4 animate-spin text-accent" /> Идёт прогон…
         </p>

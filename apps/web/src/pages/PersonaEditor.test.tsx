@@ -1,0 +1,193 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { OperationState, ValidationRun } from "../api/types";
+import fixtures from "../demo/fixtures.json";
+import { PersonaEditorPage } from "./PersonaEditor";
+
+const auth = vi.hoisted(() => ({ readAll: true }));
+vi.mock("../lib/auth", () => ({
+  useAuth: () => ({
+    me: { id: "editor-1" },
+    can: (permission: string) => auth.readAll ? permission === "persona.read_all" : permission === "persona.read_active",
+  }),
+}));
+
+const path = "/api/v1/personas/persona-1";
+const version = {
+  id: "version-1", label: "1.0", state: "draft", revision: 1, content_hash: "current-passport",
+  passport: fixtures.seed[0].passport,
+};
+const holdReason = "Запуск удержан до проверки истории.";
+const fetchMock = vi.fn<typeof fetch>();
+const clients: QueryClient[] = [];
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+function run(status: ValidationRun["status"], state?: OperationState, extra: Partial<ValidationRun> = {}): ValidationRun {
+  return {
+    id: "run-1", kind: "check", version_id: version.id, content_hash: version.content_hash, status,
+    model: null, summary: null, critical_count: 0, warning_count: 0, info_count: 0, error: null,
+    started_by: null, created_at: "2026-11-25T12:00:00Z", finished_at: null, issues: [], is_current: true,
+    ...(state && { operation: {
+      id: "op-1", parent_id: null, kind: "validation", state, revision: 1, attempt: 0, max_attempts: 3,
+      queued_at: null, next_attempt_at: null, reason_code: state === "held" ? "legacy_held" : null,
+      message: state === "held" ? holdReason : null, can_authorize_retry: false,
+    } }),
+    ...extra,
+  };
+}
+
+function setup(response: ValidationRun[] | Promise<ValidationRun[]>, canEdit = true) {
+  fetchMock.mockImplementation(async (url, options) => {
+    if (options?.method === "POST") return json({ error: { code: "test_denied", message: "Fixture" } }, 403);
+    switch (url) {
+      case path: return json({
+        id: "persona-1", display_name: "Тестовая личность", status: "draft", versions: [version],
+        draft_version: version, source_materials: [], pending_proposals: 0, ai_configured: true,
+        capabilities: { can_edit: canEdit, can_activate: false, can_create_version: false },
+      });
+      case "/api/v1/personas/schema": return json(fixtures.schema);
+      case path + "/versions/version-1": return json(version);
+      case path + "/validations": return json(await response);
+      case path + "/consistency": return json({ status: "unavailable" });
+      default: throw new Error("Unexpected request: " + url);
+    }
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000, refetchOnWindowFocus: false } } });
+  clients.push(client);
+  const router = createMemoryRouter([
+    { path: "/personas/:id", element: <PersonaEditorPage /> },
+    { path: "/personas", element: <p>Каталог</p> },
+  ], { initialEntries: ["/personas/persona-1"] });
+  return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+}
+
+const validationReads = () => fetchMock.mock.calls.filter(([url, options]) => url === path + "/validations" && options?.method === "GET");
+const writes = () => fetchMock.mock.calls.filter(([, options]) => options?.method !== "GET");
+const advancePoll = () => act(async () => { await vi.advanceTimersByTimeAsync(4500); });
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  auth.readAll = true;
+  sessionStorage.clear();
+  vi.stubGlobal("fetch", fetchMock);
+});
+afterEach(() => {
+  cleanup();
+  clients.splice(0).forEach((client) => client.clear());
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it("показывает held и причину даже после загрузки с пустым кэшем, без опроса и запуска", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const response = [run("queued", "held")];
+  const first = setup(response);
+  for (let load = 0; load < 2; load++) {
+    const button = await screen.findByRole("button", { name: "Приостановлено" });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(holdReason);
+    expect(screen.getAllByText(holdReason)).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Проверка идёт…" })).not.toBeInTheDocument();
+    fireEvent.click(button);
+    await advancePoll();
+    expect(validationReads()).toHaveLength(load + 1);
+    expect(writes()).toHaveLength(0);
+    if (load === 0) {
+      first.unmount();
+      setup(response);
+    }
+  }
+});
+
+it("не отправляет запуск, пока после открытия карточки загружается статус", async () => {
+  let finish!: (response: ValidationRun[]) => void;
+  setup(new Promise((resolve) => { finish = resolve; }));
+  await screen.findByLabelText("Развёрнутое описание раздела");
+  const button = screen.getByRole("button", { name: "Проверить" });
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  expect(writes()).toHaveLength(0);
+
+  finish([run("queued", "held")]);
+  expect(await screen.findByRole("button", { name: "Приостановлено" })).toBeDisabled();
+  expect(writes()).toHaveLength(0);
+});
+
+it.each([
+  ["queued", "queued", "В очереди", true, true],
+  ["running", "running", "Выполняется", true, true],
+  ["queued", "retry", "Следующая попытка", true, true],
+  ["failed", "unknown", "Исход оплаты неизвестен", true, false],
+  ["queued", "done", "Проверить", false, false],
+  ["running", "failed", "Проверить", false, false],
+  ["queued", undefined, "Проверка идёт…", true, true],
+  ["running", undefined, "Проверка идёт…", true, true],
+  ["done", undefined, "Проверить", false, false],
+] as const)("состояние %s / %s: верхнее действие %s", async (status, state, label, disabled, polls) => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  setup([run(status, state)]);
+  await screen.findByRole("heading", { name: "Тестовая личность" });
+  if (label === "Проверить") await screen.findByText(state === "done" ? "Завершено" : state === "failed" ? "Ошибка выполнения" : "Противоречий не найдено");
+  const button = await screen.findByTitle("Проверить весь паспорт на противоречия (в фоне)");
+  await waitFor(() => expect(button).toHaveAccessibleName(label));
+  if (disabled) {
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+  } else expect(button).toBeEnabled();
+  await advancePoll();
+  expect(validationReads().length > 1).toBe(polls);
+  expect(writes()).toHaveLength(0);
+});
+
+it("позволяет редактору явно запускать обычную проверку после завершения", async () => {
+  setup([run("done", "done")]);
+  await screen.findByText("Завершено");
+  expect(writes()).toHaveLength(0);
+  const button = screen.getByRole("button", { name: "Проверить" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const [[url, options]] = writes();
+  expect(url).toBe(path + "/validations");
+  expect(options?.body).toBe(JSON.stringify({ kind: "check" }));
+  expect(new Headers(options?.headers).get("Idempotency-Key")).toBeTruthy();
+});
+
+it("оставляет причину удержания сотруднику с правом чтения без действия запуска", async () => {
+  setup([run("running", "held")], false);
+  expect(await screen.findByText("Приостановлено. " + holdReason)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Приостановлено|^Проверить/ })).not.toBeInTheDocument();
+  expect(writes()).toHaveLength(0);
+});
+
+it("не читает операции для сотрудника без persona.read_all", async () => {
+  auth.readAll = false;
+  setup([run("running", "held")], false);
+  await screen.findByLabelText("Развёрнутое описание раздела");
+  expect(validationReads()).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: /Приостановлено|^Проверить/ })).not.toBeInTheDocument();
+});
+
+it("не выдаёт финальную или прошлую проверку за обычную проверку текущего содержимого", async () => {
+  setup([
+    run("queued", "held", { kind: "final" }),
+    run("queued", "held", { content_hash: "previous-passport", is_current: false }),
+    run("done", "done"),
+  ]);
+  const button = await screen.findByRole("button", { name: "Проверить" });
+  await screen.findByText(holdReason);
+  expect(button).toBeEnabled();
+});
+
+it("сохраняет несохранённый ввод при обновлении статуса и отмене ухода с паспорта", async () => {
+  setup([run("queued", "held")]);
+  const input = await screen.findByLabelText("Развёрнутое описание раздела");
+  fireEvent.change(input, { target: { value: "Правка в черновике" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Обновить статус" }));
+  fireEvent.click(screen.getByRole("link", { name: "К каталогу" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Остаться" }));
+  expect(input).toHaveValue("Правка в черновике");
+  expect(writes()).toHaveLength(0);
+});

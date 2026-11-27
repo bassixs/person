@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, get, put } from "../../api/client";
+import { ApiError, get, postOperationIntent, put } from "../../api/client";
 import type { MonitorSettings, TopicDetail } from "../../api/types";
 import { FindingsQueue, MonitoringOverviewPage, TopicMonitoringPanel } from "./Monitoring";
 
@@ -11,6 +11,7 @@ vi.mock("../../api/client", async (original) => ({
   get: vi.fn(),
   put: vi.fn(),
   post: vi.fn(),
+  postOperationIntent: vi.fn(),
 }));
 vi.mock("../../lib/auth", () => ({ useAuth: () => ({ can: () => true }) }));
 
@@ -80,5 +81,40 @@ describe("Мониторинг", () => {
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
     await waitFor(() => expect(put).toHaveBeenCalledWith(`/topics/${topic.id}/monitoring`, expect.objectContaining({ frequency: "weekly" })));
     await waitFor(() => expect(run).toBeEnabled());
+  });
+
+  it("после ошибки чтения сохраняет ввод настроек и повторяет только GET", async () => {
+    let readFails = false;
+    const run = {
+      id: "run-1", status: "queued", created_at: "2026-11-25T12:00:00Z",
+      trigger: "schedule", log: [], cost_rub: null,
+      operation: {
+        id: "operation-1", kind: "monitor", state: "queued", queued_at: "2026-11-25T12:00:00Z",
+        revision: 1, can_authorize_retry: false,
+      },
+    };
+    const getBaseline = vi.mocked(get).getMockImplementation()!;
+    vi.mocked(get).mockImplementation(async (path, query) => {
+      if (path.endsWith("/monitoring/runs")) {
+        if (readFails) throw new ApiError(503, "not_ready", "details");
+        return [run];
+      }
+      return getBaseline(path, query);
+    });
+    setup(<TopicMonitoringPanel topic={topic} />);
+    expect(await screen.findByText("В очереди")).toBeVisible();
+    const keywords = screen.getByLabelText("На что обратить внимание");
+    fireEvent.change(keywords, { target: { value: "Сроки ремонта" } });
+    readFails = true;
+    fireEvent.click(screen.getByRole("button", { name: "Обновить статус" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось обновить статус");
+    expect(keywords).toHaveValue("Сроки ремонта");
+    expect(screen.getByText("В очереди")).toBeVisible();
+    readFails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Повторить чтение" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(keywords).toHaveValue("Сроки ремонта");
+    expect(postOperationIntent).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
   });
 });

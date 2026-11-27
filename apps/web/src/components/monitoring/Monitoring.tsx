@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { blocksOperationStart, OperationLabel, OperationReadError, OperationStatus, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import clsx from "clsx";
 import { AlertTriangle, Check, ExternalLink, Play, Quote, Radar, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ApiError, get, post, put } from "../../api/client";
+import { ApiError, get, post, postOperationIntent, put } from "../../api/client";
 import type { MonitorFinding, MonitorOverview, MonitorRun, MonitorSettings, SourceOut, TopicDetail } from "../../api/types";
 import { useAuth } from "../../lib/auth";
 import { FINDING_KIND_LABEL, FREQUENCY_LABEL, fmtDateTime, RUN_STATUS_LABEL } from "../../lib/format";
@@ -139,19 +140,27 @@ export function FindingsQueue({ topicId, showTopic }: { topicId?: string; showTo
   );
 }
 
-function RunLog({ run }: { run: MonitorRun }) {
+const runBusy = (run?: MonitorRun | null) => operationBusy(run, run?.status === "queued" || run?.status === "running");
+
+function monitorResult(run: MonitorRun) {
+  return run.status === "partial" || run.status === "skipped" ? RUN_STATUS_LABEL[run.status] : undefined;
+}
+
+function RunLog({ run, refresh, readError }: { run: MonitorRun; refresh: () => void; readError?: unknown }) {
   return (
     <div className="space-y-1 text-xs">
       <div className="flex flex-wrap items-center gap-2">
-        <RunChip status={run.status} />
+        {!run.operation && <RunChip status={run.status} />}
         <span className="font-mono text-muted">{fmtDateTime(run.created_at)}</span>
         <span className="text-muted">{run.trigger === "manual" ? "вручную" : "по расписанию"}</span>
         <span className="text-fg-soft">
           материалов: {run.items_new} новых, {run.items_duplicate} повторов · находок: {run.findings_new}
         </span>
-        {run.cost_rub != null && <span className="font-mono text-muted">{run.cost_rub.toFixed(2)} ₽</span>}
+        {run.model && <span className="text-muted">{run.model}</span>}
+        {run.cost_rub != null && run.operation?.state !== "unknown" && <span className="font-mono text-muted">{run.cost_rub.toFixed(2)} ₽</span>}
       </div>
-      {run.error && <p className="text-warning">{run.error}</p>}
+      {run.operation && <OperationStatus operation={run.operation} refresh={refresh} readError={readError} doneLabel={monitorResult(run)} />}
+      {!run.operation && run.error && <p className="text-warning">{run.error}</p>}
       <ul className="pl-1">
         {run.log.map((e, i) => (
           <li key={i} className={e.ok ? "text-muted" : "text-danger"}>
@@ -165,20 +174,20 @@ function RunLog({ run }: { run: MonitorRun }) {
 
 export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
   const qc = useQueryClient();
-  const { can } = useAuth();
+  const { can, me } = useAuth();
   const manage = can("monitor.manage");
   const st = useQuery({ queryKey: ["monitoring", "settings", topic.id], queryFn: () => get<MonitorSettings>(`/topics/${topic.id}/monitoring`) });
   const sources = useQuery({ queryKey: ["sources"], queryFn: () => get<SourceOut[]>("/sources") });
   const runs = useQuery({
     queryKey: ["monitoring", "runs", topic.id],
     queryFn: () => get<MonitorRun[]>(`/topics/${topic.id}/monitoring/runs`),
-    refetchInterval: (q) => (q.state.data?.some((r) => r.status === "queued" || r.status === "running") ? 3000 : false),
+    refetchInterval: (q) => pollOperations(q.state.data?.some(runBusy) ?? false, q.state.error),
   });
   const [changes, setChanges] = useState<Partial<MonitorSettings>>({});
   const form = st.data ? { ...st.data, ...changes } : null;
   const dirty = Object.keys(changes).length > 0;
   useEffect(() => {
-    if (runs.data?.some((r) => r.status !== "queued" && r.status !== "running")) {
+    if (runs.data?.some((r) => !runBusy(r))) {
       qc.invalidateQueries({ queryKey: ["monitoring", "findings", topic.id] });
       qc.invalidateQueries({ queryKey: ["topic", topic.id] });
       qc.invalidateQueries({ queryKey: ["notifications"] });
@@ -202,14 +211,14 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
     },
   });
   const run = useMutation({
-    mutationFn: () => post<MonitorRun>(`/topics/${topic.id}/monitoring/run`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["monitoring"] }),
+    mutationFn: () => postOperationIntent<MonitorRun>(me?.id ?? "", `/topics/${topic.id}/monitoring/run`),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["monitoring"] }),
   });
   if (st.isError) return <ErrorState error={st.error} onRetry={() => void st.refetch()} />;
   if (st.isLoading || !form) return <Spinner />;
   const set = <K extends keyof MonitorSettings>(k: K, v: MonitorSettings[K]) => setChanges((c) => ({ ...c, [k]: v }));
-  const busy = runs.data?.some((r) => r.status === "queued" || r.status === "running");
-  const err = (save.error || run.error) as ApiError | null;
+  const busy = runs.data?.some(runBusy);
+  const err = save.error ? (save.error as ApiError).message : run.error ? operationError(run.error, true) : null;
 
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
@@ -269,11 +278,11 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
             Дополнительный поиск в интернете
             {form.web_search && form.web_search_state === "unavailable" && <span className="text-xs text-warning">— недоступен: провайдер не подключён</span>}
           </label>
-          {err && <p className="text-sm text-danger">{err.message}</p>}
+          {err && <p className="text-sm text-danger">{err}</p>}
           {dirty && <p className="text-xs text-muted">Сохраните настройки перед запуском мониторинга.</p>}
           {manage && (
             <div className="flex flex-wrap justify-end gap-2">
-              <button className="btn-ghost" onClick={() => run.mutate()} disabled={run.isPending || busy || dirty || !form.source_ids.length || !topic.active_version}>
+              <button className="btn-ghost" onClick={() => run.mutate()} disabled={run.isPending || busy || blocksOperationStart(runs.data?.[0]) || !!runs.error || dirty || !form.source_ids.length || !topic.active_version}>
                 <Play className="h-4 w-4" /> {busy ? "Идёт прогон…" : "Запустить сейчас"}
               </button>
               <button className="btn-primary" onClick={() => save.mutate(form)} disabled={save.isPending || !dirty}>
@@ -286,12 +295,12 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
         <section className="panel p-5">
           <h3 className="mb-3 text-base font-semibold text-fg">Прогоны</h3>
           {runs.isLoading && <Spinner label="Загрузка прогонов…" />}
-          {runs.isError && <ErrorState error={runs.error} onRetry={() => void runs.refetch()} />}
+          {!runs.data?.some((item) => item.operation) && <OperationReadError error={runs.error} refresh={() => void runs.refetch()} />}
           {runs.data?.length === 0 && <p className="text-sm text-muted">Прогонов ещё не было.</p>}
           <div className="space-y-3 divide-y divide-line">
             {runs.data?.map((r) => (
               <div key={r.id} className="pt-3 first:pt-0">
-                <RunLog run={r} />
+                <RunLog run={r} refresh={() => void runs.refetch()} readError={runs.error} />
               </div>
             ))}
           </div>
@@ -305,13 +314,14 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
 }
 
 export function MonitoringOverviewPage() {
-  const ov = useQuery({ queryKey: ["monitoring", "overview"], queryFn: () => get<MonitorOverview>("/monitoring/overview"), refetchInterval: 15_000 });
-  if (ov.isError) return <ErrorState error={ov.error} onRetry={() => void ov.refetch()} />;
+  const ov = useQuery({ queryKey: ["monitoring", "overview"], queryFn: () => get<MonitorOverview>("/monitoring/overview"), refetchInterval: (q) => pollOperations(q.state.data?.topics.some((topic) => runBusy(topic.last_run)) ?? false, q.state.error) });
+  if (ov.isError && !ov.data) return <ErrorState error={ov.error} onRetry={() => void ov.refetch()} />;
   if (ov.isLoading) return <Spinner />;
   const o = ov.data;
   if (!o) return null;
   return (
     <div className="space-y-6">
+      <OperationReadError error={ov.error} refresh={() => void ov.refetch()} />
       <div className="flex flex-wrap gap-2 text-xs">
         <span className={clsx("chip", o.llm_configured ? "border-success/40 text-success" : "border-warning/40 text-warning")}>
           {o.llm_configured ? "сравнение с досье: ИИ подключён" : "ИИ не подключён — только сбор материалов"}
@@ -346,7 +356,7 @@ export function MonitoringOverviewPage() {
                   <td className="px-4 py-2.5 text-xs">
                     {t.last_run ? (
                       <span className="flex flex-wrap items-center gap-1.5">
-                        <RunChip status={t.last_run.status} />
+                        {t.last_run.operation ? <OperationLabel operation={t.last_run.operation} doneLabel={monitorResult(t.last_run)} /> : <RunChip status={t.last_run.status} />}
                         <span className="font-mono text-muted">{fmtDateTime(t.last_run.created_at)}</span>
                         {t.last_run.sources_failed > 0 && (
                           <span className="inline-flex items-center gap-1 text-danger">

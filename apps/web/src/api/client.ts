@@ -43,7 +43,7 @@ function buildUrl(path: string, query?: Query) {
 export async function api<T>(
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
-  opts: { body?: unknown; query?: Query } = {},
+  opts: { body?: unknown; query?: Query; idempotencyKey?: string } = {},
 ): Promise<T> {
   if (IS_DEMO) {
     // Демо-сборка для статического хостинга: запросы обрабатываются в браузере (src/demo/backend.ts).
@@ -56,6 +56,7 @@ export async function api<T>(
     return (await demoRequest(method, path, q, opts.body)) as T;
   }
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (opts.idempotencyKey) headers["Idempotency-Key"] = opts.idempotencyKey;
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET") {
     const t = csrfToken ?? readCsrfCookie();
@@ -91,6 +92,57 @@ export const get = <T>(path: string, query?: Query) => api<T>("GET", path, { que
 export const post = <T>(path: string, body?: unknown) => api<T>("POST", path, { body });
 export const put = <T>(path: string, body?: unknown) => api<T>("PUT", path, { body });
 export const patch = <T>(path: string, body?: unknown) => api<T>("PATCH", path, { body });
+
+interface PendingIntent<T> {
+  key: string;
+  body?: T;
+}
+
+function intentSlot(actor: string, path: string, scope: string, query?: Query) {
+  return "lichnosti:operation-intent:" + JSON.stringify([actor, buildUrl(path, query), scope]);
+}
+
+export function pendingOperationIntent<T>(actor: string, path: string, scope = "", query?: Query): PendingIntent<T> | null {
+  try {
+    const raw = sessionStorage.getItem(intentSlot(actor, path, scope, query));
+    return raw ? JSON.parse(raw) as PendingIntent<T> : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Called only by an explicit action. An ambiguous response keeps the same request and key. */
+export async function postOperationIntent<T>(
+  actor: string,
+  path: string,
+  opts: { body?: unknown; query?: Query; scope?: string } = {},
+): Promise<T> {
+  if (!actor) throw new ApiError(401, "unauthenticated", "Войдите снова.");
+  if (IS_DEMO) return api<T>("POST", path, opts);
+  const scope = opts.scope ?? "";
+  const slot = intentSlot(actor, path, scope, opts.query);
+  const pending = pendingOperationIntent(actor, path, scope, opts.query);
+  if (pending && JSON.stringify(pending.body) !== JSON.stringify(opts.body)) {
+    throw new ApiError(409, "local_intent_unresolved", "Повторите отправку с исходным подтверждением.");
+  }
+  const intent = pending ?? { key: crypto.randomUUID(), body: opts.body };
+  try {
+    sessionStorage.setItem(slot, JSON.stringify(intent));
+  } catch {
+    throw new ApiError(0, "intent_storage_unavailable", "Браузер не сохранил ключ запроса. Запуск не отправлен.");
+  }
+  try {
+    const result = await api<T>("POST", path, { ...opts, idempotencyKey: intent.key });
+    if (pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) sessionStorage.removeItem(slot);
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408
+        && pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) {
+      sessionStorage.removeItem(slot);
+    }
+    throw error;
+  }
+}
 
 /** Загрузка файла (multipart). Демо-сборка файлы не принимает. */
 export async function upload<T>(path: string, form: FormData): Promise<T> {
