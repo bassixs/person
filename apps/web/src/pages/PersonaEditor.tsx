@@ -21,6 +21,7 @@ import { AccessDenied } from "../components/AccessDenied";
 import { canReadPersonas } from "../lib/permissions";
 import { useAuth } from "../lib/auth";
 import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoadState";
+import { blocksOperationStart, OPERATION_LABEL, operationBusy } from "../components/OperationStatus";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { useUnsavedChanges } from "../lib/useUnsavedChanges";
 import { ApiError, get, post, put } from "../api/client";
@@ -317,7 +318,17 @@ function PersonaEditor({ id }: { id: string }) {
 
   const stats = useMemo(() => (local && schema.data ? sectionStats(local, schema.data) : null), [local, schema.data]);
   const secIssues = useMemo(() => issuesBySection(latest(validations.data)), [validations.data]);
-  const checkBusy = ["queued", "running"].includes(latest(validations.data)?.status ?? "");
+  const check = v && latest(validations.data?.filter((run) =>
+    run.version_id === v.id && run.content_hash === v.content_hash
+  ), "check");
+  const operation = check?.operation;
+  const checkBusy = operationBusy(check, check?.status === "queued" || check?.status === "running");
+  const checkBlocked = blocksOperationStart(check);
+  const heldReason = operation?.state === "held"
+    ? operation.message || operation.reason_code || "Операция приостановлена до отдельного решения."
+    : undefined;
+  const checkLabel = operation && (checkBusy || checkBlocked) ? OPERATION_LABEL[operation.state]
+    : checkBusy ? "Проверка идёт…" : "Проверить";
 
   const leaveDialog = (
     <UnsavedChangesDialog
@@ -456,12 +467,19 @@ function PersonaEditor({ id }: { id: string }) {
           )}
           {p.capabilities.can_edit && <button
             className="btn-secondary"
-            disabled={!p.ai_configured || readOnly || dirty || startCheck.isPending || checkBusy}
+            disabled={!p.ai_configured || readOnly || dirty || !validations.isSuccess || startCheck.isPending || checkBusy || checkBlocked}
+            aria-describedby={heldReason ? "passport-check-hold-reason" : undefined}
             onClick={() => startCheck.mutate("check")}
             title={!p.ai_configured ? "ИИ не подключён" : dirty ? "Сначала сохраните правки" : "Проверить весь паспорт на противоречия (в фоне)"}
           >
-            <ShieldCheck className="h-4 w-4" /> {checkBusy ? "Проверка идёт…" : "Проверить"}
+            <ShieldCheck className="h-4 w-4" /> {checkLabel}
           </button>}
+          {heldReason && (
+            <p id="passport-check-hold-reason" className="basis-full text-xs text-warning" role="status">
+              {!p.capabilities.can_edit && <>{OPERATION_LABEL.held}. </>}
+              {heldReason}
+            </p>
+          )}
           {readAll && <button className="btn-secondary" onClick={() => setTab("tests")}>
             <FlaskConical className="h-4 w-4" /> Лаборатория
           </button>}
