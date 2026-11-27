@@ -16,13 +16,15 @@ import hashlib
 import logging
 import re
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import Request
-from sqlalchemy import func, select
+from sqlalchemy import Numeric, cast, func, select
 from sqlalchemy.orm import Session
 
 from app import audit, jobs
@@ -56,6 +58,7 @@ from app.models import (
     User,
     UserRole,
 )
+from app.queue_store import MONITOR_BUDGET_DENIED
 from app.services import knowledge as ksvc
 from app.services import semantic
 from app.services import topics as tsvc
@@ -160,53 +163,109 @@ def update_settings(
     return st
 
 
-def month_spend(db: Session, topic_id: UUID, *, exclude_run: UUID | None = None) -> float:
-    start = queue.db_now(db).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    job_ids = select(BackgroundJob.domain_id).where(
+@dataclass(frozen=True)
+class BudgetUsage:
+    confirmed_rub: Decimal
+    uncertain: bool
+
+    def block_reason(self, limit: float) -> str | None:
+        if self.uncertain:
+            return "Невозможно подтвердить доступный бюджет мониторинга: есть несверенный расход."
+        if self.confirmed_rub >= Decimal(str(limit)):
+            return (
+                f"Месячный бюджет мониторинга исчерпан: {self.confirmed_rub:.2f} из {limit:.2f} ₽"
+            )
+        return None
+
+
+def budget_usage(
+    db: Session,
+    topic_id: UUID,
+    *,
+    now: datetime | None = None,
+    own_reservation: UUID | None = None,
+) -> BudgetUsage:
+    start = (
+        (now or queue.db_now(db))
+        .astimezone(UTC)
+        .replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    )
+    end = (start + timedelta(days=32)).replace(day=1)
+    accounted_runs = select(BackgroundJob.domain_id).where(
         BackgroundJob.kind == "monitor",
+        BackgroundJob.scope_key == str(topic_id),
         BackgroundJob.admission != "inventory",
     )
-    legacy = select(func.coalesce(func.sum(MonitorRun.cost_rub), 0.0)).where(
-        MonitorRun.topic_id == topic_id,
-        MonitorRun.created_at >= start,
-        MonitorRun.id.not_in(job_ids),
+    legacy = db.scalar(
+        select(func.sum(cast(MonitorRun.cost_rub, Numeric))).where(
+            MonitorRun.topic_id == topic_id,
+            MonitorRun.created_at >= start,
+            MonitorRun.created_at < end,
+            MonitorRun.id.not_in(accounted_runs),
+        )
     )
-    paid = (
-        select(func.coalesce(func.sum(PaidAttempt.amount), 0))
+    spent_at = func.coalesce(PaidAttempt.send_consumed_at, PaidAttempt.reserved_at)
+    period = (spent_at >= start) & (spent_at < end)
+    pending = PaidAttempt.state == "possibly_sent"
+    known_rub = PaidAttempt.amount.is_not(None) & (PaidAttempt.currency == "RUB")
+    # These two receipts prove the request did not reach a provider; the price stays NULL.
+    not_sent = (PaidAttempt.state == "confirmed_error") & (
+        (
+            PaidAttempt.send_consumed_at.is_(None)
+            & (PaidAttempt.evidence["error_code"].as_string() == MONITOR_BUDGET_DENIED)
+        )
+        | (
+            (PaidAttempt.evidence["error_code"].as_string() == "connection_not_established")
+            & PaidAttempt.evidence["safe_to_retry"].as_boolean().is_(True)
+        )
+    )
+    uncertain = pending | (
+        period & (PaidAttempt.reconcile_required | (~known_rub & ~func.coalesce(not_sent, False)))
+    )
+    ledger = (
+        select(
+            func.sum(PaidAttempt.amount).filter(period, known_rub),
+            func.count().filter(uncertain),
+        )
+        .select_from(PaidAttempt)
         .join(PaidStep)
         .join(BackgroundJob)
         .where(
             BackgroundJob.kind == "monitor",
             BackgroundJob.scope_key == str(topic_id),
-            PaidAttempt.reserved_at >= start,
+            period | pending,
         )
     )
-    if exclude_run is not None:
-        legacy = legacy.where(MonitorRun.id != exclude_run)
-        paid = paid.where(BackgroundJob.domain_id != exclude_run)
-    return float(db.scalar(legacy) or 0) + float(db.scalar(paid) or 0)
+    if own_reservation is not None:
+        # Only the unconsumed candidate itself is exempt; prior steps of this run count.
+        ledger = ledger.where(PaidAttempt.id != own_reservation)
+    paid, unresolved = db.execute(ledger).one()
+    return BudgetUsage((legacy or Decimal(0)) + (paid or Decimal(0)), unresolved > 0)
 
 
-def unpriced_uncertainty(db: Session, topic_id: UUID) -> bool:
-    start = queue.db_now(db).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+def month_spend(db: Session, topic_id: UUID) -> float:
+    """The existing numeric API field exposes the confirmed ruble subtotal."""
+    return float(budget_usage(db, topic_id).confirmed_rub)
+
+
+def paid_send_allowed(
+    db: Session,
+    job: BackgroundJob,
+    *,
+    now: datetime | None = None,
+    own_reservation: UUID | None = None,
+) -> bool:
+    # The caller locks the topic/settings, run and scope before reading the budget.
+    run = db.get(MonitorRun, job.domain_id)
+    if run is None or str(run.topic_id) != job.scope_key:
+        return False
+    settings = db.get(TopicMonitorSettings, run.topic_id, populate_existing=True)
     return (
-        db.scalar(
-            select(PaidAttempt.id)
-            .join(PaidStep)
-            .join(BackgroundJob)
-            .where(
-                BackgroundJob.kind == "monitor",
-                BackgroundJob.scope_key == str(topic_id),
-                PaidAttempt.reserved_at >= start,
-                PaidAttempt.amount.is_(None),
-                (
-                    PaidAttempt.state.in_(("possibly_sent", "unknown"))
-                    | PaidAttempt.reconcile_required
-                ),
-            )
-            .limit(1)
+        settings is not None
+        and budget_usage(db, run.topic_id, now=now, own_reservation=own_reservation).block_reason(
+            settings.monthly_budget_rub
         )
-        is not None
+        is None
     )
 
 
@@ -238,7 +297,14 @@ def expire_stuck(db: Session, topic_id: UUID | None = None) -> None:
         r.finished_at = datetime.now(UTC)
 
 
-def create_run(db: Session, topic: Topic, trigger: str, actor_id: UUID | None) -> MonitorRun:
+def create_run(
+    db: Session,
+    topic: Topic,
+    trigger: str,
+    actor_id: UUID | None,
+    *,
+    budget: BudgetUsage | None = None,
+) -> MonitorRun:
     # Ручной запуск и планировщик не могут одновременно создать два прогона темы.
     lock_configuration(db, topic)
     st = settings_of(db, topic.id)
@@ -257,12 +323,10 @@ def create_run(db: Session, topic: Topic, trigger: str, actor_id: UUID | None) -
         web_search=web_search_state(st),
         started_by_id=actor_id,
     )
-    spent = month_spend(db, topic.id)
-    if spent >= st.monthly_budget_rub:
+    budget_error = (budget or budget_usage(db, topic.id)).block_reason(st.monthly_budget_rub)
+    if budget_error is not None:
         run.status = "skipped"
-        run.error = (
-            f"Месячный бюджет мониторинга исчерпан: {spent:.2f} из {st.monthly_budget_rub:.2f} ₽"
-        )
+        run.error = budget_error
         run.finished_at = datetime.now(UTC)
     db.add(run)
     db.flush()
@@ -285,9 +349,16 @@ def manual_guard(db: Session, topic: Topic) -> TopicMonitorSettings:
     return st
 
 
-def start_manual(db: Session, p: Principal, topic: Topic, request: Request | None) -> MonitorRun:
+def start_manual(
+    db: Session,
+    p: Principal,
+    topic: Topic,
+    request: Request | None,
+    *,
+    budget: BudgetUsage | None = None,
+) -> MonitorRun:
     manual_guard(db, topic)
-    run = create_run(db, topic, "manual", p.user.id)
+    run = create_run(db, topic, "manual", p.user.id, budget=budget)
     audit.record(
         db,
         actor_id=p.user.id,
@@ -370,8 +441,9 @@ def tick() -> int:
                     )
                     if busy and jobs.latest_operation(db, "monitor", busy.id) is None:
                         raise ApiError(409, "operation_held", "Исторический прогон удержан")
-                    if busy is None and month_spend(db, topic_id) >= st.monthly_budget_rub:
-                        create_run(db, topic, "schedule", None)
+                    budget = budget_usage(db, topic_id) if busy is None else None
+                    if budget is not None and budget.block_reason(st.monthly_budget_rub):
+                        create_run(db, topic, "schedule", None, budget=budget)
                     else:
                         inputs = jobs.monitor_inputs(db, topic)
                         key = str(topic.id)
@@ -387,8 +459,8 @@ def tick() -> int:
                                 inputs=inputs,
                                 scheduled_for=due_at,
                             ),
-                            create_domain=lambda topic=topic: create_run(
-                                db, topic, "schedule", None
+                            create_domain=lambda topic=topic, budget=budget: create_run(
+                                db, topic, "schedule", None, budget=budget
                             ).id,
                         )
                         started += 1
@@ -965,7 +1037,7 @@ def _execute(run_id: UUID) -> None:
                 AiRun.entity_type == "monitor_run", AiRun.entity_id == str(run.id)
             )
         )
-        run.cost_rub = round(float(cost), 4) if cost else None
+        run.cost_rub = round(float(cost), 4) if cost is not None else None
         if not sources or run.sources_ok == 0:
             run.status = "failed"
             run.error = (

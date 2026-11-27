@@ -19,6 +19,7 @@ from app.models import BackgroundJob, PaidArtifact, PaidAttempt, PaidReceipt, Pa
 
 ReceiptOutcome = Literal["confirmed_result", "confirmed_error", "financial_only"]
 Disposition = Literal["recorded", "already_recorded", "reconciliation_required"]
+MONITOR_BUDGET_DENIED = "monitor_budget_denied"
 
 
 class StepView(TypedDict):
@@ -184,12 +185,14 @@ def load_compatible_result(step_id: UUID) -> StepView | None:
 def reserve(step_id: UUID, token: UUID) -> Reservation:
     """Persist a reservation for one send. The caller must confirm it at the transport boundary."""
     with session_factory().begin() as db:
-        job_queue.control(db)
         step = db.get(PaidStep, step_id)
         if step is None:
             return _reservation("blocked")
         identity = db.get(BackgroundJob, step.operation_id)
         assert identity is not None
+        if identity.kind == "monitor":
+            job_queue.lock_domain(db, identity)
+        job_queue.control(db)
         scope = job_queue.lock_scope(db, identity.kind, identity.scope_key)
         job = job_queue.lock_job(db, identity.id)
         if job is None or not job_queue.live(db, job, token, starting=True):
@@ -214,6 +217,11 @@ def reserve(step_id: UUID, token: UUID) -> Reservation:
             )
         ):
             return _reservation("blocked")
+        if job.kind == "monitor":
+            from app.services.monitoring import paid_send_allowed
+
+            if not paid_send_allowed(db, job):
+                return _reservation("blocked")
         assert job.epoch_id is not None
         attempt = PaidAttempt(
             step_id=step.id,
@@ -242,10 +250,12 @@ def confirm_send(
     """
     try:
         with session_factory().begin() as db:
-            job_queue.control(db)
             identity = db.get(BackgroundJob, operation_id)
             if identity is None:
                 return False
+            if identity.kind == "monitor":
+                job_queue.lock_domain(db, identity)
+            job_queue.control(db)
             scope = db.get(QueueScope, (identity.kind, identity.scope_key), with_for_update=True)
             if scope is None or scope.blocked_operation_id not in (None, operation_id):
                 return False
@@ -276,6 +286,29 @@ def confirm_send(
             now = job_queue.db_now(db)
             if job.lease_until is None or job.lease_until <= now:
                 return False
+            if job.kind == "monitor":
+                from app.services.monitoring import paid_send_allowed
+
+                if attempt.amount is not None:
+                    return False
+                allowed = paid_send_allowed(db, job, now=now, own_reservation=attempt.id)
+                if job.lease_until <= job_queue.db_now(db):
+                    return False
+                if not allowed:
+                    # The permit was never consumed. Record proof that this rejection made no send.
+                    evidence = {"error_code": MONITOR_BUDGET_DENIED, "safe_to_retry": False}
+                    attempt.state = "confirmed_error"
+                    attempt.evidence = {**attempt.evidence, **evidence}
+                    db.add(
+                        PaidReceipt(
+                            attempt_id=attempt.id,
+                            digest=_digest([attempt.state, evidence]),
+                            outcome=attempt.state,
+                            evidence=evidence,
+                            conflict=False,
+                        )
+                    )
+                    return False
             attempt.send_consumed_at = now
         return True
     except SQLAlchemyError:

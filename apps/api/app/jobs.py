@@ -434,6 +434,8 @@ def start(
     """Called after the route verifies visibility and the existing write permission."""
     from app.services import lab, monitoring, understanding, validation
 
+    budget: monitoring.BudgetUsage | None = None
+
     def factory() -> Run:
         if kind == "validation" and isinstance(owner, Persona):
             return validation.start(db, p, owner, variant, request)
@@ -442,7 +444,7 @@ def start(
         if kind == "understanding" and isinstance(owner, Topic):
             return understanding.start(db, p, owner, request)
         if kind == "monitor" and isinstance(owner, Topic):
-            return monitoring.start_manual(db, p, owner, request)
+            return monitoring.start_manual(db, p, owner, request, budget=budget)
         raise ValueError("Unsupported domain start")
 
     if legacy_test_inline():
@@ -488,7 +490,8 @@ def start(
             )
             .limit(1)
         )
-        if existing is None and monitoring.month_spend(db, owner.id) >= settings.monthly_budget_rub:
+        budget = monitoring.budget_usage(db, owner.id) if existing is None else None
+        if budget is not None and budget.block_reason(settings.monthly_budget_rub):
             queue.control(db)
             queue.assert_scope_available(db, kind, scope_key)
             run = factory()
@@ -676,8 +679,6 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
                 owner.active_version_id is not None
                 and bool(settings.source_ids)
                 and (job.trigger != "schedule" or settings.enabled)
-                and monitoring.month_spend(db, owner.id, exclude_run=job.domain_id)
-                < settings.monthly_budget_rub
                 and digest(monitor_inputs(db, owner)) == expected
             )
         topic_version = db.get(TopicVersion, UUID(job.inputs["version_id"]))
@@ -726,7 +727,9 @@ def retry_current(db: Session, job: BackgroundJob) -> bool:
         return True
     from app.services import monitoring
 
-    return not monitoring.unpriced_uncertainty(db, UUID(job.inputs["topic_id"]))
+    topic_id = UUID(job.inputs["topic_id"])
+    settings = monitoring.settings_of(db, topic_id)
+    return monitoring.budget_usage(db, topic_id).block_reason(settings.monthly_budget_rub) is None
 
 
 def _status_url(job: BackgroundJob) -> str:
@@ -855,15 +858,10 @@ def authorize(
     _retry_access(db, p, job)
 
     def create_domain(parent: BackgroundJob) -> UUID:
-        if parent.kind == "monitor":
-            from app.services import monitoring
-
-            if monitoring.unpriced_uncertainty(db, UUID(parent.inputs["topic_id"])):
-                raise ApiError(
-                    409, "retry_not_allowed", "Сначала сверьте неизвестный расход мониторинга"
-                )
         if not inputs_current(db, parent):
             raise ApiError(409, "content_changed", REASONS["input_changed"])
+        if parent.kind == "monitor" and not retry_current(db, parent):
+            raise ApiError(409, "retry_not_allowed", "Невозможно подтвердить бюджет мониторинга")
         return _child_domain(db, parent, p)
 
     try:
