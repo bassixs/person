@@ -240,6 +240,7 @@ def main():
         db.flush()
         gate = db.get(QueueControl, 1)
         gate.mode, gate.epoch_id = "open", epoch.id
+        cfg.queue_runtime_epoch = epoch.id
     cfg.queue_execution_enabled = True
     cfg.llm_api_key = SecretStr("fixture")
     cfg.llm_model, cfg.llm_model_final, cfg.decisions_model, cfg.embedding_model = (

@@ -41,6 +41,7 @@ with session_factory().begin() as db:
     db.flush()
     gate = db.get(QueueControl, 1)
     gate.mode, gate.epoch_id = "open", epoch.id
+    settings.queue_runtime_epoch = epoch.id
 
 request = paid.PaidRequest("https://fake.invalid/chat", "fixture", {"model": "exact"}, 3, "H", "1")
 

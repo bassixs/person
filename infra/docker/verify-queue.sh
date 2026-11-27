@@ -34,7 +34,9 @@ case ${1:-} in
     [[ -z $(docker volume ls -q --filter "label=com.docker.compose.project=$project") ]]
     if [[ $1 == candidate ]]; then
       : "${QA_CANDIDATE_SHA:?}" "${QA_LONG_QUEUE:?}" "${QA_SERVICE_QUEUE:?}"
-      [[ $(git rev-parse HEAD) == "$QA_CANDIDATE_SHA" && $QA_LONG_QUEUE != "$QA_SERVICE_QUEUE" ]]
+      [[ $(git rev-parse HEAD) == "$QA_CANDIDATE_SHA" ]]
+      [[ $QA_LONG_QUEUE == lichnosti-long && $QA_SERVICE_QUEUE == lichnosti-service ]]
+      [[ ${QA_EXECUTION_ENABLED:-false} == false && -z ${QA_RUNTIME_EPOCH:-} ]]
       [[ -z $(git status --porcelain) ]]
       export QA_PROBE_DEPS=0 QA_CELERY_APP=app.celery_app
     else

@@ -56,6 +56,12 @@ def _clean():
 
 
 @pytest.fixture
+def legacy_queue_inline(monkeypatch):
+    """Run the pre-queue domain regressions using their synthetic providers."""
+    monkeypatch.setenv("E040_LEGACY_TEST_INLINE", "1")
+
+
+@pytest.fixture
 def make_user():
     def _make(email: str, roles: list[str]) -> User:
         with session_factory()() as db:

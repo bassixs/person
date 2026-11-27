@@ -15,6 +15,8 @@ from app.ai.lab import SUITE
 from app.config import get_settings
 from app.db import get_engine
 
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
 SIM = {
     "answers": [
         {"case_key": c.key, "response": f"Ответ модели персоны на «{c.key}»."} for c in SUITE

@@ -17,6 +17,8 @@ from app.ai.decisions import set_decisions_override
 from app.config import get_settings, model_for
 from app.db import get_engine
 
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
 CRITICAL = {
     "summary": "Есть взаимоисключающие сведения о профессии.",
     "issues": [

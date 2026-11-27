@@ -36,7 +36,11 @@ jobs:
       - run: ruff format --check .
       - run: mypy app
       - run: alembic upgrade head && alembic check
+      - name: Create isolated migration test database
+        run: docker exec ${{ job.services.postgres.id }} createdb -U lichnosti e040_10a_migration
       - run: pytest
+        env:
+          E040_MIGRATION_DATABASE_URL: postgresql+psycopg://lichnosti:lichnosti@localhost:5432/e040_10a_migration
 
   web:
     runs-on: ubuntu-latest

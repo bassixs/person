@@ -9,6 +9,8 @@ from app.ai.client import Completion, set_provider_override
 from app.ai.embeddings import set_embedder_override
 from app.knowledge.chunks import split
 
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
 # Подменная модель: слова-синонимы попадают в одно «смысловое» измерение.
 CONCEPTS = {
     "мост": 0,

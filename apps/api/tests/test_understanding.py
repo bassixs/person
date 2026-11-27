@@ -9,6 +9,8 @@ from sqlalchemy.exc import DBAPIError
 from app.ai.client import Completion, set_provider_override
 from app.db import get_engine
 
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
 MATERIAL = (
     "Подрядчик сообщил: работы на мосту по Лесной улице завершатся 25 ноября. Объезд по Садовой."
 )

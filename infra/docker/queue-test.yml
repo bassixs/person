@@ -1,7 +1,8 @@
 # Private, disposable E040 QA stack. No host ports or production env files.
 x-env: &env
   APP_ENV: test
-  JOBS_BACKEND: celery
+  QUEUE_EXECUTION_ENABLED: "${QA_EXECUTION_ENABLED:-false}"
+  QUEUE_RUNTIME_EPOCH: "${QA_RUNTIME_EPOCH:-}"
   REDIS_URL: redis://redis:6379/0
   SSL_CERT_FILE: /qa/provider.crt
   DATABASE_URL: postgresql+psycopg://qa:synthetic@postgres:5432/qa

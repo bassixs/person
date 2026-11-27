@@ -8,6 +8,8 @@ from app.config import get_settings
 from app.services import personas
 from tests.test_lab_activation import CLEAN, SIM, ScriptedLLM, judge
 
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
 
 def _completed_checks(api, path):
     set_provider_override(ScriptedLLM(CLEAN, SIM, judge()))

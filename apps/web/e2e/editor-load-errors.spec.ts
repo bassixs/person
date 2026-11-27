@@ -120,7 +120,12 @@ test("ошибка новой версии досье скрывает пред�
   await expect(input).toHaveValue("Действующая версия");
   await expect(error).toHaveCount(0);
 
+  // Switching back renders the cached draft while its fresh GET is still in flight.
+  const draftReload = page.waitForResponse((r) =>
+    r.request().method() === "GET" && new URL(r.url()).pathname === base + "/versions/" + draftId && r.ok());
   await page.getByRole("button", { name: /^v1\.1/ }).click();
+  await (await draftReload).finished();
+  await expect(input).toHaveValue("Текст черновика");
   await input.fill("Несохранённый текст досье");
   let offline = true;
   await page.route("**" + base + "/versions/" + draftId, (route) => offline ? route.abort("failed") : route.continue());

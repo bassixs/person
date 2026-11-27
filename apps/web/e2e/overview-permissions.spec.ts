@@ -200,8 +200,14 @@ for (const role of ["author", "admin", "combined"] as const) {
       await route.fulfill({ response, json: data.map((item) => item.name === "max" ? { ...item, status: "configured" } : item) });
     });
     await page.goto("/settings/integrations");
-    await expect(page.getByText("Настроено, не проверено")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Проверить соединение" })).toHaveCount(canAdmin ? 1 : 0);
+    for (const title of ["MAX-бот", "Фоновые задачи"]) {
+      const row = page.getByRole("listitem").filter({ has: page.getByText(title, { exact: true }) });
+      await expect(row.getByText("Настроено, не проверено", { exact: true })).toBeVisible();
+      await expect(row.getByRole("button", { name: "Проверить соединение" })).toHaveCount(canAdmin ? 1 : 0);
+    }
+    const diagnostics = page.getByRole("region", { name: "Диагностика очереди" });
+    await expect(diagnostics).toHaveCount(canAdmin ? 1 : 0);
+    expect((await page.request.get("/api/v1/jobs/status")).status()).toBe(canAdmin ? 200 : 403);
   });
 }
 

@@ -16,6 +16,8 @@ from app.knowledge.fetch import FetchFailed, FetchResult
 from app.models import Topic
 from app.services import monitoring
 
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
 CLAIM_ID = str(uuid.uuid4())
 RSS = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Новости района</title>
