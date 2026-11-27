@@ -248,7 +248,7 @@ def test_reuse_and_provider_receipt(bench, monkeypatch):
     assert evidence["provider_request_id"] == "provider-request"
     assert evidence["provider_result_id"] == "provider-result"
     assert evidence["actual_model"] == evidence["requested_model"] == "final"
-    assert evidence["amount"] == 0 and evidence["currency"] == "RUB"
+    assert evidence["amount"] == "0" and evidence["currency"] == "RUB"
     assert evidence["prompt_tokens"] == 7 and evidence["result_hash"]
     assert "fixture-only" not in repr(evidence) and "Паспорт" not in repr(evidence)
     with session_factory()() as db:
@@ -315,7 +315,7 @@ def test_concurrent_delivery_and_late_receipt(bench, monkeypatch):
         with pytest.raises(PaidStepStopped, match="lost_lease"):
             pending.result(timeout=5)
     assert len(ledger.receipts) == count == 1
-    assert ledger.receipts[0][2]["amount"] == 1.25
+    assert ledger.receipts[0][2]["amount"] == "1.25"
     with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
         check(replace(context, token=ledger.token))
     assert count == 1
@@ -380,7 +380,7 @@ def test_nested_chat_retries_do_not_send(bench, monkeypatch, outcome, code):
     if code != "payment_outcome_unknown":
         _, status, evidence = ledger.receipts[0]
         assert status == "confirmed_error" and evidence["safe_to_retry"] is False
-        assert evidence.get("amount") == (2 if outcome == "wrong_model" else None)
+        assert evidence.get("amount") == ("2" if outcome == "wrong_model" else None)
     else:
         assert ledger.unknown_reasons == ["provider_response_unclear"]
         with session_factory()() as db:
@@ -434,7 +434,7 @@ def test_decisions_empty_stops_instead_of_fallback(bench, monkeypatch):
                 entity_id="fixture",
             )
     assert len(requests) == 1
-    assert ledger.receipts[0][2]["amount"] == 0.2
+    assert ledger.receipts[0][2]["amount"] == "0.2"
 
 
 def test_embeddings_stop_at_unknown_batch_after_reusing_first(bench, monkeypatch):
@@ -655,7 +655,7 @@ def test_h01_one_dispatch_and_recovery(bench, monkeypatch, adapter, outcome):
                 invoke_adapter(adapter, replace(context, token=ledger.token))
         if outcome == "late_receipt":
             _, state, evidence = ledger.receipts[0]
-            assert state == "confirmed_result" and evidence["amount"] == 1.25
+            assert state == "confirmed_result" and evidence["amount"] == "1.25"
         else:
             assert not ledger.receipts
     assert len(calls) == 1
