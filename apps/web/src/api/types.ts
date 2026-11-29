@@ -611,6 +611,7 @@ export interface MonitorSettings {
   max_items_per_run: number;
   monthly_budget_rub: number;
   month_spent_rub: number;
+  month_spend_uncertain: boolean;
   next_run_at: string | null;
   last_run_at: string | null;
   web_search_state: "off" | "unavailable" | "used";
@@ -677,6 +678,7 @@ export interface MonitorOverview {
     last_run: MonitorRun | null;
     pending_findings: number;
     month_spent_rub: number;
+    month_spend_uncertain: boolean;
     monthly_budget_rub: number;
   }[];
   pending_findings: number;

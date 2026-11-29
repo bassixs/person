@@ -31,6 +31,7 @@ class SettingsOut(BaseModel):
     max_items_per_run: int
     monthly_budget_rub: float
     month_spent_rub: float
+    month_spend_uncertain: bool
     next_run_at: datetime | None
     last_run_at: datetime | None
     web_search_state: str
@@ -109,6 +110,7 @@ class OverviewTopic(BaseModel):
     last_run: RunOut | None
     pending_findings: int
     month_spent_rub: float
+    month_spend_uncertain: bool
     monthly_budget_rub: float
 
 
@@ -132,6 +134,7 @@ class NotificationOut(BaseModel):
 
 def _settings_out(db: DB, topic_id: UUID) -> SettingsOut:
     st = svc.settings_of(db, topic_id)
+    usage = svc.budget_usage(db, topic_id)
     return SettingsOut(
         topic_id=topic_id,
         enabled=st.enabled,
@@ -141,7 +144,8 @@ def _settings_out(db: DB, topic_id: UUID) -> SettingsOut:
         web_search=st.web_search,
         max_items_per_run=st.max_items_per_run,
         monthly_budget_rub=st.monthly_budget_rub,
-        month_spent_rub=round(svc.month_spend(db, topic_id), 2),
+        month_spent_rub=round(float(usage.confirmed_rub), 2),
+        month_spend_uncertain=usage.uncertain,
         next_run_at=st.next_run_at,
         last_run_at=st.last_run_at,
         web_search_state=svc.web_search_state(st),
@@ -319,6 +323,7 @@ def overview(db: DB, p: CurrentUser) -> OverviewOut:
                 MonitorFinding.topic_id == t.id, MonitorFinding.status == "pending"
             )
         )
+        usage = svc.budget_usage(db, t.id)
         out.append(
             OverviewTopic(
                 topic_id=t.id,
@@ -328,7 +333,8 @@ def overview(db: DB, p: CurrentUser) -> OverviewOut:
                 next_run_at=st.next_run_at,
                 last_run=_run_out(last, p) if last else None,
                 pending_findings=pending or 0,
-                month_spent_rub=round(svc.month_spend(db, t.id), 2),
+                month_spent_rub=round(float(usage.confirmed_rub), 2),
+                month_spend_uncertain=usage.uncertain,
                 monthly_budget_rub=st.monthly_budget_rub,
             )
         )

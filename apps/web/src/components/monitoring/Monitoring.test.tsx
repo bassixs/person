@@ -18,7 +18,7 @@ vi.mock("../../lib/auth", () => ({ useAuth: () => ({ can: () => true }) }));
 const settings: MonitorSettings = {
   topic_id: "topic-1", enabled: false, frequency: "daily", source_ids: ["source-1"],
   keywords: "", web_search: true, max_items_per_run: 20, monthly_budget_rub: 300,
-  month_spent_rub: 0, next_run_at: null, last_run_at: null,
+  month_spent_rub: 0, month_spend_uncertain: false, next_run_at: null, last_run_at: null,
   web_search_state: "unavailable", llm_configured: false,
 };
 const topic = { id: "topic-1", active_version: { id: "version-1" } } as TopicDetail;
@@ -46,6 +46,16 @@ afterEach(() => {
 });
 
 describe("Мониторинг", () => {
+  it("отличает подтверждённый ноль от неполного расхода", async () => {
+    const client = setup(<TopicMonitoringPanel topic={topic} />);
+    expect(await screen.findByText("Потрачено в этом месяце: 0.00 ₽")).toBeVisible();
+    act(() => {
+      client.setQueryData(["monitoring", "settings", topic.id], { ...settings, month_spend_uncertain: true });
+    });
+    expect(await screen.findByText("Подтверждено: 0.00 ₽ · Есть несверенные расходы")).toBeVisible();
+    expect(screen.queryByText("Потрачено в этом месяце: 0.00 ₽")).toBeNull();
+  });
+
   it("показывает ошибку настроек и позволяет повторить загрузку", async () => {
     vi.mocked(get).mockRejectedValueOnce(new ApiError(503, "unavailable", "Настройки недоступны"));
     setup(<TopicMonitoringPanel topic={topic} />);

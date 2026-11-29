@@ -172,6 +172,10 @@ function RunLog({ run, refresh, readError }: { run: MonitorRun; refresh: () => v
   );
 }
 
+function unconfirmedSpend(subtotal: number) {
+  return `Подтверждено: ${subtotal.toFixed(2)} ₽ · Есть несверенные расходы`;
+}
+
 export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
   const qc = useQueryClient();
   const { can, me } = useAuth();
@@ -189,6 +193,8 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
   useEffect(() => {
     if (runs.data?.some((r) => !runBusy(r))) {
       qc.invalidateQueries({ queryKey: ["monitoring", "findings", topic.id] });
+      qc.invalidateQueries({ queryKey: ["monitoring", "settings", topic.id] });
+      qc.invalidateQueries({ queryKey: ["monitoring", "overview"] });
       qc.invalidateQueries({ queryKey: ["topic", topic.id] });
       qc.invalidateQueries({ queryKey: ["notifications"] });
     }
@@ -246,7 +252,7 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
                 ))}
               </select>
             </Field>
-            <Field label="Бюджет в месяц, ₽" htmlFor={`monitor-budget-${topic.id}`} hint={`Потрачено в этом месяце: ${form.month_spent_rub.toFixed(2)} ₽`}>
+            <Field label="Бюджет в месяц, ₽" htmlFor={`monitor-budget-${topic.id}`} hint={form.month_spend_uncertain ? unconfirmedSpend(form.month_spent_rub) : `Потрачено в этом месяце: ${form.month_spent_rub.toFixed(2)} ₽`}>
               <input id={`monitor-budget-${topic.id}`} type="number" min={0} max={100000} className="input" value={form.monthly_budget_rub} disabled={!manage} onChange={(e) => set("monthly_budget_rub", Number(e.target.value))} />
             </Field>
           </div>
@@ -370,7 +376,9 @@ export function MonitoringOverviewPage() {
                   </td>
                   <td className="px-4 py-2.5 font-mono text-xs">{t.pending_findings}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-muted">
-                    {t.month_spent_rub.toFixed(2)} / {t.monthly_budget_rub.toFixed(0)} ₽
+                    {t.month_spend_uncertain
+                      ? <>{unconfirmedSpend(t.month_spent_rub)}<br />Лимит: {t.monthly_budget_rub} ₽</>
+                      : <>{t.month_spent_rub.toFixed(2)} / {t.monthly_budget_rub} ₽</>}
                   </td>
                 </tr>
               ))}
