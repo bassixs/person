@@ -7,6 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from decimal import Decimal
 from threading import Event
 from uuid import UUID, uuid4
 
@@ -16,18 +17,20 @@ from pydantic import SecretStr
 from sqlalchemy import func, select
 
 from app import job_queue as queue
-from app import jobs
+from app import jobs, queue_store
 from app.ai import embeddings, paid_steps, topic_researcher
 from app.ai.lab import SUITE
 from app.config import get_settings
 from app.db import session_factory
 from app.knowledge.chunks import split
 from app.models import (
+    AiRun,
     AuditEvent,
     BackgroundJob,
     KnowledgeChunk,
     KnowledgeItem,
     PaidAttempt,
+    PaidReceipt,
     PaidStep,
     QueueControl,
     QueueEpoch,
@@ -539,3 +542,111 @@ def test_lab_explanations_are_a_distinct_paid_step(runtime, client_for, monkeypa
 @pytest.mark.parametrize("adapter", ["client", "decisions", "embeddings"])
 def test_adapter_can_be_imported_before_worker(adapter):
     subprocess.run([sys.executable, "-B", "-c", f"import app.ai.{adapter}"], check=True)
+
+
+def run_reply(client_for, runtime, monkeypatch, kind, usage):
+    api = client_for("receipt@example.invalid", ["editor"])
+    operation, path, _ = start(api, kind, runtime, monkeypatch)
+    sends = []
+
+    def receive(request):
+        assert request.url.host == "synthetic.invalid"
+        sends.append(UUID(request.headers["x-client-request-id"]))
+        if usage is None:
+            raise httpx.ReadTimeout("Synthetic lost response")
+        original = replies(kind, request).text
+        # Replace the fixture's cost object before parsing so that precision
+        # and non-finite values reach the adapter exactly as sent on the wire.
+        content = original.replace('"usage":{"cost_rub":0.25}', '"usage":' + usage)
+        assert content != original
+        return httpx.Response(200, headers={"x-request-id": "synthetic"}, content=content)
+
+    def transport(*, retries):
+        assert retries == 0
+        return httpx.MockTransport(receive)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    jobs.execute_job(operation)
+    jobs.execute_job(operation)
+    assert len(sends) == 1
+    with session_factory()() as db:
+        attempt_id = db.scalar(
+            select(PaidAttempt.id).where(PaidAttempt.client_request_id == sends[0])
+        )
+    assert attempt_id is not None
+    return api, operation, path, attempt_id, sends
+
+
+@pytest.mark.parametrize("kind", ["validation", "signal", "index"])
+@pytest.mark.parametrize(
+    ("usage", "amount"),
+    [
+        ('{"cost_rub":0}', "0"),
+        ('{"cost_rub":1.25}', "1.25"),
+        ('{"cost_rub":0.000000000001}', "0.000000000001"),
+        ('{"cost_rub":0.0000000000010}', "0.000000000001"),
+        ('{"cost_rub":1000000000000}', "1000000000000"),
+        ("{}", None),
+        ('{"cost_rub":null}', None),
+        ('{"cost_rub":-1}', None),
+        ('{"cost_rub":"1.25"}', None),
+        ('{"cost_rub":true}', None),
+        ('{"cost_rub":1e-13}', None),
+        ('{"cost_rub":1.0000000000000001}', None),
+        ('{"cost_rub":1e-400}', None),
+        ('{"cost_rub":10000000000000}', None),
+        ('{"cost_rub":1e400}', None),
+        ('{"cost_rub":NaN}', None),
+        ('{"cost_rub":Infinity}', None),
+        ('{"cost_rub":-Infinity}', None),
+        ('{"cost_rub":{"invalid":NaN}}', None),
+        ('{"cost":Infinity}', None),
+    ],
+)
+def test_price_does_not_control_result_validity(
+    client_for, runtime, monkeypatch, kind, usage, amount
+):
+    api, _, path, attempt_id, sends = run_reply(client_for, runtime, monkeypatch, kind, usage)
+    assert status(api, path)["operation"]["state"] == "done"
+    expected = Decimal(amount) if amount is not None else None
+    with session_factory()() as db:
+        attempt = db.get(PaidAttempt, attempt_id)
+        receipt = db.scalars(select(PaidReceipt).where(PaidReceipt.attempt_id == attempt_id)).one()
+        trace = db.get(AiRun, attempt_id)
+        assert receipt.outcome == attempt.state == "confirmed_result"
+        assert attempt.amount == expected
+        assert attempt.currency == ("RUB" if expected is not None else None)
+        assert attempt.cost_kind == ("provider_reported" if expected is not None else None)
+        assert receipt.evidence.get("amount") == amount
+        assert trace.status == "ok"
+        assert trace.cost_rub == (float(expected) if expected is not None else None)
+        assert attempt.ai_run_id == trace.id
+        stored = queue_store.read_result(receipt.evidence["result_ref"])
+        if expected is None:
+            assert "cost_rub" not in stored["usage"]
+    assert len(sends) == 1
+
+
+@pytest.mark.parametrize("kind", ["validation", "signal", "index"])
+@pytest.mark.parametrize("lost", [False, True])
+def test_late_price_does_not_reopen_or_resend(client_for, runtime, monkeypatch, kind, lost):
+    api, operation, path, attempt_id, sends = run_reply(
+        client_for, runtime, monkeypatch, kind, None if lost else '{"cost_rub":1e-13}'
+    )
+    expected_job = "unknown" if lost else "done"
+    expected_attempt = "unknown" if lost else "confirmed_result"
+    assert status(api, path)["operation"]["state"] == expected_job
+    evidence = {"amount": "0", "currency": "RUB", "cost_kind": "synthetic_reconciliation"}
+    assert queue_store.record_receipt(attempt_id, "financial_only", evidence) == "recorded"
+    assert queue_store.record_receipt(attempt_id, "financial_only", evidence) == "already_recorded"
+    jobs.execute_job(operation)
+    assert status(api, path)["operation"]["state"] == expected_job
+    with session_factory()() as db:
+        attempt = db.get(PaidAttempt, attempt_id)
+        trace = db.get(AiRun, attempt_id)
+        assert attempt.state == expected_attempt and attempt.amount == Decimal(0)
+        if lost:
+            assert trace is None
+        else:
+            assert trace.cost_rub is None
+    assert len(sends) == 1

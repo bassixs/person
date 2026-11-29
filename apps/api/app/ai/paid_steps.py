@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from typing import Any, Literal, Never, Protocol, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -225,14 +226,42 @@ def _identifier(value: Any) -> str | None:
     return None
 
 
-def _usage(data: dict[str, Any]) -> dict[str, Any]:
+def _receipt_amount(response: httpx.Response, cost: Any) -> str | None:
+    if not isinstance(cost, int | float) or isinstance(cost, bool):
+        return None
+
+    try:
+        # JSON's binary float may already have erased digits or underflowed to zero.
+        amount = (
+            Decimal(cost)
+            if isinstance(cost, int)
+            else response.json(parse_float=Decimal)["usage"]["cost_rub"]
+        )
+        if not isinstance(amount, Decimal) or not amount.is_finite():
+            return None
+        if amount < 0 or (not amount.is_zero() and amount.adjusted() > 12):
+            return None
+        if amount.is_zero():
+            return "0"
+        # The ledger accepts at most 13 integer and 12 fractional digits. Trap
+        # loss of any digit, including a positive amount underflowing to zero.
+        with localcontext() as ctx:
+            ctx.prec = 26
+            ctx.traps[Inexact] = True
+            amount = amount.quantize(Decimal("0.000000000001"))
+    except (Inexact, InvalidOperation):
+        return None
+    return format(amount, "f").rstrip("0").rstrip(".")
+
+
+def _usage(data: dict[str, Any], response: httpx.Response) -> dict[str, Any]:
     usage = data.get("usage")
     if not isinstance(usage, dict):
         usage = {}
-    cost = usage.get("cost_rub")
+    amount = _receipt_amount(response, usage.get("cost_rub"))
     values: dict[str, Any] = {}
-    if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < 1e12:
-        values.update(amount=cost, currency="RUB", cost_kind="provider_reported")
+    if amount is not None:
+        values.update(amount=amount, currency="RUB", cost_kind="provider_reported")
     for key, alternate in (
         ("prompt_tokens", "input_tokens"),
         ("completion_tokens", "output_tokens"),
@@ -276,6 +305,7 @@ def _trace(
 ) -> None:
     # The attempt UUID also keys the legacy trace, so retrying a local write cannot double count.
     latency = round((time.perf_counter() - started) * 1000)
+    amount = evidence.get("amount")
     with session_factory().begin() as db:
         db.execute(
             insert(AiRun)
@@ -293,7 +323,7 @@ def _trace(
                 latency_ms=latency,
                 error=evidence.get("error_code"),
                 created_by_id=context.actor_id,
-                cost_rub=evidence.get("amount"),
+                cost_rub=float(amount) if amount is not None else None,
             )
             .on_conflict_do_nothing(index_elements=[AiRun.id])
         )
@@ -472,12 +502,20 @@ def execute_paid_step(
         unclear_body = True
     else:
         unclear_body = False
+    usage_evidence = _usage(payload, response)
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        # Financial evidence is separate from the result. Invalid billing data,
+        # including non-finite values, must not prevent storing a usable result.
+        if "amount" not in usage_evidence:
+            usage.pop("cost_rub", None)
+        usage.pop("cost", None)  # No confirmed currency on this field.
     evidence.update(
         provider_request_id=request_id,
         provider_result_id=_identifier(payload.get("id")),
         actual_model=_identifier(payload.get("model")),
         responded_at=datetime.now(UTC).isoformat(),
-        **_usage(payload),
+        **usage_evidence,
     )
     if unclear_body or (
         response.status_code != 200
