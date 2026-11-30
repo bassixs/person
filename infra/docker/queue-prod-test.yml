@@ -1,0 +1,26 @@
+# Overlay on docker-compose.prod.yml for a fresh e040qa-* project; Compose >=2.24.4.
+# Isolate the two production egress networks as well. Never load a production env file.
+services:
+  api: &tls
+    environment: {SSL_CERT_FILE: /qa/provider.crt}
+    volumes: ["${QA_TLS_DIR:?}/provider.crt:/qa/provider.crt:ro"]
+  long: *tls
+  caddy:
+    ports: !reset []
+    environment: {SITE_ADDRESS: "qa.localhost"}
+  provider:
+    image: python:3.12-slim
+    working_dir: /state
+    networks: [egress]
+    volumes:
+      - evidence:/state
+      - ${QA_TLS_DIR:?}:/qa/tls:ro
+      - ./apps/api/scripts/verify_queue.py:/qa/provider.py:ro
+    command: python /qa/provider.py serve
+    cpus: 0.1
+    mem_limit: 96m
+networks:
+  edge: {internal: true}
+  egress: {internal: true}
+volumes:
+  evidence: {}

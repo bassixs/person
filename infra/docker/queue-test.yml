@@ -40,7 +40,7 @@ services:
       retries: 30
   redis:
     image: redis:7-alpine
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory 128mb --maxmemory-policy noeviction
     volumes: [broker:/data]
     cpus: 0.15
     mem_limit: 256m

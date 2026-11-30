@@ -7,13 +7,28 @@ project=${QA_PROJECT:?Set QA_PROJECT to a fresh e040qa-... project name}
 [[ $(docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)") == unix://* ]]
 [[ -z ${DOCKER_HOST:-} || $DOCKER_HOST == unix://* ]]
 export QA_TLS_DIR="${TMPDIR:-/tmp}/${project}-tls"
-dc() { docker compose --env-file /dev/null -p "$project" -f infra/docker/queue-test.yml "$@"; }
-sql() { dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U qa -d qa "$@"; }
+dbuser=qa
+dbname=qa
+compose=(docker compose --env-file /dev/null -p "$project" -f infra/docker/queue-test.yml)
+if [[ ${QA_PRODUCTION_SHAPE:-0} == 1 ]]; then
+  [[ ${1:-} != up ]] || { echo "Use candidate for the production-shaped stack" >&2; exit 2; }
+  dbuser=lichnosti
+  dbname=lichnosti
+  export E040_ENV_FILE="$QA_TLS_DIR/qa.env" E040_QA_PROJECT="$project"
+  export E040_APP_IMAGE="$project-api:local" E040_BROKER_VOLUME="${QA_BROKER_VOLUME:-${project}_broker}"
+  [[ $E040_BROKER_VOLUME == "${project}_"* ]]
+  export POSTGRES_PASSWORD=synthetic SITE_ADDRESS=qa.localhost
+  export LLM_BASE_URL=https://provider:8080/v1 LLM_MODEL=qa-model LLM_MODEL_CHECK=qa-model
+  export LLM_MODEL_FINAL=qa-model EMBEDDING_MODEL=qa-embed DECISIONS_MODEL=qa-decisions
+  compose=(docker compose --env-file "$E040_ENV_FILE" -p "$project" -f docker-compose.prod.yml -f infra/docker/queue-prod-test.yml)
+fi
+dc() { "${compose[@]}" "$@"; }
+sql() { dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U "$dbuser" -d "$dbname" "$@"; }
 h2_schema() {
-  local dbname=$1
-  [[ $dbname == qa || $dbname == qa_restore_0010 ]] || return 2
+  local target=$1
+  [[ $target == "$dbname" || $target == qa_restore_0010 ]] || return 2
   local verified
-  verified=$(dc exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U qa -d "$dbname" <<'SQL'
+  verified=$(dc exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U "$dbuser" -d "$target" <<'SQL'
 SELECT (SELECT version_num='0010' FROM public.alembic_version)
  AND (SELECT count(*)=3 FROM information_schema.columns
       WHERE table_schema='public' AND table_name='queue_paid_attempts'
@@ -25,7 +40,7 @@ SELECT (SELECT version_num='0010' FROM public.alembic_version)
       AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (reservation_epoch_id) REFERENCES queue_epochs(id)%');
 SQL
   )
-  [[ $verified == t ]] || { echo "H2 schema mismatch: $dbname" >&2; return 1; }
+  [[ $verified == t ]] || { echo "H2 schema mismatch: $target" >&2; return 1; }
 }
 events() { dc exec -T provider python /qa/provider.py events; }
 case ${1:-} in
@@ -47,15 +62,26 @@ case ${1:-} in
      openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=provider \
        -addext subjectAltName=DNS:provider -keyout "$QA_TLS_DIR/provider.key" \
        -out "$QA_TLS_DIR/provider.crt")
+    chmod 644 "$QA_TLS_DIR/provider.crt"
+    if [[ ${QA_PRODUCTION_SHAPE:-0} == 1 ]]; then
+      (umask 077; printf '%s\n' "LLM_BASE_URL=$LLM_BASE_URL" "LLM_API_KEY=synthetic" \
+        "LLM_MODEL=$LLM_MODEL" "LLM_MODEL_CHECK=$LLM_MODEL_CHECK" "LLM_MODEL_FINAL=$LLM_MODEL_FINAL" \
+        "EMBEDDING_MODEL=$EMBEDDING_MODEL" "DECISIONS_MODEL=$DECISIONS_MODEL" > "$E040_ENV_FILE")
+      dc config --format json | python3 -c 'import json,sys; c=json.load(sys.stdin); sys.exit(0 if all(n.get("internal") for n in c["networks"].values()) and not any(s.get("ports") for s in c["services"].values()) else 1)'
+    fi
     dc config --quiet
     dc build
     dc up -d --wait postgres redis provider
     dc run --rm --no-deps api alembic upgrade head
-    if [[ $1 == candidate ]]; then h2_schema qa; fi
+    if [[ $1 == candidate ]]; then h2_schema "$dbname"; fi
     if [[ $1 == up ]]; then
       sql -c 'CREATE TABLE qa_probe_ticks(at timestamptz NOT NULL)'
     fi
     dc up -d api long service beat
+    if [[ ${QA_PRODUCTION_SHAPE:-0} == 1 ]]; then
+      dc up -d --wait web caddy
+      bash infra/server/queue-ready.sh closed
+    fi
     if [[ $1 == up ]]; then
       dc exec -T long celery -A tests.queue_fixture call qa.call --queue qa-long
       for _ in {1..45}; do
@@ -69,7 +95,8 @@ case ${1:-} in
       exit 1
     fi
     ;;
-  h2-schema) h2_schema "${2:-qa}" ;;
+  ready) [[ ${QA_PRODUCTION_SHAPE:-0} == 1 ]]; shift; bash infra/server/queue-ready.sh "$@" ;;
+  h2-schema) h2_schema "${2:-$dbname}" ;;
   sample)
     n=${2:-60}
     [[ $n =~ ^[1-9][0-9]*$ ]]

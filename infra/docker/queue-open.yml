@@ -1,0 +1,9 @@
+# Deliberate second step. Pass this file only for an approved, reconciled epoch.
+x-gate: &gate
+  QUEUE_EXECUTION_ENABLED: "true"
+  QUEUE_RUNTIME_EPOCH: ${E040_OPEN_EPOCH:?set the newly approved epoch UUID}
+services:
+  api: {environment: *gate}
+  long: {environment: *gate}
+  service: {environment: *gate}
+  beat: {environment: *gate}

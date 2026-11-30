@@ -1,0 +1,14 @@
+# Accessible only by local exec. Ingress and queue consumers must already be stopped.
+services:
+  rollback-api:
+    image: ${E040_STABLE_IMAGE:?set the verified stable API image ID}
+    pull_policy: never
+    restart: "no"
+    networks: [data]
+    environment:
+      APP_ENV: production
+      COOKIE_SECURE: "true"
+      DATABASE_URL: postgresql+psycopg://lichnosti:${POSTGRES_PASSWORD:?required}@postgres:5432/lichnosti
+    command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--lifespan", "off"]
+    cpus: 0.45
+    mem_limit: 704m

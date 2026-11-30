@@ -1,60 +1,153 @@
-# Боевой стек «Личностей» (E-031): Caddy (HTTPS) → web (nginx + SPA) → api (FastAPI) → postgres.
-# Наружу открыт только Caddy (80/443). Секреты — в .env.prod на сервере (в git не попадает).
-# Запуск на сервере:  docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
-# Redis и Celery-воркер не поднимаются: фоновые задачи пока идут внутри API (E-029).
+# E-040. Closed on every ordinary deployment. See docs/E040-PROD-CONFIG.md.
 name: lichnosti
+x-log: &log
+  driver: json-file
+  options: {max-size: "10m", max-file: "3"}
+x-runtime: &runtime
+  restart: unless-stopped
+  logging: *log
+x-env: &env
+  APP_ENV: production
+  COOKIE_SECURE: "true"
+  E040_LEGACY_TEST_INLINE: "0"
+  DATABASE_URL: postgresql+psycopg://lichnosti:${POSTGRES_PASSWORD:?required}@postgres:5432/lichnosti
+  REDIS_URL: redis://redis:6379/0
+  QUEUE_EXECUTION_ENABLED: "false"
+  QUEUE_RUNTIME_EPOCH: ""
+x-app: &app
+  <<: *runtime
+  image: ${E040_APP_IMAGE:-lichnosti-e040-api:local}
+  pull_policy: never
+  environment: *env
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
 
 services:
   postgres:
-    build: { context: ., dockerfile: infra/docker/postgres.Dockerfile }
+    <<: *runtime
+    build: {context: ., dockerfile: infra/docker/postgres.Dockerfile}
     image: lichnosti-postgres:16-pgvector
-    restart: unless-stopped
     environment:
       POSTGRES_USER: lichnosti
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env.prod}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
       POSTGRES_DB: lichnosti
     volumes: [pgdata:/var/lib/postgresql/data]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U lichnosti"]
-      interval: 5s
-      retries: 20
+    networks: [data]
     shm_size: 128mb
+    cpus: 0.4
+    mem_limit: 640m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lichnosti", "-d", "lichnosti"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  redis:
+    <<: *runtime
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    volumes: [broker:/data]
+    networks: [broker]
+    cpus: 0.15
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   api:
-    build: { context: ., dockerfile: infra/docker/api.Dockerfile }
-    restart: unless-stopped
-    env_file: .env.prod
-    environment:
-      DATABASE_URL: postgresql+psycopg://lichnosti:${POSTGRES_PASSWORD}@postgres:5432/lichnosti
-      APP_ENV: production
-      COOKIE_SECURE: "true"
-    depends_on:
-      postgres: { condition: service_healthy }
+    <<: *app
+    build: {context: ., dockerfile: infra/docker/api.Dockerfile}
+    env_file: ${E040_ENV_FILE:-.env.prod}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    networks: [http, data, broker, egress]
+    cpus: 0.45
+    mem_limit: 704m
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/api/v1/ready')"]
+      test: ["CMD", "python", "-c", "import json,urllib.request as u; r=json.load(u.urlopen('http://localhost:8000/api/v1/ready',timeout=3)); exit(0 if (r['status'],r['migration'])==('ready','0010') else 1)"]
       interval: 10s
+      timeout: 5s
       retries: 12
       start_period: 20s
 
+  long:
+    <<: *app
+    env_file: ${E040_ENV_FILE:-.env.prod}
+    hostname: long
+    command: celery -A app.celery_app worker -Q lichnosti-long --hostname=long@%h --concurrency=1 --prefetch-multiplier=1
+    networks: [data, broker, egress]
+    stop_grace_period: 27m
+    cpus: 0.6
+    mem_limit: 1024m
+
+  service:
+    <<: *app
+    # Scheduling fingerprints include the provider host and model identifiers.
+    environment:
+      <<: *env
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_MODEL_CHECK: ${LLM_MODEL_CHECK:-}
+      LLM_MODEL_FINAL: ${LLM_MODEL_FINAL:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      DECISIONS_MODEL: ${DECISIONS_MODEL:-}
+    hostname: service
+    command: celery -A app.celery_app worker -Q lichnosti-service --hostname=service@%h --concurrency=1 --prefetch-multiplier=1
+    networks: [data, broker]
+    stop_grace_period: 60s
+    cpus: 0.2
+    mem_limit: 384m
+
+  beat:
+    <<: *app
+    environment:
+      APP_ENV: production
+      E040_LEGACY_TEST_INLINE: "0"
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_EXECUTION_ENABLED: "false"
+      QUEUE_RUNTIME_EPOCH: ""
+    container_name: ${COMPOSE_PROJECT_NAME:-lichnosti}-beat
+    command: celery -A app.celery_app beat --schedule=/tmp/lichnosti-beat
+    networks: [broker]
+    cpus: 0.1
+    mem_limit: 192m
+
   web:
-    build: { context: ., dockerfile: infra/docker/web.Dockerfile }
-    restart: unless-stopped
+    <<: *runtime
+    build: {context: ., dockerfile: infra/docker/web.Dockerfile}
+    networks: [proxy, http]
+    cpus: 0.1
+    mem_limit: 64m
     depends_on:
-      api: { condition: service_healthy }
+      api: {condition: service_healthy}
 
   caddy:
+    <<: *runtime
     image: caddy:2.10-alpine
-    restart: unless-stopped
     ports: ["80:80", "443:443", "443:443/udp"]
+    networks: [edge, proxy]
+    cpus: 0.1
+    mem_limit: 96m
     environment:
-      SITE_ADDRESS: ${SITE_ADDRESS:?задайте SITE_ADDRESS в .env.prod}
+      SITE_ADDRESS: ${SITE_ADDRESS:?required}
     volumes:
       - ./infra/docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on: [web]
 
+networks:
+  edge: {}
+  proxy: {internal: true}
+  http: {internal: true}
+  data: {internal: true}
+  broker: {internal: true}
+  egress: {}
 volumes:
   pgdata:
+  broker:
+    name: ${E040_BROKER_VOLUME:-${COMPOSE_PROJECT_NAME:-lichnosti}_broker}
   caddy_data:
   caddy_config:

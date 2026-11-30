@@ -25,7 +25,7 @@ if (
     or os.environ.get("LLM_API_KEY")
 ):
     raise RuntimeError(
-        "Use a disposable loopback e040h_backend database without provider keys"
+        "Use a disposable loopback e040h_backend database without provider keys",
     )
 
 
@@ -61,7 +61,9 @@ def physical_provider(request, monkeypatch, tmp_path, _clean):
                     self.close_connection = True
                     return
                 query = httpx.Request(
-                    "POST", "https://localhost" + self.path, content=body
+                    "POST",
+                    "https://localhost" + self.path,
+                    content=body,
                 )
                 reply = replies("monitor", query).json()
                 reply["usage"] = {} if cost is None else {"cost_rub": cost}
@@ -80,7 +82,12 @@ def physical_provider(request, monkeypatch, tmp_path, _clean):
 
     cert, key = tmp_path / "provider.crt", tmp_path / "provider.key"
     openssl = shutil.which("openssl") or str(
-        Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+        Path(
+            os.environ.get(
+                "ProgramFiles",
+                "C:/Program Files",
+            )
+        )
         / "Git/usr/bin/openssl.exe"
     )
     subprocess.run(
@@ -127,7 +134,9 @@ def physical_provider(request, monkeypatch, tmp_path, _clean):
     with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
         server.socket = server_tls.wrap_socket(server.socket, server_side=True)
         monkeypatch.setattr(
-            settings, "llm_base_url", f"https://127.0.0.1:{server.server_port}/v1"
+            settings,
+            "llm_base_url",
+            f"https://127.0.0.1:{server.server_port}/v1",
         )
         monkeypatch.setattr(request.module, "_provider", provider)
         thread = Thread(target=server.serve_forever, daemon=True)
