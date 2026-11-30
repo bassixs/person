@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd /opt/lichnosti
+[[ ! -e /etc/cron.d/lichnosti-backup ]] || { echo "Retire the scheduled project backup before release" >&2; exit 1; }
 sha=${1:?Usage: deploy.sh FULL_APPROVED_SHA}
 [[ $sha =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$sha" ]]
 [[ -z $(git status --porcelain --untracked-files=normal) ]]
