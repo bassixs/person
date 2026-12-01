@@ -7,7 +7,8 @@ dc() { docker compose -p lichnosti -f docker-compose.prod.yml --env-file .env.pr
 sql() { dc exec -T -e "PGOPTIONS=-c timezone=GMT -c DateStyle=ISO,YMD -c bytea_output=hex -c extra_float_digits=3" postgres psql -XAtq -v ON_ERROR_STOP=1 -U lichnosti -d "$1" -c "$2"; }
 [[ -z $(docker ps -q --filter label=com.docker.compose.project=lichnosti --filter label=com.docker.compose.service=rollback-api) ]]
 for name in api long service beat; do [[ -z $(dc ps --status running -q "$name") ]]; done
-[[ $(sql lichnosti 'SELECT version_num FROM alembic_version') == 0010 ]]
+target=$(dc run --rm --no-deps api python -c 'from scripts.queue_ready import application_migration_head; print(application_migration_head())')
+[[ $(sql lichnosti 'SELECT version_num FROM alembic_version') == "$target" ]]
 [[ $(sql lichnosti 'SELECT mode FROM queue_control WHERE id=1') == closed ]]
 mkdir -p /var/backups/lichnosti
 # Allow space for the copy, sort spill and local archive, in addition to the VPS reserve.
@@ -16,7 +17,7 @@ for path in /var/backups/lichnosti "$(docker info --format '{{.DockerRootDir}}')
   [[ $(df -Pk "$path" | awk 'END{print $4}') -ge $((8388608 + 3 * size_kib)) ]] ||
     { echo "Insufficient headroom for backup and proof database" >&2; exit 1; }
 done
-dir=$(mktemp -d /var/backups/lichnosti/rollback-0010-XXXXXXXX)
+dir=$(mktemp -d /var/backups/lichnosti/rollback-schema-XXXXXXXX)
 archive=lichnosti_proof_$(date -u +%Y%m%d%H%M%S)_$$
 # createdb refuses an existing database. The production name is never a restore target.
 dc exec -T postgres pg_dump -U lichnosti --no-owner lichnosti | gzip > "$dir/archive.sql.gz"

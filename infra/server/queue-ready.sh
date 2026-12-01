@@ -12,8 +12,8 @@ if [[ -n ${E040_QA_PROJECT:-} ]]; then
   [[ $E040_QA_PROJECT =~ ^e040qa-[a-z0-9-]+$ ]]
   dc+=(-f infra/docker/queue-prod-test.yml)
 fi
-"${dc[@]}" exec -T api python -c "import json,urllib.request as u; r=json.load(u.urlopen('http://localhost:8000/api/v1/ready',timeout=3)); exit(0 if (r['status'],r['migration'])==('ready','0010') else 1)"
-echo "APP_READY (API + PostgreSQL 0010); checking queue transport and admission"
+"${dc[@]}" exec -T api python -c "import json,urllib.request as u; from scripts.queue_ready import application_migration_head; r=json.load(u.urlopen('http://localhost:8000/api/v1/ready',timeout=3)); exit(0 if (r['status'],r['migration'])==('ready',application_migration_head()) else 1)"
+echo "APP_READY (API + current PostgreSQL schema); checking queue transport and admission"
 for name in postgres redis api web caddy long service beat; do
   ids=$("${dc[@]}" ps --status running -q "$name")
   [[ -n $ids && $ids != *$'\n'* ]] || { echo "Expected one running $name" >&2; exit 1; }
