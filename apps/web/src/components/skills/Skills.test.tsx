@@ -28,7 +28,9 @@ beforeEach(() => {
 afterEach(() => { cleanup(); clients.splice(0).forEach((c) => c.clear()); });
 it("загружает каталог и показывает только доступные действия", async () => {
   identity.permissions = new Set(["topic.read_all"]); setup("/lab/skills");
-  fireEvent.click(await screen.findByText("Карточка понимания"));
+  expect(await screen.findByRole("link", { name: /Карточка понимания/ })).toHaveAttribute("href", "/lab/skills/topic-researcher");
+  cleanup();
+  setup("/lab/skills/topic-researcher");
   expect(await screen.findByLabelText("Инструкция для навыка")).toHaveAttribute("readonly");
   expect(screen.queryByText("Запустить навык")).not.toBeInTheDocument();
   expect(screen.queryByText("Опубликовать черновик")).not.toBeInTheDocument();
@@ -64,19 +66,20 @@ it("передаёт ревизии для публикации, активац�
 });
 it("запускает сохранённую ревизию только по действию сотрудника", async () => {
   const operation = { id: "op", kind: "skill_card", state: "unknown", revision: 1, message: "Исход неизвестен", can_authorize_retry: false };
-  const result = { id: "run-1", title: "Проверка", version: "d1", draft_revision: 1, model: null, status: "unknown", operation, result: null };
+  const result = { id: "run-1", title: "Проверка", version: "d1", draft_revision: 1, model: null, status: "unknown", confirmed_cost_rub: "0", cost_uncertain: true, operation, result: null };
   vi.mocked(postOperationIntent).mockResolvedValue(result); vi.mocked(get).mockImplementation(async (path) => path.endsWith("/runs/run-1") ? result : path === "/knowledge" ? { items: [{ id: "material-1", title: "Материал", text_chars: 20 }] } : path.endsWith("/runs") ? [] : initial);
   setup(); fireEvent.change(await screen.findByLabelText("Название проверки"), { target: { value: "Проверка" } }); fireEvent.click(await screen.findByText("Материал")); fireEvent.click(screen.getByText("Запустить"));
-  expect(await screen.findByText("Исход неизвестен")).toBeVisible(); expect(screen.getByText("Предыдущий запрос мог быть оплачен.")).toBeVisible();
+  expect(await screen.findByText("Исход неизвестен")).toBeVisible(); expect(screen.getByText("Предыдущий запрос мог быть оплачен.")).toBeVisible(); expect(screen.getByText(/Есть расходы с неизвестной стоимостью/)).toBeVisible();
   expect(postOperationIntent).toHaveBeenCalledTimes(1); expect(postOperationIntent).toHaveBeenCalledWith("employee", "/skills/topic-researcher/draft/runs", { body: { title: "Проверка", material_ids: ["material-1"], expected_revision: 1 } });
 });
 it("показывает результат, цитату и ссылку на исходный материал", async () => {
-  const completed = { id: "run-2", title: "Готово", version: "1.0", draft_revision: null, model: "test-model", status: "done", created_at: "2026-01-01T00:00:00Z", operation: null, result: { card: { summary: "Резюме", known_facts: [{ text: "Сведение", refs: [{ material: "M1", quote: "Цитата" }] }], unverified_claims: [{ text: "Не подтверждено", reason: "Нет цитаты" }], conflicts: [], open_questions: [], gaps: [] }, sources: [{ ref: "M1", material_id: "material-1", title: "Исходный материал", text_sha256: "hash" }] } };
+  const completed = { id: "run-2", title: "Готово", version: "1.0", draft_revision: null, model: "test-model", status: "done", confirmed_cost_rub: "0.000000000001", cost_uncertain: false, created_at: "2026-01-01T00:00:00Z", operation: null, result: { card: { summary: "Резюме", known_facts: [{ text: "Сведение", refs: [{ material: "M1", quote: "Цитата" }] }], unverified_claims: [{ text: "Не подтверждено", reason: "Нет цитаты" }], conflicts: [], open_questions: [], gaps: [] }, sources: [{ ref: "M1", material_id: "material-1", title: "Исходный материал", text_sha256: "hash" }] } };
   vi.mocked(get).mockImplementation(async (path) => path.endsWith("/runs/run-2") ? completed : path.endsWith("/runs") ? [completed] : path === "/knowledge" ? { items: [], total: 0 } : initial);
   setup(); fireEvent.click(await screen.findByRole("button", { name: /Готово/ }));
   expect(await screen.findByText("Резюме")).toBeVisible(); expect(screen.getByText("Не подтверждено")).toBeVisible();
   expect(screen.getByRole("link", { name: "Исходный материал" })).toHaveAttribute("href", "/context/knowledge?material=material-1");
   expect(screen.getByText(/модель: test-model/)).toBeVisible();
+  expect(screen.getAllByText("Подтверждено 0,000000000001 ₽")).toHaveLength(2);
 });
 
 it("автор может редактировать и запускать, но не публиковать", async () => {

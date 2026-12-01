@@ -1,9 +1,10 @@
 """Persistence and queue admission for managed document-analysis skills."""
 
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import audit, jobs
@@ -21,7 +22,15 @@ from app.config import model_for
 from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError, not_found
-from app.models import BackgroundJob, KnowledgeItem, SkillConfig, SkillRun, SkillVersion
+from app.models import (
+    BackgroundJob,
+    KnowledgeItem,
+    PaidAttempt,
+    PaidStep,
+    SkillConfig,
+    SkillRun,
+    SkillVersion,
+)
 from app.rbac import Perm
 
 KIND = "skill_card"
@@ -267,6 +276,37 @@ def visible_run(db: Session, p: Principal, slug: str, run_id: UUID) -> SkillRun:
     if run is None or run.slug != slug or run.started_by_id != p.user.id:
         raise not_found("Запуск навыка")
     return run
+
+
+def run_spend(db: Session, run_ids: list[UUID]) -> dict[UUID, tuple[Decimal, bool]]:
+    """Read each actual attempt once. Reused artifacts have no new attempt."""
+    spend = dict.fromkeys(run_ids, (Decimal(0), False))
+    if not spend:
+        return spend
+    known_rub = PaidAttempt.amount.is_not(None) & (PaidAttempt.currency == "RUB")
+    not_sent = (
+        (PaidAttempt.state == "confirmed_error")
+        & (PaidAttempt.evidence["error_code"].as_string() == "connection_not_established")
+        & PaidAttempt.evidence["safe_to_retry"].as_boolean().is_(True)
+    )
+    unresolved = PaidAttempt.reconcile_required | (
+        PaidAttempt.send_consumed_at.is_not(None) & ~known_rub & ~func.coalesce(not_sent, False)
+    )
+    rows = db.execute(
+        select(
+            BackgroundJob.domain_id,
+            func.sum(PaidAttempt.amount).filter(known_rub),
+            func.count().filter(unresolved),
+        )
+        .select_from(BackgroundJob)
+        .join(PaidStep, PaidStep.operation_id == BackgroundJob.id)
+        .join(PaidAttempt, PaidAttempt.step_id == PaidStep.id)
+        .where(BackgroundJob.kind == KIND, BackgroundJob.domain_id.in_(run_ids))
+        .group_by(BackgroundJob.domain_id)
+    )
+    for run_id, amount, count in rows:
+        spend[run_id] = (amount or Decimal(0), count > 0)
+    return spend
 
 
 def history(db: Session, p: Principal, slug: str, *, limit: int, offset: int) -> list[SkillRun]:

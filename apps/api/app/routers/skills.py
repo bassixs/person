@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -91,6 +92,8 @@ class RunOut(BaseModel):
     created_at: datetime
     finished_at: datetime | None
     operation: OperationView | None
+    confirmed_cost_rub: str
+    cost_uncertain: bool
 
 
 def _definition(value: registry.SkillDefinition) -> DefinitionOut:
@@ -123,7 +126,7 @@ def _out(slug: str, state: registry.RegistryState) -> SkillOut:
     )
 
 
-def _run_out(run: SkillRun, p: CurrentUser) -> RunOut:
+def _run_out(run: SkillRun, p: CurrentUser, spend: tuple[Decimal, bool]) -> RunOut:
     snapshot = registry.RunSnapshot.model_validate(run.snapshot)
     data = {
         "id": run.id,
@@ -144,6 +147,8 @@ def _run_out(run: SkillRun, p: CurrentUser) -> RunOut:
         "created_at": run.created_at,
         "finished_at": run.finished_at,
         "operation": None,
+        "confirmed_cost_rub": format(spend[0], "f"),
+        "cost_uncertain": spend[1],
     }
     return RunOut.model_validate({**data, **jobs.project_run(run, p)})
 
@@ -226,36 +231,24 @@ def rollback(slug: str, body: SwitchIn, request: Request, db: DB, p: CurrentUser
 def preview(
     slug: str, body: PreviewIn, request: Request, db: DB, p: CurrentUser, _key: IntentKey
 ) -> RunOut:
-    return _run_out(
-        skills.start(
-            db,
-            p,
-            request,
-            slug,
-            body.title,
-            body.material_ids,
-            expected_revision=body.expected_revision,
-        ),
+    run = skills.start(
+        db,
         p,
+        request,
+        slug,
+        body.title,
+        body.material_ids,
+        expected_revision=body.expected_revision,
     )
+    return _run_out(run, p, skills.run_spend(db, [run.id])[run.id])
 
 
 @router.post("/{slug}/runs", response_model=RunOut, status_code=202)
 def run_active(
     slug: str, body: RunIn, request: Request, db: DB, p: CurrentUser, _key: IntentKey
 ) -> RunOut:
-    return _run_out(
-        skills.start(
-            db,
-            p,
-            request,
-            slug,
-            body.title,
-            body.material_ids,
-            expected_revision=None,
-        ),
-        p,
-    )
+    run = skills.start(db, p, request, slug, body.title, body.material_ids, expected_revision=None)
+    return _run_out(run, p, skills.run_spend(db, [run.id])[run.id])
 
 
 @router.get("/{slug}/runs", response_model=list[RunOut])
@@ -266,9 +259,12 @@ def history(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[RunOut]:
-    return [_run_out(run, p) for run in skills.history(db, p, slug, limit=limit, offset=offset)]
+    runs = skills.history(db, p, slug, limit=limit, offset=offset)
+    spend = skills.run_spend(db, [run.id for run in runs])
+    return [_run_out(run, p, spend[run.id]) for run in runs]
 
 
 @router.get("/{slug}/runs/{run_id}", response_model=RunOut)
 def get_run(slug: str, run_id: UUID, db: DB, p: CurrentUser) -> RunOut:
-    return _run_out(skills.visible_run(db, p, slug, run_id), p)
+    run = skills.visible_run(db, p, slug, run_id)
+    return _run_out(run, p, skills.run_spend(db, [run.id])[run.id])

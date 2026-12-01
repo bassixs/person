@@ -1,6 +1,7 @@
 """The registry, HTTP API and paid queue share one committed version/snapshot."""
 
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from threading import Event
 from uuid import UUID, uuid4
 
@@ -103,6 +104,8 @@ def test_lifecycle_snapshot_publication_history_and_rbac(client_for, monkeypatch
     preview = status(author, path)
 
     assert preview["status"] == "done" and preview["operation"]["state"] == "done", preview
+    assert Decimal(preview["confirmed_cost_rub"]) == Decimal("0.25")
+    assert preview["cost_uncertain"] is False
     assert preview["draft_revision"] == 1 and preview["model"] == "reviewer"
     assert preview["definition_digest"] == draft.json()["draft"]["definition_digest"]
     assert preview["result"]["sources"][0]["material_id"] == material
@@ -129,10 +132,25 @@ def test_lifecycle_snapshot_publication_history_and_rbac(client_for, monkeypatch
     assert active["version"] == label and active["draft_revision"] is None
     rolled = editor.post(f"{URL}/rollback", json={"expected_active": label})
     assert rolled.status_code == 200 and rolled.json()["active"] == "1.0"
-    sent_active, _ = instrument(monkeypatch, "understanding", active_op)
+    sent_active = []
+
+    def send_active(request):
+        sent_active.append(request)
+        payload = replies("understanding", request).json()
+        payload["usage"]["cost_rub"] = 1e-12
+        return httpx.Response(200, json=payload)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda *, retries: httpx.MockTransport(send_active))
     jobs.execute_job(active_op)
-    assert len(sent_active) == 1 and status(author, active_path)["version"] == label
-    assert {row["id"] for row in status(author, f"{URL}/runs")} == {preview["id"], active["id"]}
+    active_view = status(author, active_path)
+    assert len(sent_active) == 1 and active_view["version"] == label
+    assert active_view["confirmed_cost_rub"] == "0.000000000001"
+    history = status(author, f"{URL}/runs")
+    assert {row["id"]: row["confirmed_cost_rub"] for row in history} == {
+        preview["id"]: "0.250000000000",
+        active["id"]: "0.000000000001",
+    }
+    assert not any(row["cost_uncertain"] for row in history)
     assert status(editor, f"{URL}/runs") == []
 
     for statement in (
@@ -170,6 +188,8 @@ def test_skill_queue_failure_has_no_unauthorized_resend(client_for, monkeypatch,
     if fault in ("lost", "lease_before"):
         unknown = status(editor, path)
         assert unknown["operation"]["state"] == "unknown" and unknown["result"] is None
+        assert Decimal(unknown["confirmed_cost_rub"]) == 0
+        assert unknown["cost_uncertain"] is (fault == "lost")
         assert (
             _post(other, f"{URL}/runs", {**payload, "title": "Изменённая тема"}).status_code == 409
         )
