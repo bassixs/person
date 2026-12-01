@@ -2,9 +2,13 @@
 
 import argparse
 import os
+from functools import cache
+from pathlib import Path
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from redis import Redis
 from sqlalchemy import text
 
@@ -29,14 +33,30 @@ def runtime(mode: str, epoch: UUID | None) -> None:
     require(settings.queue_runtime_epoch == epoch, "External epoch mismatch")
 
 
+@cache
+def application_migration_head() -> str:
+    directory = Path(__file__).resolve().parents[1] / "alembic"
+    head = ScriptDirectory(str(directory)).get_current_head()
+    if head is None:
+        raise RuntimeError("The application has no Alembic migration head")
+    return head
+
+
 def gate(mode: str, epoch: UUID | None):
+    expected = application_migration_head()
     with get_engine().connect() as db:
+        current = MigrationContext.configure(db).get_current_heads()
+        if current != (expected,):
+            found = ", ".join(sorted(current)) or "none"
+            raise RuntimeError(f"Database migration mismatch: expected {expected}, found {found}")
         row = db.execute(
             text(
                 "SELECT mode, epoch_id, maintenance_at, clock_timestamp() FROM queue_control "
-                "WHERE id=1 AND (SELECT version_num FROM alembic_version)='0010'"
+                "WHERE id=1"
             )
-        ).one()
+        ).one_or_none()
+    if row is None:
+        raise RuntimeError("Database queue control is missing")
     require(row.mode == mode, "Database admission mode mismatch")
     if mode == "open":
         require(epoch is not None and row.epoch_id == epoch, "Database epoch mismatch")

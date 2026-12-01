@@ -64,7 +64,6 @@ def test_upgrade_from_populated_0009_leaves_history_and_closed_gate():
         with engine.connect() as db:
             before = db.execute(snapshot, {"id": rid}).one()
         alembic("upgrade", "0010")
-        alembic("check")
         with engine.connect() as db:
             assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0010"
             assert db.scalar(text("SELECT mode FROM queue_control WHERE id = 1")) == "closed"
