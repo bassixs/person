@@ -66,7 +66,7 @@ services:
     cpus: 0.45
     mem_limit: 704m
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,urllib.request as u; r=json.load(u.urlopen('http://localhost:8000/api/v1/ready',timeout=3)); exit(0 if (r['status'],r['migration'])==('ready','0010') else 1)"]
+      test: ["CMD", "python", "-c", "import json,urllib.request as u; from scripts.queue_ready import application_migration_head; r=json.load(u.urlopen('http://localhost:8000/api/v1/ready',timeout=3)); exit(0 if (r['status'],r['migration'])==('ready',application_migration_head()) else 1)"]
       interval: 10s
       timeout: 5s
       retries: 12

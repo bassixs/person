@@ -21,12 +21,10 @@ grep -Fxq "lichnosti-e040-api:$sha" <<< "$images" || { echo "Pin E040_APP_IMAGE 
 pg_id=$(dc ps --status running -q postgres)
 [[ -n $pg_id && $(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$pg_id") == lichnosti_pgdata ]]
 revision=$(sql 'SELECT version_num FROM alembic_version')
-case $revision in
-  0009) ;;
-  0010) [[ $(sql "SELECT mode FROM queue_control WHERE id=1") == closed ]] ||
-    { echo "Drain, reconcile and close the existing queue first" >&2; exit 1; } ;;
-  *) echo "Unexpected schema" >&2; exit 1 ;;
-esac
+if [[ $revision != 0009 ]]; then
+  [[ $(sql "SELECT mode FROM queue_control WHERE id=1") == closed ]] ||
+    { echo "Drain, reconcile and close the existing queue first" >&2; exit 1; }
+fi
 [[ -z $(docker ps -q --filter label=com.docker.compose.project=lichnosti --filter label=com.docker.compose.service=rollback-api) ]]
 [[ $(sql "SELECT extversion FROM pg_extension WHERE extname='vector'") == 0.8.0 ]]
 data_root=$(docker info --format '{{.DockerRootDir}}')
@@ -50,6 +48,9 @@ for name in api web postgres; do
   printf '%s %s\n' "$name" "$image" >> "$dir/images"
 done
 dc build api web
+# Verify the existing revision belongs to this image's linear history before stopping services.
+target=$(dc run --rm --no-deps api python -c "from scripts.queue_ready import application_migration_head; print(application_migration_head())")
+dc run --rm --no-deps api python -c "import sys; from pathlib import Path; from alembic.script import ScriptDirectory; d=ScriptDirectory(str(Path('/app/alembic'))); head=d.get_current_head(); revisions={r.revision for r in d.iterate_revisions(head, 'base')}; sys.exit(0 if sys.argv[1] in revisions else 1)" "$revision"
 dc pull redis
 check_space
 # Stop ingress and all writers first, including the 0009 in-process scheduler.
@@ -66,10 +67,8 @@ gzip -t "$dir/pre.sql.gz"
 (cd "$dir" && sha256sum pre.sql.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
 dc up -d --wait --wait-timeout 180 postgres redis
 [[ $(sql 'SELECT version_num FROM alembic_version') == "$revision" ]]
-if [[ $revision == 0009 ]]; then
-  dc run --rm --no-deps api alembic upgrade 0010
-fi
-[[ $(sql 'SELECT version_num FROM alembic_version') == 0010 ]]
+dc run --rm --no-deps api alembic upgrade head
+[[ $(sql 'SELECT version_num FROM alembic_version') == "$target" ]]
 [[ $(sql 'SELECT mode FROM queue_control WHERE id=1') == closed ]]
 # This script never writes an epoch or authorizes history.
 dc up -d --wait --wait-timeout 180 api long service beat web caddy
