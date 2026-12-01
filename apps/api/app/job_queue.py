@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import get_engine, session_factory
 from app.errors import ApiError
+from app.model_identity import matches_requested_model
 from app.models import (
     QUEUE_ACTIVE,
     QUEUE_KINDS,
@@ -617,7 +618,13 @@ def _authorization_attempt(db: Session, operation_id: UUID) -> UUID | None:
 
 def _nonretryable_receipt(db: Session, operation_id: UUID) -> bool:
     latest = db.execute(
-        select(PaidAttempt.state, PaidAttempt.evidence, PaidStep.requested_model)
+        select(
+            PaidAttempt.state,
+            PaidAttempt.evidence,
+            PaidStep.requested_model,
+            PaidStep.provider,
+            PaidStep.request_meta,
+        )
         .join(PaidStep)
         .where(PaidStep.operation_id == operation_id)
         .distinct(PaidAttempt.step_id)
@@ -625,8 +632,14 @@ def _nonretryable_receipt(db: Session, operation_id: UUID) -> bool:
     )
     return any(
         (state == "confirmed_error" and evidence.get("safe_to_retry") is not True)
-        or (state == "confirmed_result" and model and evidence.get("actual_model") != model)
-        for state, evidence, model in latest
+        or (
+            state == "confirmed_result"
+            and model
+            and not matches_requested_model(
+                model, evidence.get("actual_model"), provider, meta.get("endpoint")
+            )
+        )
+        for state, evidence, model, provider, meta in latest
     )
 
 

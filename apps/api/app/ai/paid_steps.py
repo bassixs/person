@@ -26,6 +26,7 @@ from app import job_queue
 from app.config import get_settings
 from app.db import session_factory
 from app.job_queue import Execution, LeaseLost
+from app.model_identity import matches_requested_model
 from app.models import AiRun, BackgroundJob, PaidStep
 
 T = TypeVar("T")
@@ -539,7 +540,7 @@ def execute_paid_step(
         raise PaidStepStopped("provider_rejected")
     try:
         result = decode(payload)
-        if evidence["actual_model"] != model:
+        if not matches_requested_model(model, evidence["actual_model"], provider, endpoint.path):
             raise PaidStepStopped("model_mismatch")
     except PaidStepStopped as exc:
         evidence.update(error_code=exc.reason_code, safe_to_retry=False)

@@ -685,3 +685,49 @@ def test_h01_concurrent_delivery(bench, monkeypatch, adapter):
             release.set()
         first.result(timeout=10)
     assert len(calls) == len(ledger.confirmations) == len(ledger.receipts) == 1
+
+
+@pytest.mark.parametrize(
+    ("host", "actual", "allowed"),
+    [
+        ("api.aitunnel.ru", "pplx-decider-v1.2-20261016", True),
+        ("api.aitunnel.ru", "pplx-decider-v1.2-20261017", False),
+        ("synthetic.invalid", "pplx-decider-v1.2-20261016", False),
+    ],
+)
+def test_pinned_decisions_response_identity(bench, monkeypatch, host, actual, allowed):
+    ledger, context = bench
+    alias = "pplx-decider-v1.2"
+    monkeypatch.setattr(get_settings(), "llm_base_url", f"https://{host}/v1")
+    monkeypatch.setattr(get_settings(), "decisions_model", alias)
+    sends = []
+
+    def send(request):
+        sends.append(request)
+        assert json.loads(request.content)["model"] == alias
+        return httpx.Response(
+            200,
+            json={"model": actual, "answers": {"q": {"noul": 1}}, "usage": {"cost_rub": 0.01}},
+        )
+
+    register_transport(monkeypatch, send)
+
+    def call():
+        with paid_step_scope(replace(context, stage="decisions")):
+            return decisions.decide(
+                "judge",
+                {},
+                {"q": {"type": "noul"}},
+                actor_id=None,
+                entity_type="persona",
+                entity_id="fixture",
+            )
+
+    if allowed:
+        assert call()[1] == call()[1] == actual
+    else:
+        with pytest.raises(PaidStepStopped, match="model_mismatch"):
+            call()
+    assert len(sends) == 1
+    evidence = ledger.receipts[0][2]
+    assert (evidence["requested_model"], evidence["actual_model"]) == (alias, actual)

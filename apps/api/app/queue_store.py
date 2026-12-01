@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app import job_queue
 from app.db import session_factory
+from app.model_identity import matches_requested_model
 from app.models import BackgroundJob, PaidArtifact, PaidAttempt, PaidReceipt, PaidStep, QueueScope
 
 ReceiptOutcome = Literal["confirmed_result", "confirmed_error", "financial_only"]
@@ -123,7 +124,12 @@ def _result(step: PaidStep, attempt: PaidAttempt | None) -> StepView | None:
         return None
     evidence = attempt.evidence
     actual = evidence.get("actual_model")
-    if not evidence.get("result_ref") or (step.requested_model and actual != step.requested_model):
+    if not evidence.get("result_ref") or (
+        step.requested_model
+        and not matches_requested_model(
+            step.requested_model, actual, step.provider, step.request_meta.get("endpoint")
+        )
+    ):
         return None
     return {
         "state": "confirmed_result",

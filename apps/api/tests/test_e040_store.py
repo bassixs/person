@@ -453,3 +453,37 @@ def test_outbox_factory_is_called_only_for_a_new_order(opened):
         )
         assert second.id == first_id
         assert created == [second.domain_id]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "reusable"), [("/v1/decisions", True), ("/v1/chat/completions", False)]
+)
+def test_pinned_decisions_reuse_checks_endpoint(opened, endpoint, reusable):
+    job_id = enqueue(spec())
+    alias = "pplx-decider-v1.2"
+    actual = "pplx-decider-v1.2-20261016"
+    with queue.claim(job_id) as owner:
+        step = ledger.prepare(
+            job_id,
+            owner.token,
+            "test",
+            "one",
+            "a" * 64,
+            alias,
+            "api.aitunnel.ru",
+            endpoint=endpoint,
+        )
+        reserved = ledger.reserve(step, owner.token)
+        attempt = reserved["attempt_id"]
+        result = ledger.store_result(attempt, {"model": actual})
+        assert (
+            ledger.record_receipt(
+                attempt,
+                "confirmed_result",
+                {**result, "requested_model": alias, "actual_model": actual},
+            )
+            == "recorded"
+        )
+        assert ledger.reserve(step, owner.token)["status"] == ("reused" if reusable else "blocked")
+        with session_factory()() as db:
+            assert queue._nonretryable_receipt(db, job_id) is not reusable
