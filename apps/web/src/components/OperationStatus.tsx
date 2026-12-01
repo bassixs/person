@@ -72,6 +72,7 @@ const statusPaths: Record<OperationKind, RegExp> = {
   monitor: /^\/api\/v1\/monitoring\/runs\/[\w-]+$/,
   index: /^\/api\/v1\/knowledge\/[\w-]+$/,
   signal: /^\/api\/v1\/personas\/[\w-]+\/consistency$/,
+  skill_card: /^\/api\/v1\/skills\/[\w-]+\/runs\/[\w-]+$/,
 };
 
 function readTarget(value: unknown, kind: OperationKind) {

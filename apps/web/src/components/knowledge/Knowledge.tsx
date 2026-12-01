@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OperationLabel, OperationReadError, OperationStatus, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import clsx from "clsx";
@@ -311,7 +312,8 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
   const [q, setQ] = useState("");
   const [dq, setDq] = useState("");
   const [layer, setLayer] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [searchParams] = useSearchParams();
+  const [open, setOpen] = useState<string | null>(() => searchParams.get("material"));
   const [addOpen, setAddOpen] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setDq(q.trim()), 300);
