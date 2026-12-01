@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -62,10 +63,10 @@ class TimestampMixin:
 
 
 # E-040. Queue state and the payment ledger are separate from domain reports.
-QUEUE_KINDS = ("validation", "lab", "understanding", "monitor", "index", "signal")
+QUEUE_KINDS = ("validation", "lab", "understanding", "monitor", "index", "signal", "skill_card")
 QUEUE_ACTIVE = ("queued", "running", "retry")
 QUEUE_STATES = ("held", *QUEUE_ACTIVE, "unknown", "done", "failed")
-RUN_KINDS_SQL = "kind IN ('validation','lab','understanding','monitor')"
+RUN_KINDS_SQL = "kind IN ('validation','lab','understanding','monitor','skill_card')"
 
 
 class QueueEpoch(Base):
@@ -1407,3 +1408,73 @@ class Notification(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class SkillConfig(Base):
+    __tablename__ = "ai_skill_configs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("slug", "active"),
+            ("ai_skill_versions.slug", "ai_skill_versions.label"),
+            name="ai_skill_configs_slug_active_fkey",
+            use_alter=True,
+        ),
+        ForeignKeyConstraint(
+            ("slug", "previous"),
+            ("ai_skill_versions.slug", "ai_skill_versions.label"),
+            name="ai_skill_configs_slug_previous_fkey",
+            use_alter=True,
+        ),
+    )
+    slug: Mapped[str] = mapped_column(String(64), primary_key=True)
+    draft: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    active: Mapped[str] = mapped_column(String(16))
+    previous: Mapped[str | None] = mapped_column(String(16))
+
+
+class SkillVersion(Base):
+    __tablename__ = "ai_skill_versions"
+    __table_args__ = (
+        UniqueConstraint("slug", "ordinal", name="ai_skill_versions_slug_ordinal_key"),
+        UniqueConstraint(
+            "slug", "source_revision", name="ai_skill_versions_slug_source_revision_key"
+        ),
+    )
+    slug: Mapped[str] = mapped_column(ForeignKey("ai_skill_configs.slug"), primary_key=True)
+    label: Mapped[str] = mapped_column(String(16), primary_key=True)
+    ordinal: Mapped[int]
+    source_revision: Mapped[int | None]
+    definition: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    published_by_id: Mapped[uuid.UUID | None]
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class SkillRun(Base):
+    __tablename__ = "ai_skill_runs"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued','running','done','failed')", name="status_valid"),
+        Index(
+            "ix_ai_skill_runs_history",
+            "slug",
+            "started_by_id",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    slug: Mapped[str] = mapped_column(ForeignKey("ai_skill_configs.slug"))
+    title: Mapped[str] = mapped_column(String(500))
+    material_ids: Mapped[list[str]] = mapped_column(JSONB)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    input_digest: Mapped[str] = mapped_column(String(64))
+    started_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    model: Mapped[str | None] = mapped_column(String(200))
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

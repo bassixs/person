@@ -33,17 +33,21 @@ from app.models import (
     QueueRetryAuthorization,
     QueueScheduleSlot,
     QueueScope,
+    SkillRun,
     Topic,
     TopicMonitorSettings,
     TopicUnderstandingRun,
     ValidationRun,
 )
 
-RUN_MODELS: dict[str, type[ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun]] = {
+RUN_MODELS: dict[
+    str, type[ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun]
+] = {
     "validation": ValidationRun,
     "lab": LabRun,
     "understanding": TopicUnderstandingRun,
     "monitor": MonitorRun,
+    "skill_card": SkillRun,
 }
 DUE = ("queued", "retry")
 TERMINAL = ("unknown", "done", "failed")

@@ -329,7 +329,7 @@ class ValidationIssueOut(BaseModel):
 class OperationView(BaseModel):
     id: UUID
     parent_id: UUID | None
-    kind: Literal["validation", "lab", "understanding", "monitor", "index", "signal"]
+    kind: Literal["validation", "lab", "understanding", "monitor", "index", "signal", "skill_card"]
     state: Literal["held", "queued", "running", "retry", "unknown", "done", "failed"]
     revision: int
     attempt: int

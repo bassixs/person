@@ -14,6 +14,7 @@ from app.routers import (
     monitoring,
     persona_ai,
     personas,
+    skills,
     system,
     topics,
     understanding,
@@ -72,6 +73,7 @@ def create_app() -> FastAPI:
         topics.router,
         knowledge.router,
         understanding.router,
+        skills.router,
         monitoring.router,
         system.router,
     ):

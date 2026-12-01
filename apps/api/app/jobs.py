@@ -36,6 +36,7 @@ from app.models import (
     PersonaVersion,
     QueueControl,
     QueueScope,
+    SkillRun,
     Topic,
     TopicUnderstandingRun,
     TopicVersion,
@@ -52,7 +53,7 @@ LONG_QUEUE = "lichnosti-long"
 SERVICE_QUEUE = "lichnosti-service"
 CHUNK_VERSION = "1"
 SIGNAL_RULES_VERSION = "1"
-Run = ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun
+Run = ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun
 
 REASONS = {
     "legacy_held": "Историческая операция удержана до сверки.",
@@ -583,6 +584,7 @@ def project_run(run: Run, p: Principal | None = None) -> dict[str, Any]:
             LabRun: "lab",
             TopicUnderstandingRun: "understanding",
             MonitorRun: "monitor",
+            SkillRun: "skill_card",
         }[type(run)],
         run.id,
     )
@@ -627,7 +629,14 @@ def _owner(db: Session, job: BackgroundJob) -> Persona | Topic | KnowledgeItem:
     return cast(Persona | Topic | KnowledgeItem, owner)
 
 
-def _retry_access(db: Session, p: Principal, job: BackgroundJob) -> Persona | Topic | KnowledgeItem:
+def _retry_access(
+    db: Session, p: Principal, job: BackgroundJob
+) -> Persona | Topic | KnowledgeItem | SkillRun:
+    if job.kind == "skill_card":
+        from app.services import skills
+
+        skills.require_run_access(p)
+        return skills.visible_run(db, p, job.inputs["slug"], job.domain_id)
     owner = _owner(db, job)
     if isinstance(owner, Persona):
         p.require(Perm.PERSONA_READ_ALL)
@@ -655,6 +664,10 @@ def inputs_current(db: Session, job: BackgroundJob) -> bool:
 
 
 def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
+    if job.kind == "skill_card":
+        from app.services import skills
+
+        return skills.inputs_match(db, job, expected=expected)
     try:
         owner = _owner(db, job)
     except ApiError:
@@ -697,6 +710,11 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
 
 
 def _lock_owner(db: Session, job: BackgroundJob) -> None:
+    if job.kind == "skill_card":
+        from app.services import skills
+
+        skills.lock_inputs(db, job)
+        return
     owner = _owner(db, job)
     if isinstance(owner, Topic):
         if job.kind == "monitor":
@@ -741,6 +759,8 @@ def _status_url(job: BackgroundJob) -> str:
             return f"/api/v1/personas/{data['persona_id']}/lab/runs/{rid}"
         case "understanding":
             return f"/api/v1/topics/{data['topic_id']}/understanding/{rid}"
+        case "skill_card":
+            return f"/api/v1/skills/{data['slug']}/runs/{rid}"
         case "monitor":
             return f"/api/v1/monitoring/runs/{rid}"
         case "signal":
@@ -785,6 +805,15 @@ def _child_domain(db: Session, job: BackgroundJob, p: Principal) -> UUID:
             materials=old.materials,
             model=job.inputs.get("model"),
             skill_version=old.skill_version,
+            **common,
+        )
+    elif isinstance(old, SkillRun):
+        run = SkillRun(
+            slug=old.slug,
+            title=old.title,
+            material_ids=old.material_ids,
+            input_digest=old.input_digest,
+            snapshot=old.snapshot,
             **common,
         )
     else:
@@ -899,7 +928,7 @@ def authorize(
 def _run_handler(
     kind: str, domain_id: UUID, inputs: Mapping[str, Any], actor_id: UUID | None
 ) -> None:
-    from app.services import lab, monitoring, semantic, understanding, validation
+    from app.services import lab, monitoring, semantic, skills, understanding, validation
 
     match kind:
         case "validation":
@@ -908,6 +937,8 @@ def _run_handler(
             lab.execute(domain_id)
         case "understanding":
             understanding.execute(domain_id)
+        case "skill_card":
+            skills.execute(domain_id)
         case "monitor":
             monitoring.execute(domain_id)
         case "index":
@@ -927,6 +958,8 @@ def _eligible_actor(db: Session, job: BackgroundJob) -> bool:
     if actor is None or not actor.is_active:
         return False
     permissions = permissions_for(actor.roles)
+    if job.kind == "skill_card":
+        return {Perm.TOPIC_EDIT, Perm.KNOWLEDGE_READ} <= permissions
     if job.kind == "index":
         needed = Perm.KNOWLEDGE_ADD if job.trigger == "generation" else Perm.KNOWLEDGE_MANAGE
     elif job.kind == "monitor":
@@ -1174,6 +1207,7 @@ def _changed_domain_rows(db: Session) -> list[Run | KnowledgeItem | ConsistencyS
             ValidationRun
             | LabRun
             | TopicUnderstandingRun
+            | SkillRun
             | MonitorRun
             | KnowledgeItem
             | ConsistencySignal,

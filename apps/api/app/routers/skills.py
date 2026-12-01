@@ -1,0 +1,274 @@
+"""Management and internally scoped runs of document-analysis skills."""
+
+import json
+from datetime import datetime
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Header, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from app import jobs
+from app.ai import skill_registry as registry
+from app.deps import DB, CurrentUser
+from app.models import SkillRun
+from app.rbac import Perm
+from app.schemas import OperationView
+from app.services import skills
+
+router = APIRouter(prefix="/skills", tags=["skills"])
+IntentKey = Annotated[UUID, Header(alias="Idempotency-Key")]
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DraftIn(Body):
+    expected_revision: int = Field(ge=0, strict=True)
+    definition: registry.SkillDefinition
+
+
+class PublishIn(Body):
+    expected_revision: int = Field(ge=1, strict=True)
+
+
+class SwitchIn(Body):
+    expected_active: str = Field(min_length=1, max_length=16)
+
+
+class ActivateIn(SwitchIn):
+    version: str = Field(min_length=1, max_length=16)
+
+
+class RunIn(Body):
+    title: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    material_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+
+class PreviewIn(RunIn):
+    expected_revision: int = Field(ge=1, strict=True)
+
+
+class DefinitionOut(BaseModel):
+    definition: registry.SkillDefinition
+    definition_digest: str
+    input_json_schema: dict[str, Any]
+    output_json_schema: dict[str, Any]
+
+
+class VersionOut(DefinitionOut):
+    label: str
+    source_revision: int | None
+
+
+class DraftOut(DefinitionOut):
+    revision: int
+
+
+class SkillOut(BaseModel):
+    skill: registry.CatalogEntry
+    draft: DraftOut | None
+    published: list[VersionOut]
+    active: str
+    previous: str | None
+
+
+class RunOut(BaseModel):
+    id: UUID
+    slug: str
+    title: str
+    material_ids: list[UUID]
+    status: str
+    version: str
+    draft_revision: int | None
+    definition_digest: str
+    input_digest: str
+    requested_model: str
+    model: str | None
+    result: registry.RunResult | None
+    error: str | None
+    created_at: datetime
+    finished_at: datetime | None
+    operation: OperationView | None
+
+
+def _definition(value: registry.SkillDefinition) -> DefinitionOut:
+    return DefinitionOut(
+        definition=value,
+        definition_digest=value.digest(),
+        input_json_schema=value.input_schema.json_schema(),
+        output_json_schema=value.output_schema.json_schema(),
+    )
+
+
+def _out(slug: str, state: registry.RegistryState) -> SkillOut:
+    return SkillOut(
+        skill=skills.entry(slug),
+        draft=DraftOut(
+            revision=state.draft.revision, **_definition(state.draft.definition).model_dump()
+        )
+        if state.draft
+        else None,
+        published=[
+            VersionOut(
+                label=version.label,
+                source_revision=version.source_revision,
+                **_definition(version.definition).model_dump(),
+            )
+            for version in state.published
+        ],
+        active=state.active,
+        previous=state.previous,
+    )
+
+
+def _run_out(run: SkillRun, p: CurrentUser) -> RunOut:
+    snapshot = registry.RunSnapshot.model_validate(run.snapshot)
+    data = {
+        "id": run.id,
+        "slug": run.slug,
+        "title": run.title,
+        "material_ids": run.material_ids,
+        "status": run.status,
+        "version": snapshot.version,
+        "draft_revision": snapshot.draft_revision,
+        "definition_digest": snapshot.definition.digest(),
+        "input_digest": run.input_digest,
+        "requested_model": snapshot.model,
+        "model": run.model,
+        "result": registry.RunResult.model_validate_json(json.dumps(run.result))
+        if run.result
+        else None,
+        "error": run.error,
+        "created_at": run.created_at,
+        "finished_at": run.finished_at,
+        "operation": None,
+    }
+    return RunOut.model_validate({**data, **jobs.project_run(run, p)})
+
+
+@router.get("", response_model=list[registry.CatalogEntry])
+def catalog(p: CurrentUser) -> tuple[registry.CatalogEntry, ...]:
+    p.require(Perm.TOPIC_READ_ALL)
+    return registry.CATALOG
+
+
+@router.get("/{slug}", response_model=SkillOut)
+def detail(slug: str, db: DB, p: CurrentUser) -> SkillOut:
+    p.require(Perm.TOPIC_READ_ALL)
+    return _out(slug, skills.state(db, slug)[1])
+
+
+@router.put("/{slug}/draft", response_model=SkillOut)
+def save_draft(slug: str, body: DraftIn, request: Request, db: DB, p: CurrentUser) -> SkillOut:
+    return _out(
+        slug,
+        skills.update(
+            db,
+            p,
+            request,
+            slug,
+            "draft_saved",
+            definition=body.definition,
+            expected_revision=body.expected_revision,
+        ),
+    )
+
+
+@router.post("/{slug}/versions", response_model=SkillOut)
+def publish(slug: str, body: PublishIn, request: Request, db: DB, p: CurrentUser) -> SkillOut:
+    return _out(
+        slug,
+        skills.update(
+            db,
+            p,
+            request,
+            slug,
+            "published",
+            expected_revision=body.expected_revision,
+        ),
+    )
+
+
+@router.post("/{slug}/activate", response_model=SkillOut)
+def activate(slug: str, body: ActivateIn, request: Request, db: DB, p: CurrentUser) -> SkillOut:
+    return _out(
+        slug,
+        skills.update(
+            db,
+            p,
+            request,
+            slug,
+            "activated",
+            label=body.version,
+            expected_active=body.expected_active,
+        ),
+    )
+
+
+@router.post("/{slug}/rollback", response_model=SkillOut)
+def rollback(slug: str, body: SwitchIn, request: Request, db: DB, p: CurrentUser) -> SkillOut:
+    return _out(
+        slug,
+        skills.update(
+            db,
+            p,
+            request,
+            slug,
+            "rolled_back",
+            expected_active=body.expected_active,
+        ),
+    )
+
+
+@router.post("/{slug}/draft/runs", response_model=RunOut, status_code=202)
+def preview(
+    slug: str, body: PreviewIn, request: Request, db: DB, p: CurrentUser, _key: IntentKey
+) -> RunOut:
+    return _run_out(
+        skills.start(
+            db,
+            p,
+            request,
+            slug,
+            body.title,
+            body.material_ids,
+            expected_revision=body.expected_revision,
+        ),
+        p,
+    )
+
+
+@router.post("/{slug}/runs", response_model=RunOut, status_code=202)
+def run_active(
+    slug: str, body: RunIn, request: Request, db: DB, p: CurrentUser, _key: IntentKey
+) -> RunOut:
+    return _run_out(
+        skills.start(
+            db,
+            p,
+            request,
+            slug,
+            body.title,
+            body.material_ids,
+            expected_revision=None,
+        ),
+        p,
+    )
+
+
+@router.get("/{slug}/runs", response_model=list[RunOut])
+def history(
+    slug: str,
+    db: DB,
+    p: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[RunOut]:
+    return [_run_out(run, p) for run in skills.history(db, p, slug, limit=limit, offset=offset)]
+
+
+@router.get("/{slug}/runs/{run_id}", response_model=RunOut)
+def get_run(slug: str, run_id: UUID, db: DB, p: CurrentUser) -> RunOut:
+    return _run_out(skills.visible_run(db, p, slug, run_id), p)
