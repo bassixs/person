@@ -40,6 +40,8 @@ describe("Подсказки пустого поля", () => {
     const { input, onApply } = setup();
     expect(post).not.toHaveBeenCalled();
     fireEvent.focus(input);
+    expect(post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByText("Работа с книгами")).toBeInTheDocument();
     expect(screen.getByText(/Исходная легенда: «любовь к книгам»/)).toBeInTheDocument();
     expect(input).toHaveValue("");
@@ -51,6 +53,7 @@ describe("Подсказки пустого поля", () => {
   it("передаёт текущий паспорт и объясняет сохранение несохранённых правок", async () => {
     const { input } = setup({ dirty: true });
     fireEvent.focus(input);
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByRole("button", { name: "Сохранить черновик и выбрать" })).toBeInTheDocument();
     expect(post).toHaveBeenCalledWith("/personas/persona-1/field-suggestions", expect.objectContaining({ passport, field_path: "legend.occupation", expected_revision: 3 }));
   });
@@ -58,9 +61,11 @@ describe("Подсказки пустого поля", () => {
   it("повторный фокус использует готовые варианты без нового вызова модели", async () => {
     const { input } = setup();
     fireEvent.focus(input);
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     await screen.findByText("Работа с книгами");
     fireEvent.blur(input, { relatedTarget: document.body });
     fireEvent.focus(input);
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     await screen.findByText("Работа с книгами");
     expect(post).toHaveBeenCalledTimes(1);
   });
@@ -78,6 +83,7 @@ describe("Подсказки пустого поля", () => {
   it("показывает честное отсутствие данных", async () => {
     vi.mocked(post).mockResolvedValue({ proposals: [], message: "Профессия из легенды неизвестна", context_hash: "hash" });
     fireEvent.focus(setup().input);
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByText("Профессия из легенды неизвестна")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Выбрать вариант" })).not.toBeInTheDocument();
   });
@@ -85,6 +91,7 @@ describe("Подсказки пустого поля", () => {
   it("показывает ошибку и повторяет запрос по кнопке", async () => {
     vi.mocked(post).mockRejectedValueOnce(new ApiError(503, "llm_not_configured", "ИИ недоступен"));
     fireEvent.focus(setup().input);
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("ИИ недоступен");
     fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
     await waitFor(() => expect(screen.getByText("Работа с книгами")).toBeInTheDocument());

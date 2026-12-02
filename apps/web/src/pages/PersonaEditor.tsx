@@ -232,9 +232,16 @@ function PersonaEditor({ id }: { id: string }) {
 
   const save = useMutation({
     mutationFn: () => put<VersionDetail>(`/personas/${id}/versions/${v!.id}`, { passport: local, expected_revision: currentEdit?.revision ?? v!.revision }),
-    onSuccess: (data) => {
+    onMutate: () => currentEdit,
+    onSuccess: (data, _variables, submitted) => {
       qc.setQueryData(["persona-version", data.id], data);
-      setEdit(null);
+      setEdit((current) => {
+        if (!current || current.versionId !== data.id) return current;
+        if (submitted && JSON.stringify(current.passport) !== JSON.stringify(submitted.passport)) {
+          return { ...current, revision: data.revision };
+        }
+        return null;
+      });
       setSaveError(null);
       setSavedAt(data.updated_at);
       qc.invalidateQueries({ queryKey: ["persona", id] });
@@ -436,7 +443,7 @@ function PersonaEditor({ id }: { id: string }) {
                   setVersionId(e.target.value);
                 }}
                 aria-label="Версия"
-                disabled={fieldApplying}
+                disabled={fieldApplying || save.isPending}
               >
                 {p.versions.map((x) => (
                   <option key={x.id} value={x.id}>
@@ -463,7 +470,7 @@ function PersonaEditor({ id }: { id: string }) {
             </button>
           )}
           {p.capabilities.can_create_version && (
-            <button className="btn-secondary" onClick={() => newVersion.mutate()} disabled={newVersion.isPending}>
+            <button className="btn-secondary" onClick={() => newVersion.mutate()} disabled={newVersion.isPending || dirty || save.isPending}>
               <GitBranchPlus className="h-4 w-4" /> Новая версия
             </button>
           )}

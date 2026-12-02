@@ -30,10 +30,6 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
   const qc = useQueryClient();
   const [applyError, setApplyError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setReady(true), 350);
-    return () => window.clearTimeout(timer);
-  }, []);
   const q = useQuery({
     queryKey: ["field-suggestions", a.personaId, a.versionId, a.revision, path, a.passport],
     queryFn: () => post<SuggestionsOut>(`/personas/${a.personaId}/field-suggestions`, {
@@ -62,7 +58,9 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
     <section className="mt-4 space-y-3 rounded-lg border border-line-strong bg-surface p-4" aria-label={`Варианты ИИ: ${label}`}>
       <p className="text-sm font-semibold text-fg">Варианты по легенде и паспорту</p>
       {!a.configured && <p className="text-sm text-muted">ИИ не подключён. Поле можно заполнить вручную.</p>}
-      {a.configured && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
+      {a.configured && !ready && <button type="button" className="btn-secondary btn-sm" disabled={a.busy} onClick={() => setReady(true)}>Предложить варианты</button>}
+      {a.configured && !ready && <p className="text-xs text-muted">Запрос к ИИ может быть платным.</p>}
+      {a.configured && ready && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
       {q.isError && (
         <div role="alert" className="text-sm text-danger">
           {(q.error as ApiError).message}

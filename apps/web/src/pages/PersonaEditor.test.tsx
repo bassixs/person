@@ -191,3 +191,21 @@ it("сохраняет несохранённый ввод при обновле
   expect(input).toHaveValue("Правка в черновике");
   expect(writes()).toHaveLength(0);
 });
+it("сохраняет поздний ввод при завершении отправленной редакции", async () => {
+  let finish: ((response: Response) => void) | undefined;
+  setup([]);
+  const original = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((url, options) => {
+    if (options?.method === "PUT") return new Promise<Response>((resolve) => { finish = resolve; });
+    return original(url, options);
+  });
+  const field = await screen.findByLabelText("Развёрнутое описание раздела");
+  fireEvent.change(field, { target: { value: "Сохранённый текст" } });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(finish).toBeDefined());
+  fireEvent.change(field, { target: { value: "Более поздняя правка" } });
+  expect(screen.getByRole("combobox", { name: "Версия" })).toBeDisabled();
+  await act(async () => { finish?.(json({ ...version, passport: { ...version.passport, sections: { ...version.passport.sections, legend: { ...version.passport.sections.legend, narrative: "Сохранённый текст" } } }, updated_at: "2026-01-01T00:00:00Z" })); });
+  expect(field).toHaveValue("Более поздняя правка");
+  expect(screen.getByText("Есть несохранённые правки")).toBeVisible();
+});

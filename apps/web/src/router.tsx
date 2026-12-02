@@ -1,6 +1,6 @@
 import { Navigate, Outlet, createBrowserRouter, useLocation } from "react-router-dom";
 import { AppLayout } from "./components/Layout";
-import { Spinner } from "./components/ui";
+import { ErrorState, Spinner } from "./components/ui";
 import { useAuth } from "./lib/auth";
 import { ContextPage } from "./pages/Context";
 import { LabPage } from "./pages/Lab";
@@ -13,7 +13,7 @@ import { SettingsPage } from "./pages/Settings";
 import { TasksPage } from "./pages/Tasks";
 
 function RequireAuth() {
-  const { me, loading } = useAuth();
+  const { me, loading, error, retry } = useAuth();
   const loc = useLocation();
   if (loading)
     return (
@@ -21,6 +21,7 @@ function RequireAuth() {
         <Spinner />
       </div>
     );
+  if (error) return <div className="shell pt-8"><ErrorState title="Не удалось проверить вход" error={new Error("Сервис временно недоступен. Повторите попытку.")} onRetry={retry} /></div>;
   if (!me) return <Navigate to="/login" replace state={{ from: loc.pathname + loc.search }} />;
   return <Outlet />;
 }
