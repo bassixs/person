@@ -7,6 +7,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from app import jobs
 from app.ai.skill_registry import BUILTIN
@@ -14,6 +15,7 @@ from app.db import get_engine
 from scripts import queue_ready
 from tests import test_e040_analytics as analytics
 from tests.test_e040_analytics import instrument, start, status
+from tests.test_skills_api import URL, _material, _start
 from tests.test_understanding import _setup
 
 runtime = analytics.runtime
@@ -121,3 +123,61 @@ def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
         assert card["card"]["known_facts"][0]["refs"][0]["quote_found"] is True
     finally:
         command.upgrade(config, "head")
+
+
+@pytest.mark.usefixtures("runtime")
+def test_r4_upgrade_preserves_populated_r3_registry_runs_and_payment(client_for, monkeypatch):
+    api_dir = Path(__file__).resolve().parents[1]
+    config = Config(str(api_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(api_dir / "alembic"))
+    api = client_for("migration-r4-editor@example.invalid", ["editor"])
+    _, operation, path = _start(
+        api, f"{URL}/runs", {"title": "Сохранённая карточка Р3", "material_ids": [_material(api)]}
+    )
+    sends, _ = instrument(monkeypatch, "understanding", operation)
+    jobs.execute_job(operation)
+    assert len(sends) == 1
+    original = status(api, path)
+    assert original["status"] == "done" and original["confirmed_cost_rub"] == "0.250000000000"
+
+    def r3_rows():
+        with get_engine().connect() as db:
+            return [
+                db.execute(
+                    text(
+                        f"SELECT to_jsonb(t) - 'profile_input' - 'profile_review' "
+                        f"FROM {table} AS t WHERE slug = 'topic-researcher' ORDER BY 1"
+                    )
+                )
+                .scalars()
+                .all()
+                for table in ("ai_skill_configs", "ai_skill_versions", "ai_skill_runs")
+            ]
+
+    previous = _snapshot(), r3_rows()
+    command.downgrade(config, "0011")
+    try:
+        assert previous == (_snapshot(), r3_rows())
+        with pytest.raises(RuntimeError, match="expected 0012, found 0011"):
+            queue_ready.gate("open", None)
+        command.upgrade(config, "0012")
+        assert previous == (_snapshot(), r3_rows())
+        assert status(api, path) == original
+        config_slug = "/api/v1/skills/persona-profile"
+        response = api.put(
+            f"{config_slug}/draft",
+            json={"expected_revision": 0, "definition": {"instruction": "Сохранить историю Р4"}},
+        )
+        assert response.status_code == 200
+        with pytest.raises(
+            DBAPIError, match="Cannot remove persona-profile skill with recorded activity"
+        ):
+            command.downgrade(config, "0011")
+        assert status(api, path) == original
+        assert status(api, config_slug)["draft"]["revision"] == 1
+    finally:
+        command.upgrade(config, "head")
+        with get_engine().begin() as db:
+            db.execute(
+                text("UPDATE ai_skill_configs SET draft = NULL WHERE slug = 'persona-profile'")
+            )

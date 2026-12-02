@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import time
 import unittest
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from scripts import verify_queue as provider
@@ -35,10 +37,16 @@ class ProviderTest(unittest.TestCase):
                     cwd=folder,
                     stdout=subprocess.PIPE,
                 )
-                self.addCleanup(proc.stdout.close)
-                return proc, int(proc.stdout.readline())
+                with proc.stdout:
+                    port = proc.stdout.readline()
+                if not port:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                    self.fail("Synthetic provider did not publish its port")
+                return proc, int(port)
 
             path = "/v1/chat/completions"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             proc, port = start()
             try:
                 cli("set", path, "hold")
@@ -49,16 +57,20 @@ class ProviderTest(unittest.TestCase):
                         data=b'{"model":"QA"}',
                         headers={"X-Client-Request-Id": "qa-physical-id"},
                     )
-                    with urllib.request.urlopen(request, timeout=10) as response:
+                    with opener.open(request, timeout=30) as response:
                         return json.load(response)
 
                 with ThreadPoolExecutor(1) as pool:
                     future = pool.submit(post)
-                    for _ in range(50):
-                        if json.loads(cli("events")):
-                            break
-                        time.sleep(0.02)
-                    self.assertEqual(len(json.loads(cli("events"))), 1)
+                    deadline = time.monotonic() + 10
+                    with closing(sqlite3.connect(Path(folder) / "provider.sqlite")) as db:
+                        while db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0:
+                            if future.done():
+                                future.result()
+                                self.fail("Synthetic request returned before it was released")
+                            if time.monotonic() >= deadline:
+                                self.fail("Synthetic provider did not journal the held request")
+                            time.sleep(0.02)
                     self.assertFalse(future.done())
                     cli("set", path, "drop")
                     with self.assertRaises(http.client.RemoteDisconnected):

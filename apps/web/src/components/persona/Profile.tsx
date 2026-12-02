@@ -86,7 +86,7 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
   });
   const refresh = async () => {
     setReviewUncertain(true);
-    try { await Promise.all([detail.refetch({ throwOnError: true }), history.refetch({ throwOnError: true }), refreshVersion()]); setReviewUncertain(false); setNotice(""); }
+    try { await Promise.all([id ? detail.refetch({ throwOnError: true }) : undefined, history.refetch({ throwOnError: true }), refreshVersion()]); setReviewUncertain(false); setNotice(""); }
     catch { setNotice("Не удалось обновить данные. Попробуйте ещё раз."); }
   };
   const canEdit = persona.capabilities.can_edit && version?.state === "draft";

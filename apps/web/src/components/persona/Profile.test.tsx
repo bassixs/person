@@ -74,3 +74,13 @@ it("не сравнивает результат с данными другой 
   expect(screen.getAllByText("Сохранено: выберите версию запуска").length).toBeGreaterThan(0);
   fireEvent.click(screen.getByLabelText("Принять раздел Легенда и биография")); expect(screen.getByText("Принять выбранные разделы")).toBeDisabled();
 });
+
+
+it("обновляет пустую историю без запроса несуществующего запуска", async () => {
+  vi.mocked(get).mockImplementation(async (path) => path.endsWith("/profile-runs") ? [] : version);
+  setup();
+  await screen.findByText("Предложений пока нет");
+  fireEvent.click(screen.getByText("Обновить данные"));
+  await waitFor(() => expect(get).toHaveBeenCalledWith("/personas/persona-1/versions/version-1"));
+  expect(get).not.toHaveBeenCalledWith("/personas/persona-1/profile-runs/undefined");
+});
