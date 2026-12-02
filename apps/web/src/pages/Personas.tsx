@@ -6,7 +6,7 @@ import { Archive, ArchiveRestore, LayoutGrid, List, Plus, Search, Sparkles, User
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ApiError, get, post } from "../api/client";
-import type { IntegrationStatus, Page, PersonaDetail, PersonaListItem, PersonaStatus } from "../api/types";
+import type { Page, PersonaDetail, PersonaListItem, PersonaStatus } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { PersonaGameCard } from "../components/PersonaGameCard";
 import { EmptyState, ErrorState, Field, Modal, PageHeader, PersonaAvatar, Spinner, StatusBadge } from "../components/ui";
@@ -93,15 +93,13 @@ function CreateDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
   const [name, setName] = useState("");
   const [ctx, setCtx] = useState("");
   const [legend, setLegend] = useState("");
-  const integ = useQuery({ queryKey: ["integrations"], queryFn: () => get<IntegrationStatus[]>("/integrations/status") });
-  const llm = integ.data?.find((i) => i.name === "llm");
   const m = useMutation({
     mutationFn: () =>
       post<PersonaDetail>("/personas", {
         display_name: name,
         short_context: ctx,
         mode,
-        legend_text: mode === "legend" ? legend : undefined,
+        legend_text: mode !== "manual" ? legend : undefined,
       }),
     onSuccess: (p) => {
       qc.invalidateQueries({ queryKey: ["personas"] });
@@ -120,8 +118,8 @@ function CreateDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
     {
       key: "ai_draft" as const,
       title: "ИИ-черновик",
-      text: llm?.status === "configured" ? "Предложения ИИ появятся в итерации 2." : "LLM не подключён — недоступно.",
-      disabled: true,
+      text: "Сначала сохраните описание, затем отдельно запустите подготовку профиля.",
+      disabled: false,
     },
   ];
   return (
@@ -155,7 +153,7 @@ function CreateDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
         <Field label="Краткий контекст" hint="Строка для каталога. Можно изменить позже." htmlFor="pc">
           <input id="pc" className="input" value={ctx} onChange={(e) => setCtx(e.target.value)} maxLength={2000} />
         </Field>
-        {mode === "legend" && (
+        {mode !== "manual" && (
           <Field label="Исходная легенда" hint="Будет сохранена как неизменяемый материал. Неизвестное не домысливается." htmlFor="pl">
             <textarea id="pl" className="input min-h-[120px]" value={legend} onChange={(e) => setLegend(e.target.value)} required />
           </Field>
@@ -169,7 +167,7 @@ function CreateDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
           <button type="button" className="btn-ghost" onClick={() => onOpenChange(false)}>
             Отмена
           </button>
-          <button type="submit" className="btn-primary" disabled={!name.trim() || m.isPending || (mode === "legend" && !legend.trim())}>
+          <button type="submit" className="btn-primary" disabled={!name.trim() || m.isPending || (mode !== "manual" && !legend.trim())}>
             {m.isPending ? "Создание…" : "Создать черновик"}
           </button>
         </div>

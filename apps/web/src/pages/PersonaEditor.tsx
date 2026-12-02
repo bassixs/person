@@ -37,6 +37,7 @@ import type {
 } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { FieldEditor } from "../components/passport/FieldEditor";
+import { ProfileTab } from "../components/persona/Profile";
 import { InterviewTab, ProposalsTab } from "../components/persona/AiWork";
 import { LabStatusBlock, LabTab, useLab } from "../components/persona/Lab";
 import { FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
@@ -44,9 +45,10 @@ import { Modal, PersonaAvatar, StatusBadge } from "../components/ui";
 import { sectionStats } from "../lib/passport";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
 
-type Tab = "passport" | "interview" | "proposals" | "tests" | "versions";
+type Tab = "profile" | "passport" | "interview" | "proposals" | "tests" | "versions";
 const TABS: { key: Tab; label: string }[] = [
   { key: "passport", label: "Паспорт" },
+  { key: "profile", label: "Черновик ИИ" },
   { key: "interview", label: "Интервью" },
   { key: "proposals", label: "Предложения" },
   { key: "tests", label: "Тесты" },
@@ -647,6 +649,7 @@ function PersonaEditor({ id }: { id: string }) {
         </div>
       )}
 
+      {readAll && tab === "profile" && <ProfileTab persona={p} schema={sch} version={v} dirty={dirty} busy={fieldApplying || save.isPending} setBusy={setFieldApplying} />}
       {readAll && tab === "interview" && <InterviewTab persona={p} sch={sch} onProposals={() => setTab("proposals")} />}
       {readAll && tab === "proposals" && (
         <>
