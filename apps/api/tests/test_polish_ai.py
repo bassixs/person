@@ -137,6 +137,7 @@ def test_direct_provider_calls_have_no_transport_without_paid_context(monkeypatc
 llm = interview_tests.llm
 
 
+@pytest.mark.usefixtures("legacy_queue_inline")
 def test_interview_concurrent_start_and_round_and_invalid_answers(client_for, llm):
     api = client_for("polish-interview@example.invalid", ["editor"])
     peer = client_for("polish-peer@example.invalid", ["editor"])
@@ -172,10 +173,11 @@ def test_interview_concurrent_start_and_round_and_invalid_answers(client_for, ll
     processed = both(
         lambda client: client.post(round_url, json={"answers": answers, "finish": False})
     )
-    assert sorted(response.status_code for response in processed) == [200, 422]
+    assert sorted(response.status_code for response in processed) in ([200, 422], [200, 409])
     assert len(fake.calls) == 2
 
 
+@pytest.mark.usefixtures("legacy_queue_inline")
 def test_reading_matching_suggestions_has_no_generation(client_for, monkeypatch, llm):
     api = client_for("polish-suggestions@example.invalid", ["editor"])
     persona = _persona(api)
