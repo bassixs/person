@@ -24,6 +24,7 @@ from app.ai.paid_steps import (
     PaidStepStopped,
     background_execution,
     complete_background,
+    current_paid_step,
     fence_background,
     paid_unit,
 )
@@ -147,6 +148,7 @@ class ChunkHit:
     text: str
     page: int | None
     similarity: float
+    position: int = 0
 
 
 def semantic_chunks(
@@ -163,7 +165,13 @@ def semantic_chunks(
         bindparam("qv", qv, type_=Vector(VECTOR_DIM))
     )
     stmt = (
-        select(KnowledgeChunk, dist.label("dist"))
+        select(
+            KnowledgeChunk.item_id,
+            KnowledgeChunk.text,
+            KnowledgeChunk.page,
+            KnowledgeChunk.position,
+            dist.label("dist"),
+        )
         .join(KnowledgeItem, KnowledgeItem.id == KnowledgeChunk.item_id)
         .where(
             KnowledgeItem.archived_at.is_(None),
@@ -183,8 +191,10 @@ def semantic_chunks(
     if item_ids is not None:
         stmt = stmt.where(KnowledgeItem.id.in_(item_ids))
     return [
-        ChunkHit(item_id=c.item_id, text=c.text, page=c.page, similarity=1 - float(d))
-        for c, d in db.execute(stmt).all()
+        ChunkHit(
+            item_id=item_id, text=text, page=page, similarity=1 - float(distance), position=pos
+        )
+        for item_id, text, page, pos, distance in db.execute(stmt)
     ]
 
 
@@ -228,8 +238,15 @@ def hybrid_search(
                     break  # дальше только менее похожие
                 if ch.item_id not in sem:  # лучший кусок материала
                     sem[ch.item_id] = ch
-        except (ApiError, httpx.HTTPError) as e:
-            log.warning("Смысловой поиск недоступен: %s", e)
+        except (ApiError, httpx.HTTPError, PaidStepStopped) as e:
+            if (
+                current_paid_step() is not None
+                and isinstance(e, PaidStepStopped)
+                and e.reason_code != "invalid_result"
+            ):
+                raise
+            log.warning("Смысловой поиск недоступен: %s", type(e).__name__)
+            sem.clear()
             use_sem = False
     scores: dict[UUID, float] = {}
     for rank, th0 in enumerate(text_hits):
@@ -237,12 +254,24 @@ def hybrid_search(
     for rank, iid in enumerate(sem):
         scores[iid] = scores.get(iid, 0) + 1 / (RRF_K + rank + 1)
     by_text = {h.item.id: h for h in text_hits}
-    items = {
-        i.id: i
-        for i in db.scalars(select(KnowledgeItem).where(KnowledgeItem.id.in_(list(scores)))).all()
-    }
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])[:limit]
+    items = {item_id: hit.item for item_id, hit in by_text.items()}
+    missing = [item_id for item_id, _ in ranked if item_id not in items]
+    if missing:
+        items.update(
+            {
+                i.id: i
+                for i in db.scalars(
+                    select(KnowledgeItem).where(
+                        KnowledgeItem.id.in_(missing), KnowledgeItem.archived_at.is_(None)
+                    )
+                )
+            }
+        )
     out: list[HybridHit] = []
-    for iid, score in sorted(scores.items(), key=lambda kv: -kv[1])[:limit]:
+    for iid, score in ranked:
+        if iid not in items:
+            continue
         th, sh = by_text.get(iid), sem.get(iid)
         match = "both" if th and sh else ("text" if th else "semantic")
         excerpt = th.excerpt if th and th.excerpt else (_snippet(sh.text) if sh else "")
@@ -286,27 +315,19 @@ def select_context(
     chosen: dict[UUID, list[tuple[int, str]]] = {}
     used = 0
     # Сначала — материалы без индекса целиком (обрезанные бюджетом позже), затем лучшие куски.
-    first = {
-        c.item_id: c
-        for c in db.scalars(
-            select(KnowledgeChunk).where(
-                KnowledgeChunk.item_id.in_([i.id for i in indexed]), KnowledgeChunk.position == 0
-            )
-        ).all()
-    }
-    for iid, c in first.items():
-        chosen.setdefault(iid, []).append((0, c.text))
-        used += len(c.text)
-    pos = {
-        (c.item_id, c.text): c.position
-        for c in db.scalars(
-            select(KnowledgeChunk).where(KnowledgeChunk.item_id.in_([h.item_id for h in hits]))
-        ).all()
-    }
+    for item_id, text in db.execute(
+        select(KnowledgeChunk.item_id, KnowledgeChunk.text).where(
+            KnowledgeChunk.item_id.in_([i.id for i in indexed]),
+            KnowledgeChunk.position == 0,
+            KnowledgeChunk.model == embeddings.model_name(),
+        )
+    ):
+        chosen.setdefault(item_id, []).append((0, text))
+        used += len(text)
     for h in hits:
         if used >= budget:
             break
-        p = pos.get((h.item_id, h.text), 999)
+        p = h.position
         if any(x[0] == p for x in chosen.get(h.item_id, [])):
             continue
         chosen.setdefault(h.item_id, []).append((p, h.text))

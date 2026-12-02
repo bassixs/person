@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -19,7 +20,7 @@ from app.passport import FIELD_TYPES, schema_document
 
 SLUG = registry.PROFILE_SLUG
 ROLE = registry.PROFILE_ROLE
-RULES_VERSION = "1"
+RULES_VERSION = "2"
 SYSTEM = (
     "Собери черновик внутреннего аналитического профиля вымышленной персоны. "
     "Выдели сведения из легенды, осторожные гипотезы, пробелы, противоречия и вопросы. "
@@ -106,12 +107,63 @@ def validate_source(definition: registry.SkillDefinition, *, source_id: UUID, so
     )
 
 
+_CLAUSE_END = re.compile(r"[.!?;\n]+")
+_NEGATION = re.compile(r"\b(?:не|нет|ни|никогда|никто|ничего|без|отрица\w*|опроверг\w*)\b")
+_UNCERTAINTY = re.compile(
+    r"\b(?:якобы|возможно|вероятно|предполож\w*|предполага\w*|говорят|неизвестно|"
+    r"сомнева\w*|по слухам|по одной версии|по другой версии|по словам)\b"
+)
+
+_REFERENCE_NEGATION = re.compile(
+    r"^\s*(?:(?:но\s+)?это\s+(?:неверно|неправда|не\s+подтверждено|опровергнуто)|"
+    r"это\s+утверждение\s+опровергнуто)\b"
+)
+_REFERENCE_UNCERTAINTY = re.compile(
+    r"^\s*(?:это\s+(?:лишь\s+)?(?:слух|предположение|гипотеза)|"
+    r"эти\s+сведения\s+противоречивы)\b"
+)
+
+
+def _qualify_source(info: Evidence, clauses: list[str], source: str) -> Evidence:
+    values = info.value if isinstance(info.value, list) else [info.value or ""]
+    quote = info.quote
+    if not quote or quote not in source:
+        return Evidence(kind="unknown", value=None)
+
+    def matches(value: str, text: str) -> bool:
+        return bool(re.search(rf"(?<!\w){re.escape(value.casefold())}(?!\w)", text.casefold()))
+
+    if any(not value or not matches(value, quote) for value in values):
+        return Evidence(kind="unknown", value=None)
+
+    # Evaluate enclosing clauses, including other occurrences of the same claim.
+    # A shorter user-visible quotation must not hide a qualifier or negation.
+    related = [
+        index
+        for index, clause in enumerate(clauses)
+        if any(matches(value, clause) for value in values)
+    ]
+    followers = [clauses[index + 1] for index in related if index + 1 < len(clauses)]
+    if (
+        not related
+        or any(_NEGATION.search(clauses[index]) for index in related)
+        or any(_REFERENCE_NEGATION.search(clause) for clause in followers)
+    ):
+        return Evidence(kind="unknown", value=None)
+    if any(_UNCERTAINTY.search(clauses[index]) for index in related) or any(
+        _REFERENCE_UNCERTAINTY.search(clause) for clause in followers
+    ):
+        return Evidence(kind="hypothesis", value=info.value)
+    return info
+
+
 def _schema(
     requested: tuple[str, ...],
     source: str,
     limits: registry.OutputSchema,
 ) -> type[ModelProfile]:
     allowed = section_paths(tuple(FIELD_TYPES)) | LOCKED_PATHS
+    clauses = _CLAUSE_END.split(source.casefold())
 
     class CheckedProfile(ModelProfile):
         @model_validator(mode="after")
@@ -144,13 +196,7 @@ def _schema(
                     if info.value is not None and (kind == "tags") != isinstance(info.value, list):
                         raise ValueError("Тип значения не соответствует схеме паспорта")
                     if info.kind == "source":
-                        values = info.value if isinstance(info.value, list) else [info.value or ""]
-                        if (
-                            not info.quote
-                            or info.quote not in source
-                            or any(not value or value not in info.quote for value in values)
-                        ):
-                            result.fields[field] = Evidence(kind="unknown", value=None)
+                        result.fields[field] = _qualify_source(info, clauses, source)
             return self
 
     return CheckedProfile

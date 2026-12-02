@@ -7,11 +7,8 @@
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Callable, Sequence
 from functools import partial
-
-import httpx
 
 from app.ai.paid_steps import PaidRequest, PaidStepStopped, current_paid_step, execute_paid_step
 from app.config import get_settings
@@ -44,24 +41,37 @@ def dimensions() -> int:
 
 
 def _normalize(v: list[float]) -> list[float]:
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
+    scale = max(abs(x) for x in v)
+    if scale == 0:
+        raise PaidStepStopped("invalid_result")
+    scaled = [x / scale for x in v]
+    norm = math.hypot(*scaled)
+    return [x / norm for x in scaled]
+
+
+def _finite_number(value: object) -> bool:
+    try:
+        return type(value) in (float, int) and math.isfinite(value)  # type: ignore[arg-type]
+    except OverflowError:
+        return False
 
 
 def _paid_vectors(payload: dict, count: int, dimensions: int) -> list[list[float]]:
-    rows = payload["data"]
+    rows = payload.get("data")
     if not isinstance(rows, list) or len(rows) != count:
         raise PaidStepStopped("invalid_result")
     by_index = {}
     for row in rows:
-        index, vector = row["index"], row["embedding"]
+        if not isinstance(row, dict):
+            raise PaidStepStopped("invalid_result")
+        index, vector = row.get("index"), row.get("embedding")
         if (
             type(index) is not int
             or not 0 <= index < count
             or index in by_index
             or not isinstance(vector, list)
             or len(vector) != dimensions
-            or any(type(v) not in (float, int) or not math.isfinite(v) for v in vector)
+            or any(not _finite_number(v) for v in vector)
         ):
             raise PaidStepStopped("invalid_result")
         by_index[index] = _normalize(vector)
@@ -76,7 +86,8 @@ def embed(texts: Sequence[str]) -> list[list[float]]:
     if _override is not None:
         if context is not None:
             raise PaidStepStopped("operation_failed")
-        return [_normalize(v) for v in _override(texts)]
+        rows = [{"index": n, "embedding": v} for n, v in enumerate(_override(texts))]
+        return _paid_vectors({"data": rows}, len(texts), dimensions())
     s = get_settings()
     if not embeddings_configured():
         raise ApiError(503, "embeddings_not_configured", "Смысловой поиск не подключён")
@@ -106,30 +117,6 @@ def embed(texts: Sequence[str]) -> list[list[float]]:
             )
         return out
 
-    with httpx.Client(timeout=s.llm_timeout_seconds) as client:
-        for i in range(0, len(texts), BATCH):
-            chunk = [t[:8000] for t in texts[i : i + BATCH]]
-            for attempt in range(3):
-                r = client.post(
-                    f"{s.llm_base_url.rstrip('/')}/embeddings",
-                    headers={"Authorization": f"Bearer {s.llm_api_key.get_secret_value()}"},
-                    json={
-                        "model": s.embedding_model,
-                        "input": chunk,
-                        "dimensions": s.embedding_dimensions,
-                    },
-                )
-                if r.status_code == 200:
-                    break
-                if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise ApiError(
-                    502, "embeddings_failed", f"Провайдер эмбеддингов ответил {r.status_code}"
-                )
-            data = sorted(r.json()["data"], key=lambda d: d["index"])
-            vecs = [d["embedding"] for d in data]
-            if any(len(v) != s.embedding_dimensions for v in vecs):
-                raise ApiError(502, "embeddings_failed", "Размер вектора не совпадает с настройкой")
-            out += [_normalize(v) for v in vecs]
-    return out
+    raise ApiError(
+        503, "paid_execution_required", "Смысловой поиск требует допуска к платной операции"
+    )

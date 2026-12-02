@@ -31,6 +31,8 @@ def suggest(
     field_path: str,
     incoming: Passport,
     request: Request | None,
+    *,
+    generate: bool = True,
 ) -> tuple[list[ChangeProposal], str, str]:
     if field_path not in FIELD_PATHS or field_path in LOCKED_PATHS:
         raise ApiError(422, "field_locked", "Это поле заполняется вручную")
@@ -57,7 +59,7 @@ def suggest(
         .order_by(ChangeProposal.created_at)
     ).all()
     cached = [pr for pr in existing if pr.generator.get("context_hash") == context_hash]
-    if cached:
+    if cached or not generate:
         return cached[:3], "", context_hash
 
     legend = db.scalar(

@@ -13,14 +13,18 @@
 import ipaddress
 import socket
 import time
-from collections.abc import Callable
+import zlib
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass, field
+from threading import BoundedSemaphore, Thread
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
 import httpx
 
 MAX_REDIRECTS = 3
+_DNS_SLOTS = BoundedSemaphore(4)
 USER_AGENT = "LichnostiBot/1.0 (internal research; respects robots and access limits)"
 
 
@@ -100,32 +104,159 @@ def resolve_public(host: str, port: int) -> str:
     return resolve_public_all(host, port)[0]
 
 
+def _remaining(deadline: float, timeout: float | None = None) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise FetchFailed("Источник не ответил вовремя")
+    return left if timeout is None else min(left, timeout)
+
+
+def _resolve_with_deadline(host: str, port: int, deadline: float) -> list[str]:
+    if not _DNS_SLOTS.acquire(timeout=_remaining(deadline)):
+        raise FetchFailed("Источник не ответил вовремя")
+    result: Future[list[str]] = Future()
+
+    def resolve() -> None:
+        try:
+            result.set_result(resolve_public_all(host, port))
+        except Exception as exc:  # noqa: BLE001 — forward the resolver failure to the caller
+            result.set_exception(exc)
+        finally:
+            _DNS_SLOTS.release()
+
+    try:
+        Thread(target=resolve, daemon=True).start()
+    except RuntimeError:
+        _DNS_SLOTS.release()
+        raise
+    try:
+        return result.result(timeout=_remaining(deadline))
+    except TimeoutError:
+        raise FetchFailed("Источник не ответил вовремя") from None
+
+
+class _DeadlineStream(httpcore.NetworkStream):
+    def __init__(self, stream: httpcore.NetworkStream, deadline: float) -> None:
+        self.stream, self.deadline = stream, deadline
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self.stream.read(max_bytes, _remaining(self.deadline, timeout))
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self.stream.write(buffer, _remaining(self.deadline, timeout))
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):  # type: ignore[no-untyped-def]
+        return _DeadlineStream(
+            self.stream.start_tls(ssl_context, server_hostname, _remaining(self.deadline, timeout)),
+            self.deadline,
+        )
+
+    def get_extra_info(self, info: str):  # type: ignore[no-untyped-def]
+        return self.stream.get_extra_info(info)
+
+
 class _SafeBackend(httpcore.SyncBackend):
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):  # type: ignore[no-untyped-def]
         last: Exception | None = None
-        for ip in resolve_public_all(host, port):
+        for ip in _resolve_with_deadline(host, port, self.deadline):
             try:
-                return super().connect_tcp(ip, port, timeout, local_address, socket_options)
+                stream = super().connect_tcp(
+                    ip, port, _remaining(self.deadline, timeout), local_address, socket_options
+                )
+                return _DeadlineStream(stream, self.deadline)
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 last = e
         assert last is not None
         raise last
 
 
-def _client(timeout: float) -> httpx.Client:
-    transport = httpx.HTTPTransport(trust_env=False)
-    transport._pool = (
-        httpcore.ConnectionPool(  # подмена сетевого слоя: проверка адреса при соединении
-            ssl_context=httpx.create_ssl_context(), network_backend=_SafeBackend()
+class _ResponseStream(httpx.SyncByteStream):
+    def __init__(self, response: httpcore.Response) -> None:
+        self.response = response
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self.response.iter_stream()
+
+    def close(self) -> None:
+        self.response.close()
+
+
+class _Transport(httpx.BaseTransport):
+    def __init__(self, deadline: float) -> None:
+        self.pool = httpcore.ConnectionPool(
+            ssl_context=httpx.create_ssl_context(),
+            network_backend=_SafeBackend(deadline),
+            retries=0,
         )
-    )
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        response = self.pool.handle_request(
+            httpcore.Request(
+                method=request.method,
+                url=httpcore.URL(
+                    scheme=url.raw_scheme,
+                    host=url.raw_host,
+                    port=url.port,
+                    target=url.raw_path,
+                ),
+                headers=request.headers.raw,
+                content=request.stream,
+                extensions=request.extensions,
+            )
+        )
+        return httpx.Response(
+            response.status,
+            headers=response.headers,
+            extensions=response.extensions,
+            stream=_ResponseStream(response),
+        )
+
+    def close(self) -> None:
+        self.pool.close()
+
+
+def _client(deadline: float) -> httpx.Client:
     return httpx.Client(
-        transport=transport,
-        timeout=timeout,
+        transport=_Transport(deadline),
+        timeout=_remaining(deadline),
         follow_redirects=False,
         trust_env=False,
-        headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+        headers={"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "gzip, identity"},
     )
+
+
+def _read_body(response: httpx.Response, max_bytes: int, deadline: float) -> tuple[bytes, bool]:
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in ("identity", "gzip"):
+        raise FetchFailed("Источник вернул неподдерживаемое кодирование")
+    decoder = zlib.decompressobj(wbits=31) if encoding == "gzip" else None
+    wire_bytes = 0
+    body = bytearray()
+    for chunk in response.iter_raw():
+        _remaining(deadline)
+        wire_left = max_bytes - wire_bytes
+        incoming = chunk[:wire_left]
+        output_left = max_bytes - len(body)
+        try:
+            decoded = decoder.decompress(incoming, output_left + 1) if decoder else incoming
+        except zlib.error as exc:
+            raise FetchFailed("Источник вернул повреждённый сжатый ответ") from exc
+        body.extend(decoded[:output_left])
+        if len(chunk) > wire_left or len(decoded) > output_left:
+            return bytes(body), True
+        if decoder is not None and decoder.unused_data:
+            raise FetchFailed("После сжатого тела ответа получены лишние данные")
+        wire_bytes += len(chunk)
+    if decoder is not None and not decoder.eof:
+        raise FetchFailed("Источник не завершил сжатый ответ")
+    return bytes(body), False
 
 
 _override: Callable[[str, int], FetchResult] | None = None
@@ -141,13 +272,15 @@ def fetch(url: str, max_bytes: int = 10 * 1024 * 1024, timeout: float = 15.0) ->
     check_url(url)
     if _override is not None:
         return _override(url, max_bytes)
-    started = time.perf_counter()
+    started = time.monotonic()
+    deadline = started + timeout
     current = url.strip()
     redirects: list[str] = []
     try:
-        with _client(timeout) as client:
+        with _client(deadline) as client:
             for _ in range(MAX_REDIRECTS + 1):
                 check_url(current)
+                _remaining(deadline)
                 with client.stream("GET", current) as r:
                     if r.is_redirect and "location" in r.headers:
                         current = urljoin(current, r.headers["location"])
@@ -155,14 +288,7 @@ def fetch(url: str, max_bytes: int = 10 * 1024 * 1024, timeout: float = 15.0) ->
                         continue
                     if r.status_code >= 400:
                         raise FetchFailed(f"Источник ответил ошибкой {r.status_code}")
-                    buf = bytearray()
-                    truncated = False
-                    for chunk in r.iter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            truncated = True
-                            del buf[max_bytes:]
-                            break
+                    body, truncated = _read_body(r, max_bytes, deadline)
                     return FetchResult(
                         url=url,
                         final_url=current,
@@ -171,17 +297,17 @@ def fetch(url: str, max_bytes: int = 10 * 1024 * 1024, timeout: float = 15.0) ->
                         .split(";")[0]
                         .strip()
                         .lower(),
-                        body=bytes(buf),
+                        body=body,
                         truncated=truncated,
-                        duration_ms=int((time.perf_counter() - started) * 1000),
+                        duration_ms=int((time.monotonic() - started) * 1000),
                         redirects=redirects,
                     )
             raise FetchFailed("Слишком много переадресаций")
     except (FetchBlocked, FetchFailed):
         raise
-    except httpx.TimeoutException as e:
+    except (httpx.TimeoutException, httpcore.TimeoutException) as e:
         raise FetchFailed("Источник не ответил вовремя") from e
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, httpcore.NetworkError, httpcore.ProtocolError) as e:
         cause = e.__cause__ or e.__context__
         if isinstance(cause, FetchBlocked):
             raise cause from None
