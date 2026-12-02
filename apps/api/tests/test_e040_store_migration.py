@@ -133,6 +133,15 @@ def test_0013_stops_on_active_duplicate_without_rewriting_history():
             assert db.scalar(text("SELECT mode FROM queue_control WHERE id=1")) == "closed"
             assert db.scalar(text("SELECT to_regclass('uq_knowledge_items_active_sha')"))
             assert db.scalar(text("SELECT to_regclass('ix_ai_skill_runs_profile_history')"))
+            db.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = db.scalars(
+                text(
+                    "EXPLAIN SELECT id FROM ai_skill_runs "
+                    "WHERE slug = 'persona-profile' AND profile_input ->> 'persona_id' = 'fixture' "
+                    "ORDER BY created_at DESC, id DESC LIMIT 20"
+                )
+            ).all()
+            assert any("ix_ai_skill_runs_profile_history" in line for line in plan)
         alembic("downgrade", "0012")
         with engine.connect() as db:
             assert (

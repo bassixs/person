@@ -233,3 +233,42 @@ def test_apply_cannot_change_an_archived_topic(client_for, llm):
     )
     assert response.status_code == 409
     assert editor.get(version_url).json() == before
+
+
+def test_manual_save_and_transfer_share_the_same_revision_fence(client_for, llm):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    editor = client_for("editor@example.invalid", ["editor"])
+    reviewer = client_for("reviewer@example.invalid", ["editor"])
+    topic, _ = _setup(editor)
+    llm(CARD)
+    run = _run(editor, topic["id"])
+    path = f"/api/v1/topics/{topic['id']}"
+    draft = editor.get(path).json()["draft_version"]
+    version_url = f"{path}/versions/{draft['id']}"
+    baseline = editor.get(version_url).json()
+    manual = {**baseline["dossier"], "unknowns": ["Ручное уточнение"]}
+    ready = Barrier(2)
+
+    def transfer():
+        ready.wait(timeout=10)
+        return reviewer.post(
+            f"{path}/understanding/{run['id']}/apply",
+            json={"kind": "question", "index": 0, "expected_revision": draft["revision"]},
+        )
+
+    def save():
+        ready.wait(timeout=10)
+        return editor.put(
+            version_url, json={"dossier": manual, "expected_revision": draft["revision"]}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        apply_pending, save_pending = pool.submit(transfer), pool.submit(save)
+        applied, saved = apply_pending.result(), save_pending.result()
+    assert sorted([applied.status_code, saved.status_code]) == [200, 409]
+    latest = editor.get(version_url).json()
+    assert latest["revision"] == baseline["revision"] + 1
+    assert bool(latest["dossier"]["unknowns"]) == (saved.status_code == 200)
+    assert bool(latest["dossier"]["residents_questions"]) == (applied.status_code == 200)
