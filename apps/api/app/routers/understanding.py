@@ -47,6 +47,7 @@ class UnderstandingOverview(BaseModel):
 class ApplyIn(BaseModel):
     kind: Literal["fact", "unverified", "conflict", "question", "gap"]
     index: int = Field(ge=0, le=1000)
+    expected_revision: int | None = Field(default=None, ge=1, strict=True)
 
 
 def _out(db: DB, run: TopicUnderstandingRun, p: Principal) -> UnderstandingRunOut:
@@ -119,7 +120,16 @@ def apply(
     run = db.get(TopicUnderstandingRun, run_id)
     if run is None or run.topic_id != topic.id:
         raise not_found("Карточка понимания")
-    draft = svc.apply_item(db, p, topic, run, body.kind, body.index, request)
+    draft = svc.apply_item(
+        db,
+        p,
+        topic,
+        run,
+        body.kind,
+        body.index,
+        request,
+        expected_revision=body.expected_revision,
+    )
     db.commit()
     return {
         "version_id": str(draft.id),

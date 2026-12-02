@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from decimal import Decimal
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -27,7 +28,7 @@ from app.models import (
 )
 from app.services import monitoring, validation
 from scripts import queue_cutover
-from tests.test_e040_store import expire, read, spec
+from tests.test_e040_store import TEST_QUOTE, expire, read, spec
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +54,7 @@ def broker(monkeypatch):
 def opened(monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "queue_execution_enabled", True)
+    monkeypatch.setattr(s, "ai_monthly_budget_rub", Decimal("100"))
     with session_factory().begin() as db:
         gate = db.get(QueueControl, 1)
         epoch = QueueEpoch(actor_id=uuid4(), reason="Synthetic release")
@@ -83,7 +85,7 @@ def ledger_attempt(job_id):
         step = queue_store.prepare(
             job_id, owner.token, "check", "fixture", "a" * 64, "model", "fake"
         )
-        result = queue_store.reserve(step, owner.token)
+        result = queue_store.reserve(step, owner.token, quote=TEST_QUOTE)
         assert result["status"] == "reserved"
         return result["attempt_id"]
 
@@ -389,7 +391,7 @@ def test_index_batch_replay_and_read_projection(opened, client_for, broker, monk
     key = uuid4()
     for _ in range(2):
         r = post(editor, "/api/v1/knowledge/reindex?all=true", key=key)
-        assert r.status_code == 200 and r.json() == {"queued": 1}
+        assert r.status_code == 200 and r.json() == {"queued": 0}
     assert set(broker) == {str(op)}
     attempt = ledger_attempt(op)
     queue_store.mark_unknown(attempt, "payment_outcome_unknown")

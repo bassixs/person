@@ -39,6 +39,17 @@ def aggregates(db: Session) -> dict[str, Any]:
             BackgroundJob.state.in_(job_queue.DUE),
         )
     )
+    oldest_by_state = {
+        state: max(0, int((now - queued_at).total_seconds()))
+        for state, queued_at in db.execute(
+            select(BackgroundJob.state, func.min(BackgroundJob.queued_at))
+            .where(
+                BackgroundJob.state.in_((*job_queue.DUE, "held", "unknown")),
+                BackgroundJob.queued_at.is_not(None),
+            )
+            .group_by(BackgroundJob.state)
+        )
+    }
     stale = db.scalar(
         select(func.count())
         .select_from(BackgroundJob)
@@ -53,6 +64,7 @@ def aggregates(db: Session) -> dict[str, Any]:
         "counts": counts,
         "oldest_queued_seconds": max(0, int((now - oldest).total_seconds())) if oldest else None,
         "stale_running": stale or 0,
+        "oldest_operation_seconds_by_state": oldest_by_state,
         "maintenance_at": gate.maintenance_at if gate else None,
     }
 

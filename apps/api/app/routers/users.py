@@ -68,7 +68,12 @@ def update_user(
     user_id: UUID, body: UserUpdate, db: DB, p: CurrentUser, request: Request
 ) -> UserOut:
     p.require(Perm.USERS_MANAGE)
-    u = db.get(User, user_id)
+    u = db.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(of=User)
+        .execution_options(populate_existing=True)
+    )
     if u is None:
         raise not_found("Пользователь")
     changes: dict = {}
@@ -88,14 +93,13 @@ def update_user(
         changes["is_active"] = body.is_active
     if body.password is not None:
         u.password_hash = hash_password(body.password)
-        # Flush the password update to lock the user row before revoking sessions.
-        db.flush()
+        changes["password_reset"] = True
+    if body.password is not None or body.is_active is False:
         db.execute(
             update(UserSession)
             .where(UserSession.user_id == u.id, UserSession.revoked_at.is_(None))
             .values(revoked_at=datetime.now(UTC))
         )
-        changes["password_reset"] = True
     audit.record(
         db,
         actor_id=p.user.id,

@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import uuid
 
@@ -47,7 +48,8 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def request_id_mw(request: Request, call_next):
-        rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        supplied = request.headers.get("X-Request-ID", "")
+        rid = supplied if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", supplied) else uuid.uuid4().hex
         request.state.request_id = rid
         started = time.perf_counter()
         response = await call_next(request)

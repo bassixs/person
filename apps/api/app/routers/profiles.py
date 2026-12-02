@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from app import jobs
 from app.ai import persona_profile as profile
 from app.ai.skill_registry import RunSnapshot
 from app.deps import DB, CurrentUser
-from app.models import SkillRun
+from app.models import BackgroundJob, SkillRun
 from app.routers.skills import Body, IntentKey
 from app.schemas import OperationView
 from app.services import profiles, skills
@@ -54,10 +55,17 @@ class ProfileRunOut(Body):
     cost_uncertain: bool
 
 
-def _out(db: DB, run: SkillRun, p: CurrentUser) -> ProfileRunOut:
+def _out(
+    db: DB,
+    run: SkillRun,
+    p: CurrentUser,
+    *,
+    spend: tuple[Decimal, bool] | None = None,
+    operations: dict[UUID, BackgroundJob] | None = None,
+) -> ProfileRunOut:
     data = profiles.context(run)
     snapshot = RunSnapshot.model_validate(run.snapshot)
-    amount, uncertain = skills.run_spend(db, [run.id])[run.id]
+    amount, uncertain = spend if spend is not None else skills.run_spend(db, [run.id])[run.id]
     return ProfileRunOut.model_validate(
         {
             "id": run.id,
@@ -83,7 +91,7 @@ def _out(db: DB, run: SkillRun, p: CurrentUser) -> ProfileRunOut:
             "finished_at": run.finished_at,
             "confirmed_cost_rub": format(amount, "f"),
             "cost_uncertain": uncertain,
-            **jobs.project_run(run, p),
+            **jobs.project_run(run, p, operations=operations),
         }
     )
 
@@ -118,7 +126,11 @@ def history(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ProfileRunOut]:
-    return [_out(db, run, p) for run in profiles.history(db, p, persona_id, limit, offset)]
+    runs = profiles.history(db, p, persona_id, limit, offset)
+    ids = [run.id for run in runs]
+    spend = skills.run_spend(db, ids)
+    operations = jobs.latest_operations(db, skills.KIND, ids)
+    return [_out(db, run, p, spend=spend[run.id], operations=operations) for run in runs]
 
 
 @router.get("/{persona_id}/profile-runs/{run_id}", response_model=ProfileRunOut)

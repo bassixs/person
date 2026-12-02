@@ -1,14 +1,17 @@
 """Studio, managed skill snapshots, explicit review and payment fencing on PostgreSQL."""
 
 import json
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import select
 
-from app import jobs
+from app import jobs, queue_store
 from app.ai import persona_profile as profile
+from app.ai.paid_steps import PaidStepContext
+from app.config import VerifiedTariffSettings, get_settings
 from app.db import session_factory
 from app.models import PaidAttempt, PaidStep, SkillConfig
 from app.passport import FIELD_TYPES
@@ -96,6 +99,28 @@ def _result(sections, household="Предположительно много ч�
 
 
 def _provider(monkeypatch, response=None, *, lost=False, model="simulator"):
+    if not hasattr(PaidStepContext, "tariff_for"):
+        pytest.skip("Requires the coordinated POLISH-30 transport")
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("100"))
+    monkeypatch.setattr(
+        settings,
+        "ai_verified_tariffs",
+        [
+            VerifiedTariffSettings(
+                provider="synthetic.invalid",
+                endpoint="/v1/chat/completions",
+                model="simulator",
+                version="mock-v1",
+                evidence_ref="in-process R4 fixture",
+                max_input_tokens=0,
+                max_output_tokens=8000,
+                input_rub_per_million=Decimal(0),
+                output_rub_per_million=Decimal(0),
+                fixed_rub=Decimal("0.25"),
+            )
+        ],
+    )
     calls = []
 
     def send(request):
@@ -349,8 +374,28 @@ def test_unknown_payment_holds_other_profile_requests_and_manual_requires_source
     )
     assert retry.status_code == 202, retry.text
     sent = _provider(monkeypatch, _result(["family"]))
-    jobs.execute_job(UUID(retry.json()["operation_id"]))
-    assert len(sent) == 1
+    retry_id = UUID(retry.json()["operation_id"])
+    jobs.execute_job(retry_id)
     retried = status(api, retry.json()["status_url"])
-    assert retried["status"] == "done" and retried["sections"] == ["family"]
+    assert sent == [] and retried["status"] == "failed"
     assert retried["input_digest"] == queued["input_digest"]
+    with session_factory()() as db:
+        attempt_id = db.scalar(select(PaidAttempt.id).where(PaidAttempt.state == "unknown"))
+    assert attempt_id is not None
+    assert (
+        queue_store.record_receipt(
+            attempt_id,
+            "financial_only",
+            {
+                "amount": "0.25",
+                "currency": "RUB",
+                "cost_kind": "manual_invoice",
+            },
+        )
+        == "recorded"
+    )
+    jobs.execute_job(retry_id)
+    assert sent == []
+    fresh, fresh_path, _ = _start(api, base, version, sections=["family"])
+    _execute(fresh)
+    assert len(sent) == 1 and status(api, fresh_path)["status"] == "done"

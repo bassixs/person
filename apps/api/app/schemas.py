@@ -173,12 +173,19 @@ class PersonaDetail(PersonaListItem):
     ai_configured: bool = False
 
 
+class ProfileProvenance(BaseModel):
+    run_id: UUID
+    source_id: UUID
+    quote: str
+
+
 class VersionDetail(VersionSummary):
     persona_id: UUID
     schema_version: int
     passport: dict[str, Any]
     completeness: dict[str, Any]
     updated_by: UserRef | None
+    profile_provenance: dict[str, ProfileProvenance] | None = None
 
 
 class VersionUpdate(BaseModel):

@@ -180,3 +180,56 @@ def test_failed_run_and_immutability(client_for, llm):
                 text("UPDATE topic_understanding_runs SET card = '{}' WHERE id = :i"),
                 {"i": run["id"]},
             )
+
+
+def test_concurrent_apply_fences_revision_and_keeps_winner(client_for, llm):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first = client_for("first@example.invalid", ["editor"])
+    second = client_for("second@example.invalid", ["editor"])
+    topic, _ = _setup(first)
+    llm(CARD)
+    run = _run(first, topic["id"])
+    path = f"/api/v1/topics/{topic['id']}"
+    draft = first.get(path).json()["draft_version"]
+    url = f"{path}/understanding/{run['id']}/apply"
+    ready = Barrier(2)
+
+    def transfer(case):
+        client, kind = case
+        ready.wait(timeout=10)
+        return client.post(
+            url, json={"kind": kind, "index": 0, "expected_revision": draft["revision"]}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        question, gap = pool.map(transfer, [(first, "question"), (second, "gap")])
+    assert sorted([question.status_code, gap.status_code]) == [200, 409]
+    loser = gap if question.status_code == 200 else question
+    assert loser.json()["error"]["code"] == "revision_conflict"
+    current = first.get(f"{path}/versions/{draft['id']}").json()
+    assert current["revision"] == draft["revision"] + 1
+    assert bool(current["dossier"]["residents_questions"]) != bool(current["dossier"]["unknowns"])
+    # The old client can transfer the other item against the latest revision.
+    kind = "gap" if question.status_code == 200 else "question"
+    assert first.post(url, json={"kind": kind, "index": 0}).status_code == 200
+    current = first.get(f"{path}/versions/{draft['id']}").json()
+    assert current["dossier"]["residents_questions"] and current["dossier"]["unknowns"]
+
+
+def test_apply_cannot_change_an_archived_topic(client_for, llm):
+    editor = client_for("editor@example.invalid", ["editor"])
+    topic, _ = _setup(editor)
+    llm(CARD)
+    run = _run(editor, topic["id"])
+    path = f"/api/v1/topics/{topic['id']}"
+    draft = editor.get(path).json()["draft_version"]
+    assert editor.post(f"{path}/archive").status_code == 200
+    version_url = f"{path}/versions/{draft['id']}"
+    before = editor.get(version_url).json()
+    response = editor.post(
+        f"{path}/understanding/{run['id']}/apply", json={"kind": "question", "index": 0}
+    )
+    assert response.status_code == 409
+    assert editor.get(version_url).json() == before

@@ -25,8 +25,9 @@ from app.models import (
     PersonaVersion,
     SkillRun,
 )
-from app.passport import FIELD_TYPES, Passport, PassportField
+from app.passport import ALL_FIELD_PATHS, FIELD_TYPES, Passport, PassportField
 from app.rbac import Perm
+from app.schemas import ProfileProvenance
 from app.services import personas
 
 
@@ -100,24 +101,96 @@ def _path_digest(passport: Passport, path: str) -> str:
     return jobs.digest(value if isinstance(value, str) else value.model_dump(mode="json"))
 
 
+PROFILE_CHANGE_ACTIONS = ("persona.edit", "persona.proposal_accept", "persona.profile_apply")
+
+
+def _version_lineage(db: Session, version: PersonaVersion) -> list[str]:
+    versions = [str(version.id)]
+    parent = version.based_on_version_id
+    while parent is not None and str(parent) not in versions:
+        ancestor = db.get(PersonaVersion, parent)
+        if ancestor is None or ancestor.persona_id != version.persona_id:
+            break
+        versions.append(str(ancestor.id))
+        parent = ancestor.based_on_version_id
+    return versions
+
+
+def provenance_for(
+    db: Session, p: Principal, version: PersonaVersion, passport: Passport
+) -> dict[str, ProfileProvenance] | None:
+    if not p.has(Perm.PERSONA_READ_ALL):
+        return None
+    versions = _version_lineage(db, version)
+    by_version: dict[str, list[AuditEvent]] = {item: [] for item in versions}
+    for event in db.scalars(
+        select(AuditEvent)
+        .where(
+            AuditEvent.entity_type == "persona_version",
+            AuditEvent.entity_id.in_(versions),
+            AuditEvent.action.in_(PROFILE_CHANGE_ACTIONS),
+        )
+        .order_by(
+            AuditEvent.details["revision"].as_integer().desc().nulls_last(),
+            AuditEvent.occurred_at.desc(),
+            AuditEvent.id.desc(),
+        )
+    ):
+        if event.entity_id is not None:
+            by_version[event.entity_id].append(event)
+
+    # The latest change wins, even if a later manual edit restores the old value.
+    seen: set[str] = set()
+    candidates: dict[str, tuple[ProfileProvenance, str]] = {}
+    for events in by_version.values():
+        for event in events:
+            details = event.details
+            changed = details.get("changed", [])
+            if event.action == "persona.proposal_accept":
+                changed = [details.get("field_path")]
+            for path in changed:
+                if path in seen or path not in ALL_FIELD_PATHS:
+                    continue
+                seen.add(path)
+                evidence = details.get("provenance", {}).get(path)
+                if event.action != "persona.profile_apply" or not evidence:
+                    continue
+                if evidence.get("accepted_value_hash") != _path_digest(passport, path):
+                    continue
+                candidates[path] = (
+                    ProfileProvenance.model_validate(evidence),
+                    evidence["source_hash"],
+                )
+    if not candidates:
+        return None
+    source_hashes = {
+        source.id: profile.source_hash(source.content)
+        for source in db.scalars(
+            select(PersonaSourceMaterial).where(
+                PersonaSourceMaterial.persona_id == version.persona_id,
+                PersonaSourceMaterial.kind == "original_legend",
+                PersonaSourceMaterial.id.in_({dto.source_id for dto, _ in candidates.values()}),
+            )
+        )
+    }
+    return {
+        path: dto
+        for path, (dto, source_hash) in candidates.items()
+        if source_hashes.get(dto.source_id) == source_hash
+    } or None
+
+
 def _protected(
     db: Session, version: PersonaVersion, passport: Passport, paths: set[str]
 ) -> set[str]:
-    versions = {str(version.id)}
-    parent = version.based_on_version_id
-    while parent is not None and str(parent) not in versions:
-        versions.add(str(parent))
-        ancestor = db.get(PersonaVersion, parent)
-        parent = ancestor.based_on_version_id if ancestor else None
+    versions = _version_lineage(db, version)
     changed_manually: set[str] = set()
     profile_paths: set[str] = set()
     for action, details in db.execute(
         select(AuditEvent.action, AuditEvent.details).where(
             AuditEvent.entity_type == "persona_version",
             AuditEvent.entity_id.in_(versions),
-            AuditEvent.action.in_(
-                ("persona.edit", "persona.proposal_accept", "persona.profile_apply")
-            ),
+            AuditEvent.action.in_(PROFILE_CHANGE_ACTIONS),
         )
     ):
         if action == "persona.edit":
@@ -385,6 +458,7 @@ def apply(
     paths = profile.section_paths(selected)
     protected = _protected(db, version, passport, paths) | set(data.protected_paths)
     applied, skipped = [], {}
+    provenance: dict[str, dict[str, str]] = {}
     for section in selected:
         for path, suggestion in _candidates(section, result.sections[section]).items():
             if path not in paths or path in protected:
@@ -422,6 +496,14 @@ def apply(
                 if existing == proposed:
                     continue
                 passport.sections[section].fields[field] = proposed
+                if suggestion.kind == "source" and suggestion.quote:
+                    provenance[path] = {
+                        "run_id": str(run_id),
+                        "source_id": str(data.source_id),
+                        "source_hash": data.source_hash,
+                        "quote": suggestion.quote,
+                        "accepted_value_hash": _path_digest(passport, path),
+                    }
             applied.append(path)
 
     personas.save_draft_content(
@@ -433,7 +515,7 @@ def apply(
         sorted(applied),
         request=request,
         audit_action="persona.profile_apply",
-        audit_details={"profile_run_id": str(run_id)},
+        audit_details={"profile_run_id": str(run_id), "provenance": provenance},
     )
     review = Review(
         revision=version.revision,

@@ -24,7 +24,7 @@ from urllib.parse import urljoin, urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import Request
-from sqlalchemy import Numeric, cast, func, select
+from sqlalchemy import Numeric, String, cast, func, select
 from sqlalchemy.orm import Session
 
 from app import audit, jobs
@@ -58,11 +58,11 @@ from app.models import (
     User,
     UserRole,
 )
-from app.queue_store import MONITOR_BUDGET_DENIED
+from app.queue_store import budget_terms, calendar_month
 from app.services import knowledge as ksvc
 from app.services import semantic
 from app.services import topics as tsvc
-from app.topic_dossier import Claim, ClaimSource, dossier_hash, effective_status
+from app.topic_dossier import Claim, ClaimSource, effective_status
 
 log = logging.getLogger("lichnosti.monitoring")
 
@@ -167,11 +167,12 @@ def update_settings(
 class BudgetUsage:
     confirmed_rub: Decimal
     uncertain: bool
+    reserved_rub: Decimal = Decimal(0)
 
     def block_reason(self, limit: float) -> str | None:
         if self.uncertain:
             return "Невозможно подтвердить доступный бюджет мониторинга: есть несверенный расход."
-        if self.confirmed_rub >= Decimal(str(limit)):
+        if self.confirmed_rub + self.reserved_rub >= Decimal(str(limit)):
             return (
                 f"Месячный бюджет мониторинга исчерпан: {self.confirmed_rub:.2f} из {limit:.2f} ₽"
             )
@@ -185,46 +186,49 @@ def budget_usage(
     now: datetime | None = None,
     own_reservation: UUID | None = None,
 ) -> BudgetUsage:
-    start = (
-        (now or queue.db_now(db))
-        .astimezone(UTC)
-        .replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    )
-    end = (start + timedelta(days=32)).replace(day=1)
-    accounted_runs = select(BackgroundJob.domain_id).where(
-        BackgroundJob.kind == "monitor",
-        BackgroundJob.scope_key == str(topic_id),
-        BackgroundJob.admission != "inventory",
-    )
-    legacy = db.scalar(
-        select(func.sum(cast(MonitorRun.cost_rub, Numeric))).where(
-            MonitorRun.topic_id == topic_id,
-            MonitorRun.created_at >= start,
-            MonitorRun.created_at < end,
-            MonitorRun.id.not_in(accounted_runs),
+    return budget_usages(db, [topic_id], now=now, own_reservation=own_reservation)[topic_id]
+
+
+def budget_usages(
+    db: Session,
+    topic_ids: list[UUID],
+    *,
+    now: datetime | None = None,
+    own_reservation: UUID | None = None,
+) -> dict[UUID, BudgetUsage]:
+    if not topic_ids:
+        return {}
+    now = now or queue.db_now(db)
+    start, end = calendar_month(now)
+    accounted = (
+        select(BackgroundJob.id)
+        .where(
+            BackgroundJob.kind == "monitor",
+            BackgroundJob.scope_key == cast(MonitorRun.topic_id, String),
+            BackgroundJob.domain_id == MonitorRun.id,
+            BackgroundJob.admission != "inventory",
         )
+        .exists()
     )
-    spent_at = func.coalesce(PaidAttempt.send_consumed_at, PaidAttempt.reserved_at)
-    period = (spent_at >= start) & (spent_at < end)
-    pending = PaidAttempt.state == "possibly_sent"
-    known_rub = PaidAttempt.amount.is_not(None) & (PaidAttempt.currency == "RUB")
-    # These two receipts prove the request did not reach a provider; the price stays NULL.
-    not_sent = (PaidAttempt.state == "confirmed_error") & (
-        (
-            PaidAttempt.send_consumed_at.is_(None)
-            & (PaidAttempt.evidence["error_code"].as_string() == MONITOR_BUDGET_DENIED)
+    legacy = {
+        topic_id: amount
+        for topic_id, amount in db.execute(
+            select(MonitorRun.topic_id, func.sum(cast(MonitorRun.cost_rub, Numeric)))
+            .where(
+                MonitorRun.topic_id.in_(topic_ids),
+                MonitorRun.created_at >= start,
+                MonitorRun.created_at < end,
+                ~accounted,
+            )
+            .group_by(MonitorRun.topic_id)
         )
-        | (
-            (PaidAttempt.evidence["error_code"].as_string() == "connection_not_established")
-            & PaidAttempt.evidence["safe_to_retry"].as_boolean().is_(True)
-        )
-    )
-    uncertain = pending | (
-        period & (PaidAttempt.reconcile_required | (~known_rub & ~func.coalesce(not_sent, False)))
-    )
+    }
+    period, pending, known, reserved, uncertain, hold = budget_terms(now)
     ledger = (
         select(
-            func.sum(PaidAttempt.amount).filter(period, known_rub),
+            BackgroundJob.scope_key,
+            func.sum(PaidAttempt.amount).filter(period, known, ~reserved),
+            func.sum(PaidAttempt.budget_upper_rub).filter(reserved),
             func.count().filter(uncertain),
         )
         .select_from(PaidAttempt)
@@ -232,15 +236,25 @@ def budget_usage(
         .join(BackgroundJob)
         .where(
             BackgroundJob.kind == "monitor",
-            BackgroundJob.scope_key == str(topic_id),
-            period | pending,
+            BackgroundJob.scope_key.in_([str(topic_id) for topic_id in topic_ids]),
+            period | pending | hold,
         )
+        .group_by(BackgroundJob.scope_key)
     )
     if own_reservation is not None:
         # Only the unconsumed candidate itself is exempt; prior steps of this run count.
         ledger = ledger.where(PaidAttempt.id != own_reservation)
-    paid, unresolved = db.execute(ledger).one()
-    return BudgetUsage((legacy or Decimal(0)) + (paid or Decimal(0)), unresolved > 0)
+    usages = {
+        topic_id: BudgetUsage(legacy.get(topic_id) or Decimal(0), False) for topic_id in topic_ids
+    }
+    for scope, paid, exposure, unresolved in db.execute(ledger):
+        topic_id = UUID(scope)
+        usages[topic_id] = BudgetUsage(
+            usages[topic_id].confirmed_rub + (paid or Decimal(0)),
+            unresolved > 0,
+            exposure or Decimal(0),
+        )
+    return usages
 
 
 def month_spend(db: Session, topic_id: UUID) -> float:
@@ -248,25 +262,28 @@ def month_spend(db: Session, topic_id: UUID) -> float:
     return float(budget_usage(db, topic_id).confirmed_rub)
 
 
-def paid_send_allowed(
+def paid_send_denial(
     db: Session,
     job: BackgroundJob,
     *,
     now: datetime | None = None,
     own_reservation: UUID | None = None,
-) -> bool:
+    upper: Decimal,
+) -> str | None:
     # The caller locks the topic/settings, run and scope before reading the budget.
     run = db.get(MonitorRun, job.domain_id)
     if run is None or str(run.topic_id) != job.scope_key:
-        return False
+        return "operation_changed"
     settings = db.get(TopicMonitorSettings, run.topic_id, populate_existing=True)
-    return (
-        settings is not None
-        and budget_usage(db, run.topic_id, now=now, own_reservation=own_reservation).block_reason(
-            settings.monthly_budget_rub
-        )
-        is None
-    )
+    if settings is None:
+        return "ai_budget_not_configured"
+    usage = budget_usage(db, run.topic_id, now=now, own_reservation=own_reservation)
+    if usage.uncertain:
+        return "ai_budget_uncertain"
+    limit = Decimal(str(settings.monthly_budget_rub))
+    if usage.confirmed_rub + usage.reserved_rub + upper > limit:
+        return "ai_budget_exhausted"
+    return None
 
 
 def web_search_state(st: TopicMonitorSettings) -> str:
@@ -598,23 +615,27 @@ def _collect_source(
     added = 0
     feed = _parse_feed(res.body) if res.body.lstrip()[:1] == b"<" else None
     if feed is not None:
-        # Старые записи в начале ленты не должны скрывать новые за лимитом.
+        # Lock candidate hashes in the same order across topics, then keep feed order.
+        candidates = []
         for rec in feed:
-            if len(new) >= limit:
-                break
             link = urljoin(res.final_url, rec["link"]) if rec["link"] else None
             if link and urlsplit(link).scheme.lower() not in ("http", "https"):
                 link = None
             text = "\n".join(x for x in (rec["title"], rec["text"]) if x)
-            data = text.encode("utf-8")
-            sha = hashlib.sha256(((link or "") + "\n").encode() + data).hexdigest()
+            sha = hashlib.sha256(((link or "") + "\n" + text).encode("utf-8")).hexdigest()
+            candidates.append((rec["title"], link, text, sha))
+        ksvc.lock_content(db, {sha for _, _, _, sha in candidates})
+        # Старые записи в начале ленты не должны скрывать новые за лимитом.
+        for title, link, text, sha in candidates:
+            if len(new) >= limit:
+                break
             ex = Extracted("txt", "text/plain", text[:200_000], "ok", "Запись ленты (RSS/Atom)")
             it, created = _new_item(
                 db,
                 run,
                 topic,
                 source,
-                title=rec["title"],
+                title=title,
                 ex=ex,
                 sha=sha,
                 url=link,
@@ -1145,8 +1166,7 @@ def decide(
             if topic.active_version_id is None:
                 raise ApiError(409, "no_version", "У темы нет версии для изменений")
             draft = tsvc.new_draft_from_active(db, p, topic, request)
-        db.scalar(select(TopicVersion.id).where(TopicVersion.id == draft.id).with_for_update())
-        db.refresh(draft)
+        tsvc.lock_draft(db, draft)
         final_text = (text or finding.text).strip()[:2000]
         if len(final_text) < 3:
             raise ApiError(422, "invalid_text", "Текст находки должен содержать хотя бы 3 символа")
@@ -1212,13 +1232,7 @@ def decide(
                 d = d.model_copy(
                     update={"residents_questions": [*d.residents_questions, final_text]}
                 )
-        draft.dossier = d.model_dump(mode="json")
-        draft.content_hash = dossier_hash(d)
-        draft.revision += 1
-        draft.updated_by_id = p.user.id
-        draft.updated_at = now
-        if topic.status == "under_review":
-            topic.status = tsvc._rest_status(db, topic)
+        tsvc.save_dossier(db, p, topic, draft, d, now=now)
         finding.status = "accepted"
         finding.applied_version_id = draft.id
         finding.decision_text = final_text if text else None
