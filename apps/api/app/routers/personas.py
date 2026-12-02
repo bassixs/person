@@ -195,12 +195,6 @@ def create_persona(body: PersonaCreate, db: DB, p: CurrentUser, request: Request
                 "LLM-провайдер не подключён: ИИ-черновик недоступен. "
                 "Создайте личность вручную или из легенды.",
             )
-        raise ApiError(
-            501,
-            "not_implemented",
-            "ИИ-черновик целиком пока не делается: создайте личность из легенды, "
-            "затем используйте интервью и «Предложить углубление».",
-        )
     persona = svc.create_persona(
         db,
         p,

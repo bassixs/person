@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app import audit, jobs
 from app import job_queue as queue
+from app.ai import persona_profile as profile
 from app.ai import skill_registry as registry
 from app.ai.client import llm_configured
 from app.ai.paid_steps import (
@@ -32,6 +33,7 @@ from app.models import (
     SkillVersion,
 )
 from app.rbac import Perm
+from app.services import profiles
 
 KIND = "skill_card"
 
@@ -43,7 +45,15 @@ def entry(slug: str) -> registry.CatalogEntry:
     raise not_found("Навык")
 
 
-def require_run_access(p: Principal) -> None:
+def require_material_skill(slug: str) -> None:
+    if entry(slug).input_kind != "materials":
+        raise ApiError(409, "persona_context_required", "Подготовка профиля запускается из студии")
+
+
+def require_run_access(p: Principal, slug: str) -> None:
+    if slug == profile.SLUG:
+        p.require(Perm.PERSONA_EDIT)
+        return
     p.require(Perm.TOPIC_EDIT)
     p.require(Perm.KNOWLEDGE_READ)
 
@@ -86,6 +96,18 @@ def update(
     expected_active: str = "",
 ) -> registry.RegistryState:
     p.require(Perm.TOPIC_EDIT if action == "draft_saved" else Perm.TOPIC_APPROVE)
+    if (
+        slug == profile.SLUG
+        and definition is not None
+        and (
+            definition.input_schema.min_materials != 1 or definition.output_schema.required_sections
+        )
+    ):
+        raise ApiError(
+            422,
+            "skill_input_invalid",
+            "Для профиля предусмотрена одна легенда и фиксированные разделы",
+        )
     row, before = state(db, slug, lock=True)
     try:
         if action == "draft_saved":
@@ -175,6 +197,21 @@ def _fingerprint(snapshot: registry.RunSnapshot, data: registry.PreviewInput) ->
     )
 
 
+def snapshot_for(db: Session, slug: str, expected_revision: int | None) -> registry.RunSnapshot:
+    model = model_for(entry(slug).model_role)
+    if not llm_configured() or not model or not model.strip() or len(model) > 128:
+        raise ApiError(503, "llm_not_configured", "Модель навыка не настроена")
+    _, current = state(db, slug)
+    if expected_revision is not None:
+        if current.draft is None or current.draft.revision != expected_revision:
+            raise ApiError(409, "skill_version_conflict", "Черновик уже изменён")
+        snapshot = registry.RunSnapshot.from_draft(current.draft, model)
+    else:
+        version = next(version for version in current.published if version.label == current.active)
+        snapshot = registry.RunSnapshot.from_version(version, model)
+    return snapshot
+
+
 def start(
     db: Session,
     p: Principal,
@@ -185,8 +222,8 @@ def start(
     *,
     expected_revision: int | None,
 ) -> SkillRun:
-    require_run_access(p)
-    catalog = entry(slug)
+    require_material_skill(slug)
+    require_run_access(p, slug)
     material_keys = [str(item) for item in material_ids]
     payload = {
         "title": title,
@@ -201,17 +238,7 @@ def start(
         if job is None or job.kind != KIND:
             raise ApiError(409, "idempotency_conflict", "Ключ связан с другой операцией")
         return visible_run(db, p, slug, job.domain_id)
-    model = model_for(catalog.model_role)
-    if not llm_configured() or not model or not model.strip() or len(model) > 128:
-        raise ApiError(503, "llm_not_configured", "Модель разбора материалов не настроена")
-    _, current = state(db, slug)
-    if expected_revision is not None:
-        if current.draft is None or current.draft.revision != expected_revision:
-            raise ApiError(409, "skill_version_conflict", "Черновик уже изменён")
-        snapshot = registry.RunSnapshot.from_draft(current.draft, model)
-    else:
-        version = next(version for version in current.published if version.label == current.active)
-        snapshot = registry.RunSnapshot.from_version(version, model)
+    snapshot = snapshot_for(db, slug, expected_revision)
     data = _load_data(db, title, material_ids, lock=True)
     try:
         snapshot.definition.input_schema.validate_input(data)
@@ -272,6 +299,7 @@ def start(
 def visible_run(db: Session, p: Principal, slug: str, run_id: UUID) -> SkillRun:
     p.require(Perm.TOPIC_READ_ALL)
     p.require(Perm.KNOWLEDGE_READ)
+    require_material_skill(slug)
     run = db.get(SkillRun, run_id)
     if run is None or run.slug != slug or run.started_by_id != p.user.id:
         raise not_found("Запуск навыка")
@@ -312,7 +340,7 @@ def run_spend(db: Session, run_ids: list[UUID]) -> dict[UUID, tuple[Decimal, boo
 def history(db: Session, p: Principal, slug: str, *, limit: int, offset: int) -> list[SkillRun]:
     p.require(Perm.TOPIC_READ_ALL)
     p.require(Perm.KNOWLEDGE_READ)
-    entry(slug)
+    require_material_skill(slug)
     return list(
         db.scalars(
             select(SkillRun)
@@ -344,7 +372,10 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
     if run is None or run.input_digest != expected or run.slug != job.inputs.get("slug"):
         return False
     try:
-        _checked_input(db, run)
+        if run.slug == profile.SLUG:
+            profiles.checked_input(db, run)
+        else:
+            _checked_input(db, run)
     except ApiError:
         return False
     return True
@@ -352,7 +383,9 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
 
 def lock_inputs(db: Session, job: BackgroundJob) -> None:
     run = db.get(SkillRun, job.domain_id)
-    if run is not None:
+    if run is not None and run.slug == profile.SLUG:
+        profiles.lock_inputs(db, run)
+    elif run is not None:
         db.execute(
             select(KnowledgeItem.id)
             .where(KnowledgeItem.id.in_([UUID(item) for item in run.material_ids]))
@@ -370,12 +403,27 @@ def execute(run_id: UUID) -> None:
         if run is None or run.status != "queued":
             return
         try:
-            snapshot, data = _checked_input(db, run)
+            if run.slug == profile.SLUG:
+                snapshot, profile_input, source = profiles.checked_input(db, run)
+                material_input = None
+            else:
+                snapshot, material_input = _checked_input(db, run)
         except ApiError:
             raise PaidStepStopped("input_changed") from None
         run.status = "running"
         db.commit()
-    result = registry.run_snapshot(snapshot, data, run_id=run_id)
+    result: profile.ProfileResult | registry.RunResult
+    if material_input is None:
+        result = profile.run(
+            snapshot,
+            run_id=run_id,
+            source_id=profile_input.source_id,
+            source=source,
+            sections=profile_input.sections,
+            editor_context=profile_input.editor_context,
+        )
+    else:
+        result = registry.run_snapshot(snapshot, material_input, run_id=run_id)
     with session_factory()() as db:
         fence_background(db, execution, run_id)
         run = db.get(SkillRun, run_id)
@@ -393,9 +441,9 @@ def execute(run_id: UUID) -> None:
             entity_type="skill_run",
             entity_id=run.id,
             details={
-                "version": result.version,
+                "version": snapshot.version,
                 "model": result.model,
-                "definition_digest": result.definition_digest,
+                "definition_digest": snapshot.definition.digest(),
             },
         )
         complete_background(db, execution)

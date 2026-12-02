@@ -1468,6 +1468,8 @@ class SkillRun(Base):
     title: Mapped[str] = mapped_column(String(500))
     material_ids: Mapped[list[str]] = mapped_column(JSONB)
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    profile_input: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    profile_review: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     input_digest: Mapped[str] = mapped_column(String(64))
     started_by_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")

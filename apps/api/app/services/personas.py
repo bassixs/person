@@ -65,16 +65,16 @@ def create_persona(
     initial_passport: Passport | None = None,
     request: Request | None = None,
 ) -> Persona:
-    if mode == "legend" and not (legend_text and legend_text.strip()):
+    if mode in ("legend", "ai_draft") and not (legend_text and legend_text.strip()):
         raise ApiError(422, "legend_required", "Для создания из легенды нужен текст легенды")
 
     passport = initial_passport or empty_passport()
     if initial_passport is None:
         passport.sections["legend"].fields["full_name"] = PassportField(
             value=display_name,
-            source_kind="original_legend" if mode == "legend" else "editor",
+            source_kind="original_legend" if mode in ("legend", "ai_draft") else "editor",
             certainty="defined",
-            editor_approved=mode != "legend",
+            editor_approved=mode == "manual",
         )
     persona = Persona(
         display_name=display_name.strip(),
@@ -155,6 +155,22 @@ def update_draft(
         )
     previous = Passport.model_validate(version.passport)
     merged, changed = merge_editor_update(previous, incoming)
+    return save_draft_content(db, p, persona, version, merged, changed, request=request)
+
+
+def save_draft_content(
+    db: Session,
+    p: Principal,
+    persona: Persona,
+    version: PersonaVersion,
+    merged: Passport,
+    changed: list[str],
+    *,
+    request: Request | None = None,
+    audit_action: str = "persona.edit",
+    audit_details: dict[str, object] | None = None,
+) -> PersonaVersion:
+    """Save a validated draft while the caller owns the persona and draft row locks."""
     if not changed:
         return version
     new_hash = content_hash(merged)
@@ -175,7 +191,7 @@ def update_draft(
     audit.record(
         db,
         actor_id=p.user.id,
-        action="persona.edit",
+        action=audit_action,
         entity_type="persona_version",
         entity_id=version.id,
         entity_version=version.label,
@@ -184,6 +200,7 @@ def update_draft(
             "content_hash": new_hash,
             "revision": version.revision,
             "proposals_stale": stale,
+            **(audit_details or {}),
         },
         request=request,
     )

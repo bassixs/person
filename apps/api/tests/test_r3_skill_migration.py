@@ -62,10 +62,10 @@ def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
     api_dir = Path(__file__).resolve().parents[1]
     config = Config(str(api_dir / "alembic.ini"))
     config.set_main_option("script_location", str(api_dir / "alembic"))
-    assert queue_ready.application_migration_head() == "0011"
+    head = queue_ready.application_migration_head()
     command.downgrade(config, "0010")
     try:
-        with pytest.raises(RuntimeError, match="expected 0011, found 0010"):
+        with pytest.raises(RuntimeError, match=f"expected {head}, found 0010"):
             queue_ready.gate("open", None)
 
         api = client_for("migration-editor@example.invalid", ["editor"])
@@ -96,6 +96,8 @@ def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
         gate_epoch = UUID(before["queue_control"][0]["epoch_id"])
 
         command.upgrade(config, "0011")
+        assert before == _snapshot()
+        command.upgrade(config, "head")
         command.check(config)
         assert before == _snapshot()
         assert queue_ready.gate("open", gate_epoch).mode == "open"

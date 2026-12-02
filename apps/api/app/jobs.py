@@ -633,10 +633,17 @@ def _retry_access(
     db: Session, p: Principal, job: BackgroundJob
 ) -> Persona | Topic | KnowledgeItem | SkillRun:
     if job.kind == "skill_card":
-        from app.services import skills
+        from app.ai.skill_registry import PROFILE_SLUG
+        from app.services import profiles, skills
 
-        skills.require_run_access(p)
-        return skills.visible_run(db, p, job.inputs["slug"], job.domain_id)
+        slug = job.inputs["slug"]
+        skills.require_run_access(p, slug)
+        if slug == PROFILE_SLUG:
+            run = profiles.visible_run(db, p, UUID(job.inputs["persona_id"]), job.domain_id)
+            if run.started_by_id != p.user.id:
+                raise not_found("Операция")
+            return run
+        return skills.visible_run(db, p, slug, job.domain_id)
     owner = _owner(db, job)
     if isinstance(owner, Persona):
         p.require(Perm.PERSONA_READ_ALL)
@@ -760,6 +767,8 @@ def _status_url(job: BackgroundJob) -> str:
         case "understanding":
             return f"/api/v1/topics/{data['topic_id']}/understanding/{rid}"
         case "skill_card":
+            if "persona_id" in data:
+                return f"/api/v1/personas/{data['persona_id']}/profile-runs/{rid}"
             return f"/api/v1/skills/{data['slug']}/runs/{rid}"
         case "monitor":
             return f"/api/v1/monitoring/runs/{rid}"
@@ -814,6 +823,7 @@ def _child_domain(db: Session, job: BackgroundJob, p: Principal) -> UUID:
             material_ids=old.material_ids,
             input_digest=old.input_digest,
             snapshot=old.snapshot,
+            profile_input=old.profile_input,
             **common,
         )
     else:
@@ -959,6 +969,8 @@ def _eligible_actor(db: Session, job: BackgroundJob) -> bool:
         return False
     permissions = permissions_for(actor.roles)
     if job.kind == "skill_card":
+        if "persona_id" in job.inputs:
+            return {Perm.PERSONA_READ_ALL, Perm.PERSONA_EDIT} <= permissions
         return {Perm.TOPIC_EDIT, Perm.KNOWLEDGE_READ} <= permissions
     if job.kind == "index":
         needed = Perm.KNOWLEDGE_ADD if job.trigger == "generation" else Perm.KNOWLEDGE_MANAGE

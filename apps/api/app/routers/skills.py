@@ -3,16 +3,18 @@
 import json
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import jobs
+from app.ai import persona_profile as profile
 from app.ai import skill_registry as registry
 from app.deps import DB, CurrentUser
 from app.models import SkillRun
+from app.passport import FIELD_TYPES
 from app.rbac import Perm
 from app.schemas import OperationView
 from app.services import skills
@@ -96,12 +98,36 @@ class RunOut(BaseModel):
     cost_uncertain: bool
 
 
-def _definition(value: registry.SkillDefinition) -> DefinitionOut:
+def _definition(slug: str, value: registry.SkillDefinition) -> DefinitionOut:
+    if slug == profile.SLUG:
+        input_schema = {
+            "type": "object",
+            "required": ["original_legend", "sections"],
+            "properties": {
+                "original_legend": {
+                    "type": "string",
+                    "maxLength": min(
+                        value.input_schema.max_material_chars, value.input_schema.max_total_chars
+                    ),
+                },
+                "sections": {
+                    "type": "array",
+                    "uniqueItems": True,
+                    "minItems": 1,
+                    "maxItems": 9,
+                    "items": {"enum": list(FIELD_TYPES)},
+                },
+            },
+        }
+        output_schema = profile.ModelProfile.model_json_schema(mode="validation")
+    else:
+        input_schema = value.input_schema.json_schema()
+        output_schema = value.output_schema.json_schema()
     return DefinitionOut(
         definition=value,
         definition_digest=value.digest(),
-        input_json_schema=value.input_schema.json_schema(),
-        output_json_schema=value.output_schema.json_schema(),
+        input_json_schema=input_schema,
+        output_json_schema=output_schema,
     )
 
 
@@ -109,7 +135,7 @@ def _out(slug: str, state: registry.RegistryState) -> SkillOut:
     return SkillOut(
         skill=skills.entry(slug),
         draft=DraftOut(
-            revision=state.draft.revision, **_definition(state.draft.definition).model_dump()
+            revision=state.draft.revision, **_definition(slug, state.draft.definition).model_dump()
         )
         if state.draft
         else None,
@@ -117,7 +143,7 @@ def _out(slug: str, state: registry.RegistryState) -> SkillOut:
             VersionOut(
                 label=version.label,
                 source_revision=version.source_revision,
-                **_definition(version.definition).model_dump(),
+                **_definition(slug, version.definition).model_dump(),
             )
             for version in state.published
         ],
@@ -154,9 +180,13 @@ def _run_out(run: SkillRun, p: CurrentUser, spend: tuple[Decimal, bool]) -> RunO
 
 
 @router.get("", response_model=list[registry.CatalogEntry])
-def catalog(p: CurrentUser) -> tuple[registry.CatalogEntry, ...]:
+def catalog(
+    p: CurrentUser, input_kind: Literal["materials", "persona_profile", "all"] = "materials"
+) -> tuple[registry.CatalogEntry, ...]:
     p.require(Perm.TOPIC_READ_ALL)
-    return registry.CATALOG
+    return tuple(
+        entry for entry in registry.CATALOG if input_kind == "all" or entry.input_kind == input_kind
+    )
 
 
 @router.get("/{slug}", response_model=SkillOut)
