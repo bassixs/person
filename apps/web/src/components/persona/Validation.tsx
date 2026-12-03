@@ -234,7 +234,7 @@ export function ValidationCard({
           )}
           {infos.length > 0 && (
             <details className="text-sm">
-              <summary className="cursor-pointer text-xs text-muted">Учтено, но не проблема · {infos.length}</summary>
+              <summary className="disclosure text-xs text-muted">Учтено, но не проблема · {infos.length}</summary>
               <ul className="mt-2 space-y-2">
                 {infos.map((i) => (
                   <IssueCard key={i.id} issue={i} run={run} persona={persona} sch={sch} canEdit={false} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />

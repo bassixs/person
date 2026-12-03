@@ -89,7 +89,7 @@ function Nav() {
           ))}
         </nav>
         <details className="relative ml-auto md:hidden">
-          <summary className="rp-btn cursor-pointer">Разделы</summary>
+          <summary className="rp-btn disclosure">Разделы</summary>
           <nav aria-label="Разделы отчёта" className="absolute right-0 top-full z-50 mt-2 flex w-48 flex-col rounded-xl border border-line bg-surface p-2 text-sm text-fg shadow-xl">
             {ANCHORS.map((a) => <a key={a.href} href={a.href} className="rounded-ui px-3 py-2 hover:bg-elevated">{a.label}</a>)}
           </nav>

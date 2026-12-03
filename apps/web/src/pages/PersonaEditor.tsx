@@ -427,14 +427,14 @@ function PersonaEditor({ id }: { id: string }) {
   return (
     <div className="shell">
       {/* Шапка карточки */}
-      <div className="mb-5 flex flex-col gap-4 xl:flex-row xl:items-center">
+      <div className="mb-5 flex flex-col gap-4">
         <div className="flex min-w-0 items-center gap-3">
           <Link to="/personas" className="btn-ghost h-9 w-9 shrink-0 px-0" aria-label="К каталогу">
             <ArrowLeft className="h-4 w-4" />
           </Link>
           <PersonaAvatar name={p.display_name} size={56} />
           <div className="min-w-0">
-            <h1 className="truncate text-xl font-bold text-fg sm:text-2xl">{p.display_name}</h1>
+            <h1 className="break-words text-xl font-bold text-fg sm:text-2xl">{p.display_name}</h1>
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <StatusBadge status={p.status} />
               <select
@@ -466,8 +466,8 @@ function PersonaEditor({ id }: { id: string }) {
             </div>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 xl:ml-auto">
-          <span className="mr-1 text-xs text-muted" aria-live="polite">
+        <div className="passport-actions grid grid-cols-2 items-start gap-2 sm:flex sm:flex-wrap sm:items-center">
+          <span className="col-span-full text-xs text-muted empty:hidden" aria-live="polite">
             {save.isPending ? "Сохранение…" : dirty ? "Есть несохранённые правки" : savedAt ? `Сохранено ${fmtDateTime(savedAt)}` : readOnly ? "Только чтение" : ""}
           </span>
           {!readOnly && (
@@ -490,18 +490,11 @@ function PersonaEditor({ id }: { id: string }) {
             <ShieldCheck className="h-4 w-4" /> {checkLabel}
           </button>}
           {heldReason && (
-            <p id="passport-check-hold-reason" className="basis-full text-xs text-warning" role="status">
+            <p id="passport-check-hold-reason" className="col-span-full basis-full text-xs text-warning" role="status">
               {!p.capabilities.can_edit && <>{OPERATION_LABEL.held}. </>}
               {heldReason}
             </p>
           )}
-          {(p.capabilities.can_create_version || readAll) && <details className="relative sm:hidden">
-            <summary className="btn-secondary cursor-pointer list-none">Ещё <ChevronDown className="h-4 w-4" aria-hidden /></summary>
-            <div className="absolute left-0 z-20 mt-2 flex min-w-48 flex-col gap-1 rounded-ui border border-line bg-surface p-2 shadow-lg">
-              {p.capabilities.can_create_version && <button className="btn-ghost justify-start" onClick={() => newVersion.mutate()} disabled={newVersion.isPending || dirty || save.isPending}><GitBranchPlus className="h-4 w-4" /> Новая версия</button>}
-              {readAll && <button className="btn-ghost justify-start" onClick={() => setTab("tests")}><FlaskConical className="h-4 w-4" /> Лаборатория</button>}
-            </div>
-          </details>}
           {readAll && <button className="btn-secondary hidden sm:inline-flex" onClick={() => setTab("tests")}>
             <FlaskConical className="h-4 w-4" /> Лаборатория
           </button>}
@@ -518,6 +511,13 @@ function PersonaEditor({ id }: { id: string }) {
               <CheckCircle2 className="h-4 w-4" /> Активировать
             </button>
           )}
+          {(p.capabilities.can_create_version || readAll) && <details className="col-span-full sm:hidden">
+            <summary className="btn-secondary disclosure w-full">Ещё</summary>
+            <div className="mt-2 flex flex-wrap gap-2 rounded-ui border border-line bg-surface p-2">
+              {p.capabilities.can_create_version && <button className="btn-ghost justify-start" onClick={() => newVersion.mutate()} disabled={newVersion.isPending || dirty || save.isPending}><GitBranchPlus className="h-4 w-4" /> Новая версия</button>}
+              {readAll && <button className="btn-ghost justify-start" onClick={() => setTab("tests")}><FlaskConical className="h-4 w-4" /> Лаборатория</button>}
+            </div>
+          </details>}
         </div>
       </div>
 
@@ -546,7 +546,7 @@ function PersonaEditor({ id }: { id: string }) {
           </button>
           {currentEdit && <button className="btn-secondary btn-sm" onClick={() => void navigator.clipboard.writeText(JSON.stringify(currentEdit.passport, null, 2))}>Скопировать мои правки</button>}
           {currentEdit && <button className="btn-secondary btn-sm" disabled={!conflictLoaded} onClick={() => { if (window.confirm("Заменить ваши несохранённые правки актуальной версией?")) { setEdit(null); setConflict(null); } }}>Отбросить мои правки</button>}
-          {conflictLoaded && v && <details className="basis-full text-sm"><summary className="cursor-pointer font-semibold">Посмотреть актуальную версию</summary>{sch.sections.map((section) => <div key={section.key} className="mt-3"><h3 className="font-medium">{section.title}</h3>{section.fields.map((field) => { const value = v.passport.sections[section.key]?.fields[field.key]?.value; return <p key={field.key}>{field.label}: {Array.isArray(value) ? value.join(", ") : value || "Не заполнено"}</p>; })}{v.passport.sections[section.key]?.narrative && <p>Описание: {v.passport.sections[section.key].narrative}</p>}</div>)}</details>}
+          {conflictLoaded && v && <details className="basis-full text-sm"><summary className="disclosure font-semibold">Посмотреть актуальную версию</summary>{sch.sections.map((section) => <div key={section.key} className="mt-3"><h3 className="font-medium">{section.title}</h3>{section.fields.map((field) => { const value = v.passport.sections[section.key]?.fields[field.key]?.value; return <p key={field.key}>{field.label}: {Array.isArray(value) ? value.join(", ") : value || "Не заполнено"}</p>; })}{v.passport.sections[section.key]?.narrative && <p>Описание: {v.passport.sections[section.key].narrative}</p>}</div>)}</details>}
         </div>
       )}
       {submit.error && (
@@ -564,7 +564,7 @@ function PersonaEditor({ id }: { id: string }) {
       )}
 
       {/* Вкладки рабочей карточки */}
-      <div className="mb-5 flex items-center gap-1 overflow-x-auto overflow-y-hidden border-b border-line" role="tablist" aria-label="Разделы личности" onKeyDown={(event) => {
+      <div className="mb-5 local-tabs" role="tablist" aria-label="Разделы личности" onKeyDown={(event) => {
         if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
         const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
         const current = tabs.indexOf(document.activeElement as HTMLButtonElement);
@@ -579,14 +579,14 @@ function PersonaEditor({ id }: { id: string }) {
             aria-controls={`persona-panel-${t.key}`}
             tabIndex={tab === t.key ? 0 : -1}
             aria-selected={tab === t.key}
-            onClick={(event) => { setTab(t.key); event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }}
-            className={clsx("relative whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium", tab === t.key ? "text-fg" : "text-muted hover:text-fg-soft")}
+            onClick={() => setTab(t.key)}
+            className={clsx("local-tab", tab === t.key ? "text-fg" : "text-muted hover:text-fg-soft")}
           >
             {t.label}
             {t.key === "proposals" && p.pending_proposals > 0 && (
               <span className="ml-1.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold text-white">{p.pending_proposals}</span>
             )}
-            {tab === t.key && <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />}
+            {tab === t.key && <span className="local-tab-marker" />}
           </button>
         ))}
       </div>
@@ -594,9 +594,9 @@ function PersonaEditor({ id }: { id: string }) {
       <div role="tabpanel" id={`persona-panel-${tab}`} aria-labelledby={`persona-tab-${tab}`}>
       {tab === "passport" && (
         <div className="mb-4 flex gap-2 xl:hidden">
-          <button className="btn-secondary min-w-0 flex-1 justify-start lg:hidden" onClick={() => setDrawer("nav")}>
+          <button className="btn-secondary h-auto min-h-10 min-w-0 flex-1 justify-start py-2 lg:hidden" onClick={() => setDrawer("nav")}>
             <PanelLeft className="h-4 w-4 shrink-0" />
-            <span className="truncate">{sec.title}</span><ChevronDown className="ml-auto h-4 w-4 shrink-0" aria-hidden />
+            <span className="whitespace-normal text-left leading-tight">{sec.title}</span><ChevronDown className="ml-auto h-5 w-5 shrink-0" aria-hidden />
           </button>
           {readAll && <button className="btn-secondary shrink-0" onClick={() => setDrawer("ai")} aria-label="ИИ-ассистент">
             <PanelRight className="h-4 w-4" />

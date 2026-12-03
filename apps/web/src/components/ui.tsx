@@ -3,8 +3,8 @@ import { portraitFor } from "../lib/portraits";
 import clsx from "clsx";
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle, Construction, Loader2, X } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { type ReactNode } from "react";
+import { NavLink } from "react-router-dom";
 import type { PersonaStatus } from "../api/types";
 import { initials, STATUS_LABEL } from "../lib/format";
 
@@ -164,13 +164,8 @@ export function PageHeader({
 
 /** Локальные вкладки раздела (не глобальная навигация). */
 export function LocalTabs({ items }: { items: { to: string; label: string; end?: boolean }[] }) {
-  const ref = useRef<HTMLElement>(null);
-  const location = useLocation();
-  useEffect(() => {
-    ref.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [location.pathname]);
   return (
-    <nav ref={ref} className="mb-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label="Подразделы">
+    <nav className="mb-6 local-tabs" aria-label="Подразделы">
       {items.map((it) => (
         <NavLink
           key={it.to}
@@ -178,7 +173,7 @@ export function LocalTabs({ items }: { items: { to: string; label: string; end?:
           end={it.end}
           className={({ isActive }) =>
             clsx(
-              "relative whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium transition-colors",
+              "local-tab transition-colors",
               isActive ? "text-fg" : "text-muted hover:text-fg-soft",
             )
           }
@@ -186,7 +181,7 @@ export function LocalTabs({ items }: { items: { to: string; label: string; end?:
           {({ isActive }) => (
             <>
               {it.label}
-              {isActive && <span className="absolute inset-x-2 -bottom-px h-[3px] rounded-full bg-accent" />}
+              {isActive && <span className="local-tab-marker" />}
             </>
           )}
         </NavLink>
