@@ -7,7 +7,7 @@ const ContextPage = lazy(() => import("./pages/Context").then((module) => ({ def
 const LabPage = lazy(() => import("./pages/Lab").then((module) => ({ default: module.LabPage })));
 import { LoginPage } from "./pages/Login";
 import { NotFound } from "./pages/NotFound";
-const OverviewPage = lazy(() => import("./pages/Overview").then((module) => ({ default: module.OverviewPage })));
+import { OverviewPage } from "./pages/Overview";
 const PersonaEditorPage = lazy(() => import("./pages/PersonaEditor").then((module) => ({ default: module.PersonaEditorPage })));
 const PersonasPage = lazy(() => import("./pages/Personas").then((module) => ({ default: module.PersonasPage })));
 const SettingsPage = lazy(() => import("./pages/Settings").then((module) => ({ default: module.SettingsPage })));
@@ -50,7 +50,7 @@ export const router = createBrowserRouter([
         children: [
           { path: "logout", element: <LogoutPage /> },
           { index: true, element: <Navigate to="/overview" replace /> },
-          { path: "overview", element: <Suspense fallback={<Spinner />}><OverviewPage /></Suspense> },
+          { path: "overview", element: <OverviewPage /> },
           { path: "personas", element: <Suspense fallback={<Spinner />}><PersonasPage /></Suspense> },
           { path: "personas/:id", element: <Suspense fallback={<Spinner />}><PersonaEditorPage /></Suspense> },
           { path: "context/*", element: <Suspense fallback={<Spinner />}><ContextPage /></Suspense> },
