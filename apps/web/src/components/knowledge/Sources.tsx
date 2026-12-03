@@ -130,6 +130,7 @@ function SourceDialog({ initial, onClose }: { initial: SourceOut | null; onClose
 function FetchHistory({ id }: { id: string }) {
   const h = useQuery({ queryKey: ["sources", id, "fetches"], queryFn: () => get<SourceFetchOut[]>(`/sources/${id}/fetches`) });
   if (h.isLoading) return <Spinner />;
+  if (h.error) return <ErrorState error={new Error("Не удалось загрузить историю обращений.")} onRetry={() => void h.refetch()} />;
   if (!h.data?.length) return <p className="text-xs text-muted">Обращений ещё не было.</p>;
   return (
     <ul className="space-y-1 text-xs">
@@ -186,7 +187,7 @@ export function SourcesRegistry() {
         </EmptyState>
       )}
       {items.length > 0 && (
-        <div className="panel overflow-x-auto">
+        <div className="panel overflow-x-auto" tabIndex={0} role="region" aria-label="Таблица: прокрутите вправо для просмотра остальных столбцов">
           <table className="w-full min-w-[820px] text-left text-sm">
             <thead className="border-b border-line">
               <tr className="label-mono">
@@ -203,8 +204,8 @@ export function SourcesRegistry() {
                 <Fragment key={s.id}>
                   <tr className={clsx("transition-colors hover:bg-elevated/50", s.status === "disabled" && "opacity-60")}>
                     <td className="px-4 py-2.5">
-                      <button className="text-left font-medium text-fg hover:text-accent" onClick={() => setExpanded(expanded === s.id ? null : s.id)}>
-                        {s.name}
+                      <button className="inline-flex items-center gap-2 text-left font-medium text-fg hover:text-accent" aria-expanded={expanded === s.id} aria-controls={`source-history-${s.id}`} onClick={() => setExpanded(expanded === s.id ? null : s.id)}>
+                        <span aria-hidden="true">{expanded === s.id ? "▾" : "▸"}</span>{s.name}
                       </button>
                       <div className="flex flex-wrap gap-x-2 text-xs text-muted">
                         {s.url && (
@@ -249,7 +250,7 @@ export function SourcesRegistry() {
                   </tr>
                   {expanded === s.id && (
                     <tr>
-                      <td colSpan={6} className="bg-elevated/40 px-4 py-3">
+                      <td id={`source-history-${s.id}`} colSpan={6} className="bg-elevated/40 px-4 py-3">
                         {s.topics && <p className="mb-1 text-xs text-muted">Тематика: {s.topics}</p>}
                         {s.access_notes && <p className="mb-2 text-xs text-muted">Ограничения: {s.access_notes}</p>}
                         <FetchHistory id={s.id} />

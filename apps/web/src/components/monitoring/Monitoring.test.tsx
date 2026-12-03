@@ -59,7 +59,7 @@ describe("Мониторинг", () => {
   it("показывает ошибку настроек и позволяет повторить загрузку", async () => {
     vi.mocked(get).mockRejectedValueOnce(new ApiError(503, "unavailable", "Настройки недоступны"));
     setup(<TopicMonitoringPanel topic={topic} />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Настройки недоступны");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось получить данные");
     fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
     expect(await screen.findByRole("button", { name: "Запустить сейчас" })).toBeEnabled();
   });
@@ -67,13 +67,13 @@ describe("Мониторинг", () => {
   it("показывает ошибку общей страницы", async () => {
     vi.mocked(get).mockRejectedValue(new ApiError(503, "unavailable", "Мониторинг недоступен"));
     setup(<MonitoringOverviewPage />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Мониторинг недоступен");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось получить данные");
   });
 
   it("показывает ошибку очереди вместо сообщения об отсутствии находок", async () => {
     vi.mocked(get).mockRejectedValue(new ApiError(503, "unavailable", "Не удалось загрузить находки"));
     setup(<FindingsQueue />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось загрузить находки");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось получить данные");
     expect(screen.queryByText("Новых находок нет.")).not.toBeInTheDocument();
   });
 

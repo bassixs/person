@@ -1,9 +1,10 @@
+import { ApiError } from "../api/client";
 import { portraitFor } from "../lib/portraits";
 import clsx from "clsx";
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle, Construction, Loader2, X } from "lucide-react";
-import type { ReactNode } from "react";
-import { NavLink } from "react-router-dom";
+import { useEffect, useRef, type ReactNode } from "react";
+import { NavLink, useLocation } from "react-router-dom";
 import type { PersonaStatus } from "../api/types";
 import { initials, STATUS_LABEL } from "../lib/format";
 
@@ -106,9 +107,12 @@ export function EmptyState({
 }
 
 export function ErrorState({
-  error, onRetry, title = "Не удалось загрузить данные", retrying = false,
-}: { error: unknown; onRetry?: () => void; title?: string; retrying?: boolean }) {
-  const msg = error instanceof Error ? error.message : "Неизвестная ошибка";
+  error, onRetry, title = "Не удалось загрузить данные", retrying = false, message,
+}: { error: unknown; onRetry?: () => void; title?: string; retrying?: boolean; message?: string }) {
+  const msg = message ?? (error instanceof ApiError && error.status === 403 ? "У вас нет доступа к этим данным."
+    : error instanceof ApiError && error.status === 404 ? "Данные не найдены."
+    : error instanceof ApiError && error.status === 401 ? "Войдите снова."
+    : "Не удалось получить данные. Попробуйте ещё раз.");
   return (
     <div className="panel flex items-start gap-3 border-danger/30 p-4 text-sm" role="alert">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-danger" aria-hidden />
@@ -160,8 +164,13 @@ export function PageHeader({
 
 /** Локальные вкладки раздела (не глобальная навигация). */
 export function LocalTabs({ items }: { items: { to: string; label: string; end?: boolean }[] }) {
+  const ref = useRef<HTMLElement>(null);
+  const location = useLocation();
+  useEffect(() => {
+    ref.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [location.pathname]);
   return (
-    <nav className="mb-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label="Подразделы">
+    <nav ref={ref} className="mb-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label="Подразделы">
       {items.map((it) => (
         <NavLink
           key={it.to}
@@ -239,4 +248,14 @@ export function Field({ label, hint, children, htmlFor }: { label: string; hint?
       {hint && <p className="text-xs text-muted">{hint}</p>}
     </div>
   );
+}
+
+export function Pagination({ page, total, pageSize, onChange }: { page: number; total: number; pageSize: number; onChange: (page: number) => void }) {
+  const pages = Math.ceil(total / pageSize);
+  if (pages <= 1) return null;
+  return <nav aria-label="Страницы" className="mt-4 flex flex-wrap items-center justify-center gap-3 text-sm">
+    <button className="btn-secondary btn-sm" disabled={page <= 1} onClick={() => onChange(page - 1)}>Назад</button>
+    <span>Страница {page} из {pages}</span>
+    <button className="btn-secondary btn-sm" disabled={page >= pages} onClick={() => onChange(page + 1)}>Вперёд</button>
+  </nav>;
 }
