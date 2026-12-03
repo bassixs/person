@@ -27,7 +27,7 @@ test("профиль из легенды сохраняет правки и до
   const passportTab = page.getByRole("tab", { name: "Паспорт", exact: true });
   const familySection = page.getByRole("navigation", { name: "Разделы паспорта" }).getByRole("button", { name: /Семья и окружение/ });
   await profileTab.click();
-  await expect(page.getByText("Предложений пока нет")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Подготовка ещё не запускалась" })).toBeVisible();
   const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === personaPath + "/profile-runs");
   await page.getByRole("button", { name: "Обновить данные" }).click();
   expect((await refreshed).ok()).toBe(true);
@@ -59,6 +59,14 @@ test("профиль из легенды сохраняет правки и до
   expect(first.sections.family.narrative).toBe("Ручное описание, введённое после запуска.");
   expect(first.sections.family.fields.household).toMatchObject({ value: "Предположительно много читает", certainty: "hypothesis" });
   expect(first.sections.speech).toEqual(before.sections.speech);
+
+  const verified = await (await page.request.get(versionPath)).json();
+  expect(verified.profile_provenance["legend.occupation"]?.quote).toBe("Работала библиотекарем");
+  await passportTab.click();
+  await page.getByRole("navigation", { name: "Разделы паспорта" })
+    .getByRole("button", { name: /Легенда и биография/ }).click();
+  await expect(page.getByText("Цитата из исходного описания: «Работала библиотекарем»")).toBeVisible();
+  await profileTab.click();
 
   await page.getByLabel("Повторить отдельный раздел").selectOption("family");
   await page.getByRole("button", { name: "Подготовить раздел", exact: true }).click();
