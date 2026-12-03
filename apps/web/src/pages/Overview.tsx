@@ -6,7 +6,7 @@ import { get } from "../api/client";
 import type { MonitorOverview, Overview, PersonaListItem, Page, TopicListItem } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { EditorLoadState } from "../components/EditorLoadState";
-import { StatusBadge } from "../components/ui";
+import { ErrorState, StatusBadge } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { canReadPersonas, canReadTopics } from "../lib/permissions";
 import { ACTION_LABEL, fmtDateTime } from "../lib/format";
@@ -51,6 +51,7 @@ export function OverviewPage() {
   const overview = ov.isSuccess ? ov.data : undefined;
   const p = overview?.personas;
   const monitor = monitoring.isSuccess ? monitoring.data : undefined;
+  const systemFailure = ov.isError && (!readDrafts || drafts.isError) && (!readTopics || topics.isError) && (!readMonitoring || monitoring.isError);
 
   return (
     <div className="shell space-y-8">
@@ -83,7 +84,12 @@ export function OverviewPage() {
         </div>
       </section>
 
-      <EditorLoadState resource="сводку системы" query={ov} empty={overview ? undefined : "Сводка пока недоступна"} />
+      {systemFailure ? <ErrorState title="Не удалось загрузить обзор" error={ov.error} onRetry={() => {
+        void ov.refetch();
+        if (readDrafts) void drafts.refetch();
+        if (readTopics) void topics.refetch();
+        if (readMonitoring) void monitoring.refetch();
+      }} /> : <EditorLoadState resource="сводку системы" query={ov} empty={overview ? undefined : "Сводка пока недоступна"} />}
       <section aria-label="Показатели" className="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-6">
         {readPersonas && p && (
           <Stat label="Персоны с активной версией" value={p.with_active_version} icon={<Users className="h-4 w-4" />} />
@@ -94,7 +100,7 @@ export function OverviewPage() {
             <Stat label="На согласовании" value={p.by_status.pending_approval ?? 0} icon={<ClipboardList className="h-4 w-4" />} />
           </>
         )}
-        {readTopics && (
+        {readTopics && !systemFailure && (
           topics.isSuccess && topics.data ? (
             <Stat label="Темы" value={topics.data.total} hint={topics.data.total ? "доступно в каталоге" : "Каталог тем пока пуст"} icon={<BookOpen className="h-4 w-4" />} />
           ) : (
@@ -102,7 +108,7 @@ export function OverviewPage() {
           )
         )}
         <Stat label="Задания" value={<span className="text-sm">В разработке</span>} hint="Итерация 5" icon={<ClipboardList className="h-4 w-4" />} />
-        {readMonitoring && (
+        {readMonitoring && !systemFailure && (
           monitor ? (
             <Stat
               label="Мониторинг"
@@ -117,7 +123,7 @@ export function OverviewPage() {
         )}
       </section>
 
-      {(readDrafts || overview) && (
+      {!systemFailure && (readDrafts || overview) && (
         <div className="grid gap-6 lg:grid-cols-3">
           {readDrafts && (
             <section className="panel p-5 lg:col-span-2" aria-labelledby="attn">
@@ -176,7 +182,7 @@ export function OverviewPage() {
           {overview.recent_events.map((e) => (
             <li key={e.id} className="flex flex-wrap items-baseline gap-x-2 py-2.5">
               <span className="font-medium text-fg-soft">{e.actor?.display_name ?? "Система"}</span>
-              <span className="text-muted">{ACTION_LABEL[e.action] ?? e.action}</span>
+              <span className="text-muted">{ACTION_LABEL[e.action] ?? "Действие сотрудника"}</span>
               {e.entity_version && <span className="font-mono text-xs text-muted">v{e.entity_version}</span>}
               <span className="ml-auto font-mono text-xs text-muted">{fmtDateTime(e.occurred_at)}</span>
             </li>

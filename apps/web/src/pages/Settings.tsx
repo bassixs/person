@@ -2,13 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { UserPlus } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Link, Navigate, Route, Routes } from "react-router-dom";
 import { ApiError, get, patch, post } from "../api/client";
 import type { AuditEvent, Page, Role, UserOut } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { IntegrationsList } from "../components/Integrations";
 import { AccessDenied } from "../components/AccessDenied";
-import { ErrorState, Field, LocalTabs, Modal, PageHeader, Spinner } from "../components/ui";
+import { EmptyState, ErrorState, Field, LocalTabs, Modal, PageHeader, Spinner } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { ACTION_LABEL, fmtDateTime, ROLE_LABEL } from "../lib/format";
 
@@ -98,7 +98,7 @@ function Users() {
         </button>
       </div>
       {upd.error && <p className="text-sm text-danger">{(upd.error as ApiError).message}</p>}
-      <div className="panel overflow-x-auto">
+      <div className="panel overflow-x-auto" tabIndex={0} role="region" aria-label="Таблица: прокрутите вправо для просмотра остальных столбцов">
         <table className="w-full min-w-[720px] text-left text-sm">
           <thead className="border-b border-line">
             <tr className="label-mono">
@@ -165,9 +165,10 @@ function Audit() {
   });
   if (q.isLoading) return <Spinner />;
   if (q.error) return <ErrorState error={q.error} onRetry={() => q.refetch()} />;
+  if (!q.data?.items.length) return <EmptyState title="Записей пока нет">Здесь появится журнал действий сотрудников.</EmptyState>;
   const pages = Math.max(1, Math.ceil((q.data?.total ?? 0) / 50));
   return (
-    <div className="panel overflow-x-auto">
+    <div className="panel overflow-x-auto" tabIndex={0} role="region" aria-label="Таблица: прокрутите вправо для просмотра остальных столбцов">
       <table className="w-full min-w-[720px] text-left text-sm">
         <thead className="border-b border-line">
           <tr className="label-mono">
@@ -182,9 +183,9 @@ function Audit() {
             <tr key={e.id}>
               <td className="px-4 py-2.5 font-mono text-xs text-muted">{fmtDateTime(e.occurred_at)}</td>
               <td className="px-4 py-2.5 text-fg-soft">{e.actor?.display_name ?? "—"}</td>
-              <td className="px-4 py-2.5 text-fg-soft">{ACTION_LABEL[e.action] ?? e.action}</td>
+              <td className="px-4 py-2.5 text-fg-soft">{ACTION_LABEL[e.action] ?? "Действие сотрудника"}</td>
               <td className="px-4 py-2.5 font-mono text-xs text-muted">
-                {e.entity_type}
+                {({ persona: "Личность", persona_version: "Паспорт", topic: "Тема", topic_version: "Досье", skill_run: "Запуск навыка" } as Record<string, string>)[e.entity_type] ?? "Запись"}
                 {e.entity_version ? ` v${e.entity_version}` : ""}
               </td>
             </tr>
@@ -253,6 +254,7 @@ export function SettingsPage() {
         <Route path="users" element={can("users.manage") ? <Users /> : <AccessDenied />} />
         <Route path="integrations" element={<IntegrationsList />} />
         <Route path="audit" element={can("audit.read") ? <Audit /> : <AccessDenied />} />
+        <Route path="*" element={<EmptyState title="Раздел не найден" action={<Link className="btn-secondary" to="/settings">Вернуться к разделу</Link>} />} />
       </Routes>
     </div>
   );
