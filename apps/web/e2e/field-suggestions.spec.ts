@@ -90,3 +90,39 @@ test("пустое поле: контекст несохранённых пра�
   expect(selected.source_kind).toBe("ai_suggestion");
   expect(selected.certainty).toBe("hypothesis");
 });
+
+test("неизвестный исход подсказки удерживается при обновлении страницы", async ({ page, baseURL }) => {
+  test.skip(process.env.E2E_SYNTHETIC_PAYMENT !== "1", "Нужен изолированный имитатор потери ответа");
+  expect(["127.0.0.1", "localhost"]).toContain(new URL(baseURL!).hostname);
+  await page.goto("/login");
+  await page.getByLabel("Рабочий email").fill(email!);
+  await page.getByLabel("Пароль").fill(password!);
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await expect(page).toHaveURL(/\/overview/);
+  const api = "/api/v1";
+  const me = await (await page.request.get(api + "/auth/me")).json();
+  const created = await page.request.post(api + "/personas", {
+    headers: { "X-CSRF-Token": me.csrf_token },
+    data: { display_name: "Проверка удержания", mode: "legend", legend_text: "Вымышленная персона. Маркер Потеря ответа." },
+  });
+  expect(created.status()).toBe(201);
+  const persona = await created.json();
+  const paid: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/field-suggestions") && url.searchParams.get("generate") === "true") paid.push(url.href);
+  });
+  const panel = page.getByRole("region", { name: "Варианты ИИ: Жизненная ситуация" });
+  await page.goto("/personas/" + persona.id);
+  await page.getByLabel("Жизненная ситуация", { exact: true }).click();
+  await panel.getByRole("button", { name: "Предложить варианты" }).click();
+  await expect(panel.getByRole("alert")).toContainText("Исход оплаты неизвестен");
+  expect(paid).toHaveLength(1);
+  await page.reload();
+  await page.getByLabel("Жизненная ситуация", { exact: true }).click();
+  await expect(panel.getByRole("alert")).toContainText("Исход оплаты неизвестен");
+  await expect(panel.getByRole("button", { name: /Предложить варианты|Повторить отправку/ })).toHaveCount(0);
+  await panel.getByRole("button", { name: "Показать готовые" }).click();
+  await expect(panel.getByText(/Готовых вариантов|пока нет/)).toBeVisible();
+  expect(paid).toHaveLength(1);
+});

@@ -81,5 +81,15 @@ test("профиль из легенды сохраняет правки и до
   expect(final.sections.family.fields.household).toMatchObject({ value: "Новое предположение", certainty: "hypothesis" });
   expect(final.sections.legend).toEqual(first.sections.legend);
   expect(final.sections.speech).toEqual(first.sections.speech);
+
+  await page.getByRole("navigation", { name: "Разделы паспорта" }).getByRole("button", { name: /Легенда и биография/ }).click();
+  await expect(page.getByText(/Цитата из исходного описания:.*библиотекарем/)).toBeVisible();
+  await page.getByLabel("Род занятий", { exact: true }).fill("Ручная правка профессии");
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await expect(page.getByText(/^Сохранено/).first()).toBeVisible();
+  const updated = await (await page.request.get(versionPath)).json();
+  expect(updated.passport.sections.legend.fields.occupation.value).toBe("Ручная правка профессии");
+  expect(updated.profile_provenance?.["legend.occupation"]).toBeUndefined();
+  await expect(page.getByText(/Цитата из исходного описания:.*библиотекарем/)).toHaveCount(0);
   expect((await (await page.request.get(personaPath)).json()).active_version).toBeNull();
 });

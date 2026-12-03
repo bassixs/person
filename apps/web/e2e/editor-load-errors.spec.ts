@@ -200,3 +200,36 @@ test("сбой повторной загрузки сохраняет ввод �
   await leave.getByRole("button", { name: "Уйти без сохранения" }).click();
   await expect(page).toHaveURL(/\/personas$/);
 });
+
+test("отмена выхода сохраняет сессию и позволяет сохранить черновик", async ({ page }) => {
+  const { path, versionUrl } = await createPersona(page);
+  await page.goto(path);
+  const input = page.getByLabel("Развёрнутое описание раздела");
+  await input.fill("Черновик перед подтверждением выхода");
+  const logout: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/auth/logout" && request.method() === "POST") logout.push(request.url());
+  });
+  const chooseLogout = async () => {
+    await page.getByRole("button", { name: "Меню пользователя" }).click();
+    await page.getByRole("menuitem", { name: "Выйти", exact: true }).click();
+  };
+  await chooseLogout();
+  const confirm = page.getByRole("dialog", { name: "Несохранённые правки" });
+  await expect(confirm).toBeVisible();
+  expect(logout).toEqual([]);
+  await confirm.getByRole("button", { name: "Остаться" }).click();
+  await expect(page).toHaveURL(new RegExp(path + "$"));
+  await expect(input).toHaveValue("Черновик перед подтверждением выхода");
+  expect((await page.request.get("/api/v1/auth/me")).status()).toBe(200);
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await expect(page.getByText(/^Сохранено/).first()).toBeVisible();
+  const version = await (await page.request.get(versionUrl)).json();
+  expect(version.passport.sections.legend.narrative).toBe("Черновик перед подтверждением выхода");
+  expect(logout).toEqual([]);
+
+  await chooseLogout();
+  await expect(page).toHaveURL(/\/login$/);
+  expect(logout).toHaveLength(1);
+  expect((await page.request.get("/api/v1/auth/me")).status()).toBe(401);
+});

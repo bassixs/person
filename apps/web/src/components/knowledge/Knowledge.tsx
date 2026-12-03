@@ -349,8 +349,12 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
   });
   const idx = useQuery({ queryKey: ["knowledge", "index-status"], queryFn: () => get<IndexStatus>("/knowledge/index-status"), enabled: !topicId });
   const qc = useQueryClient();
+  const [nextIndexPage, setNextIndexPage] = useState<string | null>(null);
   const reindex = useMutation({
-    mutationFn: () => postOperationIntent<{ queued: number }>(me?.id ?? "", "/knowledge/reindex"),
+    mutationFn: (after: string | null) => postOperationIntent<{ queued: number; next_after?: string }>(
+      me?.id ?? "", "/knowledge/reindex", after ? { query: { after } } : undefined,
+    ),
+    onSuccess: (result) => setNextIndexPage(result.next_after ?? null),
     onSettled: () => qc.invalidateQueries({ queryKey: ["knowledge"] }),
   });
   const rows: { item: KnowledgeItem; excerpt?: string; match?: string; page?: number | null }[] = searching
@@ -389,9 +393,9 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
               <span className="chip border-success/40 text-success">поиск по смыслу и по словам</span>
               <span className="font-mono">{idx.data.model}</span>
               {(idx.data.counts.pending ?? 0) > 0 && <span>индексируется: {idx.data.counts.pending}</span>}
-              {unindexed > 0 && can("knowledge.manage") && (
-                <button className="btn-ghost btn-sm" onClick={() => reindex.mutate()} disabled={reindex.isPending}>
-                  Проиндексировать {unindexed}
+              {(nextIndexPage || unindexed > 0) && can("knowledge.manage") && (
+                <button className="btn-ghost btn-sm" onClick={() => reindex.mutate(nextIndexPage)} disabled={reindex.isPending}>
+                  {nextIndexPage ? "Поставить следующий пакет" : `Проиндексировать ${unindexed}`}
                 </button>
               )}
             </>
