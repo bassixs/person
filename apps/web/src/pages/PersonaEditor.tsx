@@ -476,7 +476,7 @@ function PersonaEditor({ id }: { id: string }) {
             </button>
           )}
           {p.capabilities.can_create_version && (
-            <button className="btn-secondary" onClick={() => newVersion.mutate()} disabled={newVersion.isPending || dirty || save.isPending}>
+            <button className="btn-secondary hidden sm:inline-flex" onClick={() => newVersion.mutate()} disabled={newVersion.isPending || dirty || save.isPending}>
               <GitBranchPlus className="h-4 w-4" /> Новая версия
             </button>
           )}
@@ -495,7 +495,14 @@ function PersonaEditor({ id }: { id: string }) {
               {heldReason}
             </p>
           )}
-          {readAll && <button className="btn-secondary" onClick={() => setTab("tests")}>
+          {(p.capabilities.can_create_version || readAll) && <details className="relative sm:hidden">
+            <summary className="btn-secondary cursor-pointer list-none">Ещё <ChevronDown className="h-4 w-4" aria-hidden /></summary>
+            <div className="absolute left-0 z-20 mt-2 flex min-w-48 flex-col gap-1 rounded-ui border border-line bg-surface p-2 shadow-lg">
+              {p.capabilities.can_create_version && <button className="btn-ghost justify-start" onClick={() => newVersion.mutate()} disabled={newVersion.isPending || dirty || save.isPending}><GitBranchPlus className="h-4 w-4" /> Новая версия</button>}
+              {readAll && <button className="btn-ghost justify-start" onClick={() => setTab("tests")}><FlaskConical className="h-4 w-4" /> Лаборатория</button>}
+            </div>
+          </details>}
+          {readAll && <button className="btn-secondary hidden sm:inline-flex" onClick={() => setTab("tests")}>
             <FlaskConical className="h-4 w-4" /> Лаборатория
           </button>}
           {p.capabilities.can_edit && <button
