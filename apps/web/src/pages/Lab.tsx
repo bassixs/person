@@ -1,5 +1,5 @@
 import { FlaskConical } from "lucide-react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Link, Navigate, Route, Routes } from "react-router-dom";
 import { useAmbient } from "../components/Ambient";
 import { SkillsCatalog, SkillEditor } from "../components/skills/Skills";
 import { AccessDenied } from "../components/AccessDenied";
@@ -29,15 +29,15 @@ export function LabPage() {
         <Route
           path="persona-tests"
           element={
-            <EmptyState icon={<FlaskConical className="h-8 w-8" />} title="Тесты доступны в карточке персоны">
-              Шесть групп испытаний с результатом pass / warning / critical, привязанным к content_hash версии.
-              Critical блокирует активацию на сервере.
+            <EmptyState icon={<FlaskConical className="h-8 w-8" />} title="Тесты доступны в карточке персоны" action={<Link className="btn-secondary" to="/personas">Открыть каталог личностей</Link>}>
+              Откройте личность и выберите «Тесты». Испытания помогут найти проблемы перед утверждением паспорта.
             </EmptyState>
           }
         />
         <Route path="skills" element={can("topic.read_all") ? <SkillsCatalog /> : <AccessDenied />} />
         <Route path="skills/:slug" element={can("topic.read_all") ? <SkillEditor /> : <AccessDenied />} />
         <Route path="diagnostics" element={<IntegrationsList />} />
+        <Route path="*" element={<EmptyState title="Раздел не найден" action={<Link className="btn-secondary" to="/lab">Вернуться к разделу</Link>} />} />
       </Routes>
     </div>
   );

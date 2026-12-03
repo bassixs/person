@@ -51,7 +51,7 @@ export function LoginPage() {
               }}
             />
           ) : (
-          <form onSubmit={submit} className="panel space-y-4 p-6" noValidate>
+          <form onSubmit={submit} className="panel space-y-4 p-6">
             <div className="space-y-1.5">
               <label htmlFor="email" className="text-sm font-medium text-fg-soft">
                 Рабочий email

@@ -408,7 +408,7 @@ export function InterviewTab({
           <>
             {previous.length > 0 && (
               <details className="panel p-4">
-                <summary className="cursor-pointer text-sm font-semibold text-fg">
+                <summary className="disclosure text-sm font-semibold text-fg">
                   Предыдущие раунды · {previous.length} {plural(previous.length, "вопрос", "вопроса", "вопросов")}
                 </summary>
                 <ul className="mt-3 space-y-2 text-sm">

@@ -379,7 +379,7 @@ function TopicEditor({ id }: { id: string }) {
         </div>
       )}
 
-      <nav className="mb-5 flex gap-1 overflow-x-auto border-b border-line" aria-label="Разделы темы">
+      <nav className="mb-5 local-tabs" aria-label="Разделы темы">
         {(
           [
             ["dossier", "Досье"],
@@ -390,9 +390,9 @@ function TopicEditor({ id }: { id: string }) {
             ["versions", "Версии и журнал"],
           ] as [Tab, string][]
         ).filter(([key]) => allowedTabs[key]).map(([k, label]) => (
-          <button key={k} onClick={() => setTab(k)} className={clsx("relative shrink-0 whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium", tab === k ? "text-fg" : "text-muted hover:text-fg-soft")}>
+          <button key={k} aria-current={tab === k ? "true" : undefined} onClick={() => setTab(k)} className={clsx("local-tab", tab === k ? "text-fg" : "text-muted hover:text-fg-soft")}>
             {label}
-            {tab === k && <span className="absolute inset-x-2 -bottom-px h-[3px] rounded-full bg-accent" />}
+            {tab === k && <span className="local-tab-marker" />}
           </button>
         ))}
       </nav>
@@ -443,7 +443,7 @@ function TopicEditor({ id }: { id: string }) {
         </div>
       )}
 
-      {tab === "understanding" && allowedTabs.understanding && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} editable={t.capabilities.can_edit} />}
+      {tab === "understanding" && allowedTabs.understanding && <UnderstandingPanel topic={t} draftId={t.draft_version?.id ?? null} draftRevision={v && v.id === t.draft_version?.id ? v.revision : undefined} dirty={dirty} editable={t.capabilities.can_edit} />}
 
       {tab === "monitoring" && allowedTabs.monitoring && <TopicMonitoringPanel key={t.id} topic={t} />}
 

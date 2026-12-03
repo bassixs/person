@@ -8,7 +8,7 @@ import { ApiError, get, post, postOperationIntent, upload } from "../../api/clie
 import type { IndexStatus, KnowledgeItem, KnowledgeItemDetail, Page, SearchOut, SourceOut, TopicListItem } from "../../api/types";
 import { useAuth } from "../../lib/auth";
 import { EXTRACTION_LABEL, fmtBytes, fmtDate } from "../../lib/format";
-import { EmptyState, Field, Modal, Spinner } from "../ui";
+import { EmptyState, Field, Modal, Pagination, Spinner } from "../ui";
 
 const EX_TONE: Record<string, string> = {
   ok: "border-success/40 text-success",
@@ -137,7 +137,13 @@ export function AddMaterialDialog({ open, onOpenChange, presetTopic }: { open: b
         </div>
       ) : (
         <form onSubmit={submit} className="space-y-4">
-          <div className="flex gap-1 rounded-ui border border-line p-1" role="tablist">
+          <div className="flex gap-1 rounded-ui border border-line p-1" role="tablist" aria-label="Способ добавления" onKeyDown={(event) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+            const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+            const index = tabs.indexOf(document.activeElement as HTMLButtonElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+            event.preventDefault(); tabs[next]?.focus(); tabs[next]?.click();
+          }}>
             {(
               [
                 ["file", "Файл", <Upload key="u" className="h-4 w-4" />],
@@ -145,11 +151,12 @@ export function AddMaterialDialog({ open, onOpenChange, presetTopic }: { open: b
                 ["text", "Текст", <FileText key="t" className="h-4 w-4" />],
               ] as [typeof mode, string, ReactNode][]
             ).map(([k, label, icon]) => (
-              <button key={k} type="button" role="tab" aria-selected={mode === k} onClick={() => setMode(k)} className={clsx("btn-sm btn flex-1 justify-center", mode === k ? "bg-elevated text-fg" : "text-muted")}>
+              <button key={k} type="button" role="tab" id={`material-tab-${k}`} aria-controls={`material-panel-${k}`} tabIndex={mode === k ? 0 : -1} aria-selected={mode === k} onClick={() => setMode(k)} className={clsx("btn-sm btn flex-1 justify-center", mode === k ? "bg-elevated text-fg" : "text-muted")}>
                 {icon} {label}
               </button>
             ))}
           </div>
+          <div role="tabpanel" id={`material-panel-${mode}`} aria-labelledby={`material-tab-${mode}`} className="space-y-4">
           {mode === "file" && (
             <Field label="Файл" hint="TXT, MD, CSV, PDF, DOCX, XLSX, PNG, JPG, WEBP — до 20 МБ. Формат проверяется по содержимому." htmlFor="kf">
               <input id="kf" type="file" className="input" onChange={(e) => setFile(e.target.files?.[0] ?? null)} accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.webp" />
@@ -199,6 +206,7 @@ export function AddMaterialDialog({ open, onOpenChange, presetTopic }: { open: b
               {err.message}
             </p>
           )}
+          </div>
           <div className="flex justify-end gap-2">
             <button type="button" className="btn-ghost" onClick={() => onOpenChange(false)}>
               Отмена
@@ -312,8 +320,15 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
   const [q, setQ] = useState("");
   const [dq, setDq] = useState("");
   const [layer, setLayer] = useState("");
-  const [searchParams] = useSearchParams();
-  const [open, setOpen] = useState<string | null>(() => searchParams.get("material"));
+  const [page, setPage] = useState(1);
+  useEffect(() => { setPage(1); }, [topicId, layer, dq]);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const open = searchParams.get("material");
+  const setOpen = (id: string | null) => setSearchParams((previous) => {
+    const next = new URLSearchParams(previous);
+    if (id) next.set("material", id); else next.delete("material");
+    return next;
+  });
   const [addOpen, setAddOpen] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setDq(q.trim()), 300);
@@ -321,8 +336,8 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
   }, [q]);
   const searching = dq.length >= 2;
   const list = useQuery({
-    queryKey: ["knowledge", "list", topicId, layer],
-    queryFn: () => get<Page<KnowledgeItem>>("/knowledge", { topic_id: topicId, layer: layer || undefined, page_size: 200 }),
+    queryKey: ["knowledge", "list", topicId, layer, page],
+    queryFn: ({ signal }) => get<Page<KnowledgeItem>>("/knowledge", { topic_id: topicId, layer: layer || undefined, page, page_size: 50 }, signal),
     enabled: !searching,
     refetchInterval: (q) => pollOperations(q.state.data?.items.some((item) => operationBusy(item)) ?? false, q.state.error),
   });
@@ -426,6 +441,7 @@ export function KnowledgeList({ topicId }: { topicId?: string }) {
           ))}
         </ul>
       )}
+      {!searching && list.data && <Pagination page={page} total={list.data.total} pageSize={50} onChange={setPage} />}
       {open && <ItemDialog id={open} onClose={() => setOpen(null)} />}
       {can("knowledge.add") && <AddMaterialDialog open={addOpen} onOpenChange={setAddOpen} presetTopic={topicId} />}
     </div>

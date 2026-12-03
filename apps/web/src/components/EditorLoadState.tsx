@@ -28,7 +28,8 @@ export function EditorLoadState({ resource, query, empty }: Props) {
     return (
       <ErrorState
         title={'Не удалось загрузить ' + resource}
-        error={new Error(reason)}
+        error={error}
+        message={reason}
         retrying={isFetching}
         onRetry={() => void refetch()}
       />

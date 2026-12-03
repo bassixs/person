@@ -77,7 +77,7 @@ function Nav() {
   const { me } = useAuth();
   return (
     <div className="rp-nav">
-      <div className="rp-nav__bar flex items-center gap-4">
+      <div className="rp-nav__bar flex items-center gap-2 sm:gap-4">
         <a href="#top" className="rp-logo">
           ЛИЧНОСТИ
         </a>
@@ -88,8 +88,14 @@ function Nav() {
             </a>
           ))}
         </nav>
-        <Link to={me ? "/overview" : "/login"} className="rp-btn ml-auto md:ml-0">
-          {me ? "В систему" : "Открыть демо"} <ArrowUpRight className="h-4 w-4" />
+        <details className="relative ml-auto md:hidden">
+          <summary className="rp-btn disclosure">Разделы</summary>
+          <nav aria-label="Разделы отчёта" className="absolute right-0 top-full z-50 mt-2 flex w-48 flex-col rounded-xl border border-line bg-surface p-2 text-sm text-fg shadow-xl">
+            {ANCHORS.map((a) => <a key={a.href} href={a.href} className="rounded-ui px-3 py-2 hover:bg-elevated">{a.label}</a>)}
+          </nav>
+        </details>
+        <Link to={me ? "/overview" : "/login"} className="rp-btn md:ml-0">
+          {me ? "В систему" : "Войти"} <ArrowUpRight className="h-4 w-4" />
         </Link>
       </div>
     </div>
@@ -102,7 +108,7 @@ function Hero({ active, setActive }: { active: number; setActive: (i: number) =>
   return (
     <section id="top" className="relative overflow-hidden pb-10 pt-28 sm:pt-32">
       <div className="rp-wrap text-center">
-        <div className="rp-kicker">Отчёт о проекте · этап 1 из 5 завершён</div>
+        <div className="rp-kicker">Отчёт о проекте на 16 ноября 2026 года</div>
         <h1 className="rp-display mx-auto mt-5 max-w-5xl" style={{ fontSize: "clamp(34px, 4.8vw, 72px)" }}>
           Семь персонажей. <span className="text-[color:var(--signal)]">Одна система</span> проверки.
         </h1>

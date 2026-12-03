@@ -94,6 +94,7 @@ export function Deck({ personas, active, onChange }: { personas: Persona[]; acti
               className="rp-deck__card"
               data-active={isActive}
               aria-pressed={i === active}
+              tabIndex={isActive ? 0 : -1}
               aria-label={`Выбрать персонажа: ${p.name}`}
               style={
                 {

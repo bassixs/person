@@ -9,7 +9,7 @@ import { ApiError, get, post } from "../api/client";
 import type { Page, PersonaDetail, PersonaListItem, PersonaStatus } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { PersonaGameCard } from "../components/PersonaGameCard";
-import { EmptyState, ErrorState, Field, Modal, PageHeader, PersonaAvatar, Spinner, StatusBadge } from "../components/ui";
+import { EmptyState, ErrorState, Field, Modal, PageHeader, Pagination, PersonaAvatar, Spinner, StatusBadge } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { fmtDate, STATUS_LABEL } from "../lib/format";
 
@@ -189,6 +189,9 @@ export function PersonasPage() {
   const statusFilter = readAll ? params.getAll("status") as PersonaStatus[] : [];
   const sort = params.get("sort") ?? "updated_desc";
   const [view, setView] = useState<"cards" | "table">(readView);
+  const [page, setPage] = useState(1);
+  const statusKey = statusFilter.join(",");
+  useEffect(() => { setPage(1); }, [dq, scope, sort, statusKey]);
   const [createOpen, setCreateOpen] = useState(params.get("new") === "1" && can("persona.create"));
 
   // Синхронизация с URL (например, переход из глобального поиска), не мешая набору текста.
@@ -207,8 +210,8 @@ export function PersonasPage() {
     scope === "archive" ? ["archived"] : scope === "pending" ? ["pending_approval"] : statusFilter.length ? statusFilter : undefined;
 
   const list = useQuery({
-    queryKey: ["personas", "list", dq, scope, statusFilter.join(","), sort],
-    queryFn: () => get<Page<PersonaListItem>>("/personas", { q: dq, status: effectiveStatus, sort, page_size: 200 }),
+    queryKey: ["personas", "list", dq, scope, statusFilter.join(","), sort, page],
+    queryFn: ({ signal }) => get<Page<PersonaListItem>>("/personas", { q: dq, status: effectiveStatus, sort, page, page_size: 50 }, signal),
     enabled: allowed,
     placeholderData: (prev) => prev,
   });
@@ -355,7 +358,7 @@ export function PersonasPage() {
       )}
 
       {items.length > 0 && view === "table" && (
-        <div className="panel overflow-x-auto">
+        <div className="panel overflow-x-auto" tabIndex={0} role="region" aria-label="Таблица: прокрутите вправо для просмотра остальных столбцов">
           <table className="w-full min-w-[760px] text-left text-sm">
             <thead className="border-b border-line">
               <tr className="label-mono">
@@ -398,6 +401,7 @@ export function PersonasPage() {
         </div>
       )}
 
+      {list.data && <Pagination page={page} total={list.data.total} pageSize={50} onChange={setPage} />}
       {list.isFetching && !list.isLoading && (
         <div className="fixed bottom-4 right-4 z-30">
           <Spinner label="Обновление…" />

@@ -1,8 +1,10 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
-import { ApiError, post } from "../../api/client";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { ApiError, api, get, pendingOperationIntent, postOperationIntent } from "../../api/client";
 import type { Passport, Proposal } from "../../api/types";
 import { Spinner } from "../ui";
+import { operationError } from "../OperationStatus";
+import { useAuth } from "../../lib/auth";
 
 export interface FieldAssistance {
   personaId: string;
@@ -21,6 +23,22 @@ interface SuggestionsOut {
   context_hash: string;
 }
 
+type SuggestionInput = { version_id: string; expected_revision: number; field_path: string; passport: Passport };
+type SuggestionRequest = { input: SuggestionInput; generate: boolean };
+const generation = { generate: true };
+const isPaymentUncertain = (error: unknown) => error instanceof ApiError && ["payment_outcome_unknown", "payment_confirmation_required"].includes(error.code);
+
+async function readSavedSuggestions(endpoint: string, input: SuggestionInput) {
+  interface Schema { paths?: Record<string, { post?: { parameters?: { name: string; in: string; schema?: { default?: unknown } }[] } }> }
+  const schema = await get<Schema>("/openapi.json");
+  const parameters = schema?.paths?.["/api/v1/personas/{persona_id}/field-suggestions"]?.post?.parameters;
+  // Старый API игнорирует generate и может вызвать модель. Читаем только при известном контракте.
+  if (!parameters?.some((p) => p.in === "query" && p.name === "generate" && p.schema?.default === false)) {
+    throw new ApiError(400, "suggestions_read_unavailable", "Чтение готовых подсказок недоступно на этой версии сервера.");
+  }
+  return api<SuggestionsOut>("POST", endpoint, { query: { generate: false }, body: input });
+}
+
 export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
   assistance: FieldAssistance;
   path: string;
@@ -28,29 +46,41 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
   schemaLabels: Record<string, string>;
 }) {
   const qc = useQueryClient();
+  const { me } = useAuth();
+  const [reportedPaymentUncertain, setPaymentUncertain] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setReady(true), 350);
-    return () => window.clearTimeout(timer);
-  }, []);
-  const q = useQuery({
-    queryKey: ["field-suggestions", a.personaId, a.versionId, a.revision, path, a.passport],
-    queryFn: () => post<SuggestionsOut>(`/personas/${a.personaId}/field-suggestions`, {
-      version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport,
-    }),
-    enabled: ready && a.configured && !a.busy,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
+  const endpoint = `/personas/${a.personaId}/field-suggestions`;
+  const actor = me?.id ?? "";
+  const current: SuggestionInput = { version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport };
+  const key = (input: SuggestionInput) => ["field-suggestions", actor, endpoint, input];
+  const saved = useQuery<SuggestionsOut>({ queryKey: key(current), enabled: false });
+  const request = useMutation({
+    mutationFn: ({ input, generate }: SuggestionRequest) => generate
+      ? postOperationIntent<SuggestionsOut>(actor, endpoint, { query: generation, body: input, scope: path })
+      : readSavedSuggestions(endpoint, input),
     retry: false,
-    retryOnMount: false,
+    onError: (error, { generate }) => {
+      if (generate && isPaymentUncertain(error)) setPaymentUncertain(true);
+    },
+    onSuccess: (result, { input, generate }) => {
+      qc.setQueryData(key(input), result);
+      if (generate && result.proposals.length) {
+        void qc.invalidateQueries({ queryKey: ["proposals", a.personaId] });
+        void qc.invalidateQueries({ queryKey: ["persona", a.personaId] });
+      }
+    },
   });
-  useEffect(() => {
-    if (q.data?.proposals.length) {
-      qc.invalidateQueries({ queryKey: ["proposals", a.personaId] });
-      qc.invalidateQueries({ queryKey: ["persona", a.personaId] });
-    }
-  }, [q.data, qc, a.personaId]);
+  const pendingIntent = actor ? pendingOperationIntent<SuggestionInput>(actor, endpoint, path, generation) : null;
+  const pending = pendingIntent?.body;
+  const paymentUncertain = reportedPaymentUncertain || pendingIntent?.paymentUncertain;
+  const matches = request.variables && JSON.stringify(request.variables.input) === JSON.stringify(current);
+  const error = matches ? request.error : null;
+  const data = saved.data;
+  const disabled = a.busy || request.isPending;
+  const send = (generate: boolean, input = current) => {
+    setApplyError(null);
+    request.mutate({ input, generate });
+  };
 
   const apply = async (id: string) => {
     setApplyError(null);
@@ -62,18 +92,22 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
     <section className="mt-4 space-y-3 rounded-lg border border-line-strong bg-surface p-4" aria-label={`Варианты ИИ: ${label}`}>
       <p className="text-sm font-semibold text-fg">Варианты по легенде и паспорту</p>
       {!a.configured && <p className="text-sm text-muted">ИИ не подключён. Поле можно заполнить вручную.</p>}
-      {a.configured && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
-      {q.isError && (
-        <div role="alert" className="text-sm text-danger">
-          {(q.error as ApiError).message}
-          <button type="button" className="btn-ghost btn-sm ml-2" onClick={() => void q.refetch()}>Повторить</button>
-        </div>
-      )}
-      {q.data?.message && <p className="text-sm text-muted">{q.data.message}</p>}
-      {a.dirty && !!q.data?.proposals.length && (
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-secondary btn-sm" disabled={disabled} onClick={() => send(false)}>Показать готовые</button>
+        {a.configured && !paymentUncertain && !pending && !data?.proposals.length && <button type="button" className="btn-secondary btn-sm" disabled={disabled} onClick={() => send(true)}>Предложить варианты</button>}
+        {pending && !paymentUncertain && <button type="button" className="btn-secondary btn-sm" disabled={disabled} onClick={() => send(true, pending)}>Повторить отправку</button>}
+      </div>
+      {a.configured && !data?.proposals.length && !paymentUncertain && <p className="text-xs text-muted">Создание новых вариантов может быть платным.</p>}
+      {request.isPending && <Spinner label={request.variables.generate ? "ИИ сверяет легенду и заполненные поля…" : "Ищем готовые варианты…"} />}
+      {(error || paymentUncertain) && <p role="alert" className="text-sm text-danger">
+        {paymentUncertain ? "Исход оплаты неизвестен. Можно проверить готовые варианты. Новый запуск недоступен до сверки." : operationError(error, !!request.variables?.generate)}
+      </p>}
+      {data && !request.isPending && !data.proposals.length && <p className="text-sm text-muted">{data.message || "Готовых вариантов для этого поля пока нет."}</p>}
+      {data?.message && !!data.proposals.length && <p className="text-sm text-muted">{data.message}</p>}
+      {a.dirty && !!data?.proposals.length && (
         <p className="text-xs text-muted">Учтены несохранённые правки. При выборе сначала сохранится текущий черновик.</p>
       )}
-      {q.data?.proposals.map((pr) => (
+      {data?.proposals.map((pr) => (
         <article key={pr.id} className="space-y-2 rounded-lg border border-line p-3">
           <p className="whitespace-pre-wrap text-sm font-medium text-fg">
             {Array.isArray(pr.proposed_value) ? pr.proposed_value.join(" · ") : pr.proposed_value}

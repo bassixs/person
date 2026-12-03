@@ -92,7 +92,7 @@ function FindingCard({ f, showTopic }: { f: MonitorFinding; showTopic?: boolean 
       )}
       {manage && (
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <input className="input h-8 max-w-xs flex-1 text-xs" placeholder="Комментарий (необязательно)" value={note} onChange={(e) => setNote(e.target.value)} aria-label="Комментарий к решению" />
+          <input className="input h-8 w-full text-sm sm:max-w-xs sm:flex-1" placeholder="Комментарий (необязательно)" value={note} onChange={(e) => setNote(e.target.value)} aria-label="Комментарий к решению" />
           <button className="btn-primary btn-sm" onClick={() => decide.mutate(true)} disabled={decide.isPending || (edit !== null && edit.trim().length < 3)}>
             <Check className="h-4 w-4" /> {edit !== null ? "Принять с правкой" : "В черновик"}
           </button>
@@ -339,7 +339,7 @@ export function MonitoringOverviewPage() {
           Мониторинг включается редактором для важной утверждённой темы: карточка темы → вкладка «Мониторинг». Остальные темы не отслеживаются.
         </EmptyState>
       ) : (
-        <div className="panel overflow-x-auto">
+        <div className="panel overflow-x-auto" tabIndex={0} role="region" aria-label="Таблица: прокрутите вправо для просмотра остальных столбцов">
           <table className="w-full min-w-[760px] text-left text-sm">
             <thead className="border-b border-line">
               <tr className="label-mono">

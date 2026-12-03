@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Link2, Plus, X } from "lucide-react";
+import { ChevronDown, Link2, Plus, X } from "lucide-react";
 import { useId, useState, type KeyboardEvent } from "react";
 import type { Certainty, PassportField, PassportSchema, SchemaField } from "../../api/types";
 import { FieldSuggestions, type FieldAssistance } from "./FieldSuggestions";
@@ -55,7 +55,7 @@ function TagsInput({
       {!disabled && (
         <input
           id={id}
-          className="min-w-[8rem] flex-1 bg-transparent text-sm text-fg outline-none placeholder:text-muted/70"
+          className="min-w-[8rem] flex-1 bg-transparent text-sm text-fg outline-none placeholder:text-muted"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKey}
@@ -75,6 +75,7 @@ export function FieldEditor({
   onChange,
   readOnly,
   assistance,
+  provenance,
 }: {
   sectionKey: string;
   field: PassportField;
@@ -83,6 +84,7 @@ export function FieldEditor({
   onChange: (f: PassportField) => void;
   readOnly: boolean;
   assistance?: FieldAssistance;
+  provenance?: { quote: string } | null;
 }) {
   const id = useId();
   const [showDeps, setShowDeps] = useState(false);
@@ -112,7 +114,11 @@ export function FieldEditor({
         const target = e.target;
         if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type === "text")) setShowSuggestions(true);
       }}
-      onBlur={(e) => { if (!assistance?.busy && !e.currentTarget.contains(e.relatedTarget)) setShowSuggestions(false); }}
+      onBlur={(e) => {
+        // Taking a pending action out of the tab order may blur its button without moving focus.
+        if (!e.relatedTarget && e.target instanceof HTMLButtonElement) return;
+        if (!assistance?.busy && !e.currentTarget.contains(e.relatedTarget)) setShowSuggestions(false);
+      }}
       onInput={(e) => {
         if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) && e.target.value.trim()) setShowSuggestions(false);
       }}
@@ -126,7 +132,8 @@ export function FieldEditor({
             {schema.source_kinds[field.source_kind]}
           </span>
         )}
-        <div className="flex overflow-hidden rounded-full border border-line-strong" role="radiogroup" aria-label={`Определённость: ${meta.label}`}>
+      </div>
+      <div className="mb-3 grid w-full max-w-sm grid-cols-3 rounded-ui border border-line-strong bg-surface p-0.5" role="radiogroup" aria-label={`Определённость: ${meta.label}`}>
           {(["defined", "hypothesis", "unknown"] as Certainty[]).map((c) => (
             <button
               key={c}
@@ -136,14 +143,13 @@ export function FieldEditor({
               disabled={readOnly || (c !== "unknown" && isEmpty)}
               onClick={() => setCertainty(c)}
               className={clsx(
-                "px-2.5 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed",
-                field.certainty === c ? CERTAINTY_TONE[c] : "text-muted hover:text-fg-soft disabled:opacity-40",
+                "min-h-8 rounded-lg px-1 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed",
+                field.certainty === c ? CERTAINTY_TONE[c] : "text-muted hover:text-fg-soft disabled:text-muted",
               )}
             >
               {schema.certainties[c]}
             </button>
           ))}
-        </div>
       </div>
 
       {meta.type === "tags" ? (
@@ -168,12 +174,13 @@ export function FieldEditor({
         />
       )}
 
+      {provenance && <p className="mt-2 text-sm text-muted">Цитата из исходного описания: «{provenance.quote}»</p>}
       {showSuggestions && isEmpty && (!readOnly || assistance?.busy) && path !== "legend.full_name" && assistance && (
         <FieldSuggestions assistance={assistance} path={path} label={meta.label} schemaLabels={Object.fromEntries(allPaths.map((p) => [p.path, p.label]))} />
       )}
 
       <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-        <label className={clsx("flex items-center gap-1.5", isEmpty ? "text-muted/50" : "text-muted")}>
+        <label className="flex items-center gap-1.5 text-muted">
           <input
             type="checkbox"
             className="h-3.5 w-3.5 accent-[rgb(var(--accent))]"
@@ -183,13 +190,15 @@ export function FieldEditor({
           />
           Подтверждено редактором
         </label>
-        <button type="button" className="flex items-center gap-1 text-muted hover:text-fg-soft" onClick={() => setShowDeps((v) => !v)} aria-expanded={showDeps}>
+        <button type="button" className="inline-flex min-h-8 items-center gap-1.5 font-medium text-fg-soft hover:text-fg" onClick={() => setShowDeps((v) => !v)} aria-expanded={showDeps} aria-controls={`${id}-dependencies`}>
           <Link2 className="h-3.5 w-3.5" />
           Связи: {field.dependencies.length}
+          <ChevronDown className={clsx("h-5 w-5", showDeps && "rotate-180")} aria-hidden />
         </button>
         {field.certainty === "hypothesis" && <span className="text-warning">Гипотеза — не используется как установленный факт</span>}
       </div>
 
+      <div id={`${id}-dependencies`}>
       {showDeps && (
         <div className="mt-3 space-y-2 border-t border-line pt-3 fade-in">
           <div className="flex flex-wrap gap-1.5">
@@ -227,6 +236,7 @@ export function FieldEditor({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

@@ -43,7 +43,7 @@ function buildUrl(path: string, query?: Query) {
 export async function api<T>(
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
-  opts: { body?: unknown; query?: Query; idempotencyKey?: string } = {},
+  opts: { body?: unknown; query?: Query; idempotencyKey?: string; signal?: AbortSignal } = {},
 ): Promise<T> {
   if (IS_DEMO) {
     // Демо-сборка для статического хостинга: запросы обрабатываются в браузере (src/demo/backend.ts).
@@ -68,9 +68,11 @@ export async function api<T>(
       method,
       headers,
       credentials: "same-origin",
+      signal: opts.signal,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
-  } catch {
+  } catch (error) {
+    if (opts.signal?.aborted) throw error;
     throw new ApiError(0, "network", "Сервер недоступен. Проверьте, что API запущен.");
   }
   if (res.status === 204) return undefined as T;
@@ -88,7 +90,7 @@ export async function api<T>(
   return data as T;
 }
 
-export const get = <T>(path: string, query?: Query) => api<T>("GET", path, { query });
+export const get = <T>(path: string, query?: Query, signal?: AbortSignal) => api<T>("GET", path, { query, signal });
 export const post = <T>(path: string, body?: unknown) => api<T>("POST", path, { body });
 export const put = <T>(path: string, body?: unknown) => api<T>("PUT", path, { body });
 export const patch = <T>(path: string, body?: unknown) => api<T>("PATCH", path, { body });
@@ -96,6 +98,7 @@ export const patch = <T>(path: string, body?: unknown) => api<T>("PATCH", path, 
 interface PendingIntent<T> {
   key: string;
   body?: T;
+  paymentUncertain?: boolean;
 }
 
 function intentSlot(actor: string, path: string, scope: string, query?: Query) {
@@ -136,9 +139,12 @@ export async function postOperationIntent<T>(
     if (pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) sessionStorage.removeItem(slot);
     return result;
   } catch (error) {
-    if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408
-        && pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) {
-      sessionStorage.removeItem(slot);
+    if (error instanceof ApiError && pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) {
+      if (["payment_outcome_unknown", "payment_confirmation_required"].includes(error.code)) {
+        sessionStorage.setItem(slot, JSON.stringify({ ...intent, paymentUncertain: true }));
+      } else if (error.status >= 400 && error.status < 500 && error.status !== 408) {
+        sessionStorage.removeItem(slot);
+      }
     }
     throw error;
   }

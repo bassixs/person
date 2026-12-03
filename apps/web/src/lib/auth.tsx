@@ -6,6 +6,8 @@ import type { Me } from "../api/types";
 interface AuthState {
   me: Me | null;
   loading: boolean;
+  error: unknown;
+  retry: () => void;
   can: (perm: string) => boolean;
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -15,7 +17,7 @@ const Ctx = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["me"],
     queryFn: async () => {
       try {
@@ -34,6 +36,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value: AuthState = {
     me: data ?? null,
     loading: isLoading,
+    error,
+    retry: () => { void refetch(); },
     can: (perm) => !!data?.permissions.includes(perm),
     login: async (email, password) => {
       // В демо-сборке вход — выбор демо-роли без пароля (данные только в браузере).

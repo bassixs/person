@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ExternalLink, Globe, Pencil, Plus, RefreshCw, Search } from "lucide-react";
+import { ChevronDown, ExternalLink, Globe, Pencil, Plus, RefreshCw, Search } from "lucide-react";
 import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { ApiError, get, patch, post } from "../../api/client";
 import type { SourceFetchOut, SourceOut } from "../../api/types";
@@ -130,6 +130,7 @@ function SourceDialog({ initial, onClose }: { initial: SourceOut | null; onClose
 function FetchHistory({ id }: { id: string }) {
   const h = useQuery({ queryKey: ["sources", id, "fetches"], queryFn: () => get<SourceFetchOut[]>(`/sources/${id}/fetches`) });
   if (h.isLoading) return <Spinner />;
+  if (h.error) return <ErrorState error={new Error("Не удалось загрузить историю обращений.")} onRetry={() => void h.refetch()} />;
   if (!h.data?.length) return <p className="text-xs text-muted">Обращений ещё не было.</p>;
   return (
     <ul className="space-y-1 text-xs">
@@ -186,9 +187,9 @@ export function SourcesRegistry() {
         </EmptyState>
       )}
       {items.length > 0 && (
-        <div className="panel overflow-x-auto">
-          <table className="w-full min-w-[820px] text-left text-sm">
-            <thead className="border-b border-line">
+        <div className="panel source-registry">
+          <table className="w-full text-left text-sm" role="table" aria-label="Реестр источников">
+            <thead className="hidden border-b border-line lg:table-header-group">
               <tr className="label-mono">
                 <th className="px-4 py-3 font-normal">Источник</th>
                 <th className="px-4 py-3 font-normal">Тип</th>
@@ -198,31 +199,31 @@ export function SourcesRegistry() {
                 <th className="px-2 py-3" />
               </tr>
             </thead>
-            <tbody className="divide-y divide-line">
+            <tbody className="divide-y divide-line" role="rowgroup">
               {items.map((s) => (
                 <Fragment key={s.id}>
-                  <tr className={clsx("transition-colors hover:bg-elevated/50", s.status === "disabled" && "opacity-60")}>
-                    <td className="px-4 py-2.5">
-                      <button className="text-left font-medium text-fg hover:text-accent" onClick={() => setExpanded(expanded === s.id ? null : s.id)}>
-                        {s.name}
+                  <tr className="source-row transition-colors lg:hover:bg-elevated/50" role="row">
+                    <td className="source-name min-w-0 px-4 py-2.5" role="cell">
+                      <button className="inline-flex min-h-9 w-full items-center justify-between gap-2 text-left font-semibold text-fg hover:text-accent" aria-expanded={expanded === s.id} aria-controls={`source-history-${s.id}`} onClick={() => setExpanded(expanded === s.id ? null : s.id)}>
+                        <span className="[overflow-wrap:anywhere]">{s.name}</span><ChevronDown className={clsx("h-5 w-5 shrink-0", expanded === s.id && "rotate-180")} aria-hidden />
                       </button>
                       <div className="flex flex-wrap gap-x-2 text-xs text-muted">
                         {s.url && (
-                          <a href={s.url} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1 hover:text-accent">
-                            {s.url.replace(/^https?:\/\//, "").slice(0, 48)} <ExternalLink className="h-3 w-3" />
+                          <a href={s.url} target="_blank" rel="noreferrer noopener" className="inline-flex min-w-0 max-w-full items-center gap-1 hover:text-accent">
+                            <span className="truncate">{s.url.replace(/^https?:\/\//, "")}</span><ExternalLink className="h-3 w-3 shrink-0" aria-hidden />
                           </a>
                         )}
                         {s.geography && <span>{s.geography}</span>}
                         {s.status === "disabled" && <span className="text-warning">отключён</span>}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 text-xs text-muted">
+                    <td className="px-4 py-2.5 text-xs text-muted" role="cell"><span className="source-cell-label">Тип</span>
                       {SOURCE_KIND_LABEL[s.kind] ?? s.kind}
                       <div>{METHOD_LABEL[s.access_method]}</div>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-xs">{s.priority}</td>
-                    <td className="px-4 py-2.5 font-mono text-xs">{s.items_count}</td>
-                    <td className="px-4 py-2.5 text-xs">
+                    <td className="px-4 py-2.5 text-xs" role="cell"><span className="source-cell-label">Приоритет</span><span className="font-mono">{s.priority}</span></td>
+                    <td className="px-4 py-2.5 text-xs" role="cell"><span className="source-cell-label">Материалов</span><span className="font-mono">{s.items_count}</span></td>
+                    <td className="px-4 py-2.5 text-xs" role="cell"><span className="source-cell-label">Последняя проверка</span>
                       {s.last_checked_at ? (
                         <>
                           <span className="font-mono text-muted">{fmtDateTime(s.last_checked_at)}</span>
@@ -232,30 +233,28 @@ export function SourcesRegistry() {
                         <span className="text-muted">не проверялся</span>
                       )}
                     </td>
-                    <td className="px-2 py-2.5">
+                    <td className="source-actions px-4 py-2.5 lg:px-2" role="cell">
                       {manage && (
-                        <div className="flex justify-end gap-1">
+                        <div className="flex flex-wrap gap-2 lg:justify-end lg:gap-1">
                           {s.url && s.status === "active" && (
-                            <button className="btn-ghost btn-sm" onClick={() => check.mutate(s.id)} disabled={check.isPending && check.variables === s.id} title="Проверить соединение" aria-label="Проверить соединение">
-                              <RefreshCw className={clsx("h-4 w-4", check.isPending && check.variables === s.id && "animate-spin")} />
+                            <button className="btn-secondary btn-sm lg:border-transparent" onClick={() => check.mutate(s.id)} disabled={check.isPending && check.variables === s.id} title="Проверить соединение" aria-label="Проверить соединение">
+                              <RefreshCw className={clsx("h-4 w-4", check.isPending && check.variables === s.id && "animate-spin")} aria-hidden /><span className="lg:hidden">Проверить</span>
                             </button>
                           )}
-                          <button className="btn-ghost btn-sm" onClick={() => setEditing(s)} title="Править" aria-label="Править">
-                            <Pencil className="h-4 w-4" />
+                          <button className="btn-secondary btn-sm lg:border-transparent" onClick={() => setEditing(s)} title="Править" aria-label="Править">
+                            <Pencil className="h-4 w-4" aria-hidden /><span className="lg:hidden">Править</span>
                           </button>
                         </div>
                       )}
                     </td>
                   </tr>
-                  {expanded === s.id && (
-                    <tr>
-                      <td colSpan={6} className="bg-elevated/40 px-4 py-3">
+                  <tr role="row" hidden={expanded !== s.id}>
+                      <td id={`source-history-${s.id}`} role="cell" colSpan={6} className="bg-elevated/40 px-4 py-3">
                         {s.topics && <p className="mb-1 text-xs text-muted">Тематика: {s.topics}</p>}
                         {s.access_notes && <p className="mb-2 text-xs text-muted">Ограничения: {s.access_notes}</p>}
-                        <FetchHistory id={s.id} />
+                        {expanded === s.id && <FetchHistory id={s.id} />}
                       </td>
                     </tr>
-                  )}
                 </Fragment>
               ))}
             </tbody>

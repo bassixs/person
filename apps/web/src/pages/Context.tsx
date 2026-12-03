@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Link, Navigate, Route, Routes } from "react-router-dom";
 import { AccessDenied } from "../components/AccessDenied";
 import { useAuth } from "../lib/auth";
 import { canReadTopics } from "../lib/permissions";
@@ -7,7 +7,7 @@ import { KnowledgeList } from "../components/knowledge/Knowledge";
 import { MonitoringOverviewPage } from "../components/monitoring/Monitoring";
 import { SourcesRegistry } from "../components/knowledge/Sources";
 import { TopicsCatalog } from "../components/topic/TopicsCatalog";
-import { LocalTabs, PageHeader } from "../components/ui";
+import { EmptyState, LocalTabs, PageHeader } from "../components/ui";
 import { TopicEditorPage } from "./TopicEditor";
 
 export function ContextPage() {
@@ -37,6 +37,7 @@ export function ContextPage() {
         {sections.map(({ path, allowed, element }) => (
           <Route key={path} path={path} element={allowed ? element : <AccessDenied />} />
         ))}
+        <Route path="*" element={<EmptyState title="Раздел не найден" action={<Link className="btn-secondary" to="/context">Вернуться к разделу</Link>} />} />
       </Routes>
     </div>
   );

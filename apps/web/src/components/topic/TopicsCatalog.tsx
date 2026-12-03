@@ -7,7 +7,7 @@ import { ApiError, get, post } from "../../api/client";
 import type { Page, TopicDetail, TopicListItem, TopicStatus } from "../../api/types";
 import { useAuth } from "../../lib/auth";
 import { fmtDate, TOPIC_STATUS_LABEL } from "../../lib/format";
-import { EmptyState, ErrorState, Field, Modal, Spinner } from "../ui";
+import { EmptyState, ErrorState, Pagination, Field, Modal, Spinner } from "../ui";
 
 const TONE: Record<TopicStatus, string> = {
   draft: "border-line-strong text-fg-soft",
@@ -88,14 +88,16 @@ export function TopicsCatalog() {
   const [q, setQ] = useState("");
   const [dq, setDq] = useState("");
   const [status, setStatus] = useState<TopicStatus | "">("");
+  const [page, setPage] = useState(1);
+  useEffect(() => { setPage(1); }, [dq, status]);
   const [createOpen, setCreateOpen] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setDq(q), 250);
     return () => clearTimeout(t);
   }, [q]);
   const list = useQuery({
-    queryKey: ["topics", dq, status],
-    queryFn: () => get<Page<TopicListItem>>("/topics", { q: dq, status: status || undefined, page_size: 200 }),
+    queryKey: ["topics", dq, status, page],
+    queryFn: ({ signal }) => get<Page<TopicListItem>>("/topics", { q: dq, status: status || undefined, page, page_size: 50 }, signal),
   });
   const items = list.data?.items ?? [];
   return (
@@ -143,7 +145,7 @@ export function TopicsCatalog() {
       )}
 
       {items.length > 0 && (
-        <div className="panel overflow-x-auto">
+        <div className="panel overflow-x-auto" tabIndex={0} role="region" aria-label="Таблица: прокрутите вправо для просмотра остальных столбцов">
           <table className="w-full min-w-[760px] text-left text-sm">
             <thead className="border-b border-line">
               <tr className="label-mono">
@@ -190,6 +192,7 @@ export function TopicsCatalog() {
           </table>
         </div>
       )}
+      {list.data && <Pagination page={page} total={list.data.total} pageSize={50} onChange={setPage} />}
       {can("topic.create") && <CreateTopic open={createOpen} onOpenChange={setCreateOpen} />}
     </div>
   );

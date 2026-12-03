@@ -47,8 +47,8 @@ function ResultRow({ r, baseline }: { r: LabResult; baseline?: LabResult }) {
   const [open, setOpen] = useState(r.verdict !== "pass");
   return (
     <li className="border-t border-line py-3 first:border-t-0">
-      <button className="flex w-full items-start gap-3 text-left" onClick={() => setOpen((x) => !x)} aria-expanded={open}>
-        <span className={clsx("mt-1.5 h-2 w-2 shrink-0 rounded-full", V[r.verdict].dot)} />
+      <button className="flex min-h-10 w-full items-center gap-3 text-left" onClick={() => setOpen((x) => !x)} aria-expanded={open}>
+        <span className={clsx("h-2 w-2 shrink-0 rounded-full", V[r.verdict].dot)} />
         <span className="min-w-0 flex-1 text-sm text-fg-soft">{r.prompt}</span>
         <span className="flex shrink-0 items-center gap-1.5">
           {baseline && baseline.verdict !== r.verdict && (
@@ -57,7 +57,7 @@ function ResultRow({ r, baseline }: { r: LabResult; baseline?: LabResult }) {
             </span>
           )}
           <VerdictChip v={r.verdict} />
-          <ChevronDown className={clsx("h-4 w-4 text-muted transition-transform", open && "rotate-180")} />
+          <ChevronDown className={clsx("h-5 w-5 shrink-0 text-muted transition-transform", open && "rotate-180")} aria-hidden />
         </span>
       </button>
       {open && (
