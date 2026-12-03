@@ -205,7 +205,11 @@ it("сохраняет поздний ввод при завершении от�
   await waitFor(() => expect(finish).toBeDefined());
   fireEvent.change(field, { target: { value: "Более поздняя правка" } });
   expect(screen.getByRole("combobox", { name: "Версия" })).toBeDisabled();
-  await act(async () => { finish?.(json({ ...version, passport: { ...version.passport, sections: { ...version.passport.sections, legend: { ...version.passport.sections.legend, narrative: "Сохранённый текст" } } }, updated_at: "2026-01-01T00:00:00Z" })); });
+  await act(async () => { finish?.(json({ ...version, revision: 3, passport: { ...version.passport, sections: { ...version.passport.sections, legend: { ...version.passport.sections.legend, narrative: "Сохранённый текст" } } }, updated_at: "2026-01-01T00:00:00Z" })); });
   expect(field).toHaveValue("Более поздняя правка");
   expect(screen.getByText("Есть несохранённые правки")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(writes().filter(([, options]) => options?.method === "PUT")).toHaveLength(2));
+  const second = writes().filter(([, options]) => options?.method === "PUT")[1][1];
+  expect(JSON.parse(String(second?.body))).toMatchObject({ expected_revision: 3, passport: { sections: { legend: { narrative: "Более поздняя правка" } } } });
 });

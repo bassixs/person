@@ -73,7 +73,7 @@ function Refs({ refs }: { refs: Ref[] }) {
   );
 }
 
-export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicDetail; draftId: string | null; editable: boolean }) {
+export function UnderstandingPanel({ topic, draftId, draftRevision, editable, dirty }: { topic: TopicDetail; draftId: string | null; draftRevision?: number; editable: boolean; dirty: boolean }) {
   const qc = useQueryClient();
   const { me } = useAuth();
   const [applied, setApplied] = useState<Set<string>>(new Set());
@@ -90,10 +90,10 @@ export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicD
     },
   });
   const apply = useMutation({
-    mutationFn: ({ kind, index }: { kind: Kind; index: number }) => post(`/topics/${topic.id}/understanding/${ov.data!.latest!.id}/apply`, { kind, index }),
-    onSuccess: (_d, v) => {
+    mutationFn: ({ kind, index }: { kind: Kind; index: number }) => post(`/topics/${topic.id}/understanding/${ov.data!.latest!.id}/apply`, { kind, index, expected_revision: draftRevision }),
+    onSuccess: async (_d, v) => {
       setApplied((s) => new Set(s).add(`${v.kind}:${v.index}`));
-      qc.invalidateQueries({ queryKey: ["topic-version", topic.id] });
+      await qc.invalidateQueries({ queryKey: ["topic-version", topic.id] });
       qc.invalidateQueries({ queryKey: ["topic", topic.id] });
       qc.invalidateQueries({ queryKey: ["topic-understanding", topic.id] });
       qc.invalidateQueries({ queryKey: ["topic-history", topic.id] });
@@ -106,7 +106,7 @@ export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicD
   const run = o.latest;
   const busy = operationBusy(run, run?.status === "queued" || run?.status === "running");
   const card = run?.status === "done" ? run.card : null;
-  const canApply = editable && !!run && run.version_id === draftId;
+  const canApply = editable && !dirty && !!draftRevision && !!run && run.version_id === draftId;
 
   const ApplyBtn = ({ kind, index, label }: { kind: Kind; index: number; label: string }) => {
     if (!canApply) return null;
@@ -140,6 +140,7 @@ export function UnderstandingPanel({ topic, draftId, editable }: { topic: TopicD
       </div>
       {!o.available && <p className="text-sm text-warning">ИИ не подключён: карточка понимания недоступна.</p>}
       {start.error && <p className="text-sm text-danger">{operationError(start.error, true)}</p>}
+      {dirty && <p className="text-sm text-warning">Сначала сохраните изменения досье.</p>}
       {apply.error && <p className="text-sm text-danger">{(apply.error as ApiError).message}</p>}
 
       {!run && o.available && (

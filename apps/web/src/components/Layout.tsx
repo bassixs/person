@@ -38,7 +38,7 @@ function GlobalSearch({ onDone }: { onDone?: () => void }) {
         value={q}
         onChange={(e) => setQ(e.target.value)}
         placeholder="Поиск личностей…"
-        aria-label="Глобальный поиск"
+        aria-label="Поиск личностей"
         className="input h-9 w-full pl-8 lg:w-56"
       />
     </form>
@@ -116,7 +116,7 @@ function Notifications() {
 }
 
 function UserMenu() {
-  const { me, logout } = useAuth();
+  const { me } = useAuth();
   const nav = useNavigate();
   if (!me) return null;
   return (
@@ -152,10 +152,7 @@ function UserMenu() {
             <Info className="h-4 w-4" /> О проекте
           </DM.Item>
           <DM.Item
-            onSelect={async () => {
-              await logout();
-              nav("/login");
-            }}
+            onSelect={() => nav("/logout")}
             className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-sm text-fg-soft outline-none data-[highlighted]:bg-elevated"
           >
             <LogOut className="h-4 w-4" /> Выйти
@@ -198,7 +195,7 @@ export function TopNav() {
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-1.5 md:ml-0">
-          {readPersonas && <div className="hidden lg:block"><GlobalSearch /></div>}
+          {readPersonas && <><div className="hidden lg:block"><GlobalSearch /></div><Link to="/personas" className="btn-ghost hidden h-9 w-9 px-0 md:inline-flex lg:hidden" aria-label="Поиск личностей"><Search className="h-4 w-4" /></Link></>}
           <Notifications />
           <UserMenu />
           <button
@@ -237,9 +234,10 @@ export function TopNav() {
 export function AppLayout() {
   return (
     <>
+      <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:bg-surface focus:p-3">Перейти к содержимому</a>
       <Ambient />
       <TopNav />
-      <main className="relative z-10 pb-16" style={{ paddingTop: "calc(var(--nav-height) + 40px)" }}>
+      <main id="main-content" tabIndex={-1} className="relative z-10 pb-16" style={{ paddingTop: "calc(var(--nav-height) + 40px)" }}>
         {IS_DEMO && <DemoBanner />}
         <Outlet />
       </main>

@@ -34,6 +34,10 @@ export function pollOperations(active: boolean, error: unknown): number | false 
 export function operationError(error: unknown, sending = false): string {
   if (!(error instanceof ApiError)) return "Операция недоступна. Попробуйте ещё раз.";
   switch (error.code) {
+    case "ai_budget_exhausted": return "Лимит расходов исчерпан. Обратитесь к администратору.";
+    case "ai_budget_uncertain": return "Есть несверенные расходы. Новый запрос недоступен до уточнения.";
+    case "ai_price_unavailable": return "Стоимость запроса не подтверждена. Попробуйте позже.";
+    case "ai_budget_not_configured": return "Лимит расходов не настроен. Обратитесь к администратору.";
     case "operation_changed": return "Состояние изменилось. Обновите статус перед новым решением.";
     case "retry_already_authorized": return "Другой сотрудник уже разрешил повтор. Показан принятый запуск.";
     case "payment_confirmation_required": return "Исход оплаты предыдущего запуска неизвестен. Обновите статус операции.";

@@ -1,13 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, post } from "../../api/client";
+import { ApiError, postOperationIntent } from "../../api/client";
 import type { Passport, PassportField, PassportSchema, Proposal } from "../../api/types";
 import { FieldEditor } from "./FieldEditor";
 
 vi.mock("../../api/client", async (original) => ({
-  ...await original<typeof import("../../api/client")>(), post: vi.fn(),
+  ...await original<typeof import("../../api/client")>(), postOperationIntent: vi.fn(),
 }));
+vi.mock("../../lib/auth", () => ({ useAuth: () => ({ me: { id: "editor" } }) }));
 const schema: PassportSchema = {
   schema_version: 1, source_kinds: { original_legend: "Легенда", editor: "Редактор", ai_suggestion: "ИИ" },
   certainties: { defined: "Определено", hypothesis: "Гипотеза", unknown: "Неизвестно" },
@@ -32,15 +33,15 @@ function setup({ field = empty, readOnly = false, dirty = false } = {}) {
       configured: true, busy: false, onApply }} /></QueryClientProvider>);
   return { input: screen.getByLabelText("Род занятий"), onApply };
 }
-beforeEach(() => { vi.mocked(post).mockReset(); vi.mocked(post).mockResolvedValue(result); });
+beforeEach(() => { vi.mocked(postOperationIntent).mockReset(); vi.mocked(postOperationIntent).mockResolvedValue(result); });
 afterEach(() => { cleanup(); clients.splice(0).forEach((client) => client.clear()); });
 
 describe("Подсказки пустого поля", () => {
   it("по фокусу показывает варианты с опорой и ничего не принимает автоматически", async () => {
     const { input, onApply } = setup();
-    expect(post).not.toHaveBeenCalled();
+    expect(postOperationIntent).not.toHaveBeenCalled();
     fireEvent.focus(input);
-    expect(post).not.toHaveBeenCalled();
+    expect(postOperationIntent).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByText("Работа с книгами")).toBeInTheDocument();
     expect(screen.getByText(/Исходная легенда: «любовь к книгам»/)).toBeInTheDocument();
@@ -55,7 +56,7 @@ describe("Подсказки пустого поля", () => {
     fireEvent.focus(input);
     fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByRole("button", { name: "Сохранить черновик и выбрать" })).toBeInTheDocument();
-    expect(post).toHaveBeenCalledWith("/personas/persona-1/field-suggestions", expect.objectContaining({ passport, field_path: "legend.occupation", expected_revision: 3 }));
+    expect(postOperationIntent).toHaveBeenCalledWith("editor", "/personas/persona-1/field-suggestions", expect.objectContaining({ body: expect.objectContaining({ passport, field_path: "legend.occupation", expected_revision: 3 }), query: { generate: true } }));
   });
 
   it("повторный фокус использует готовые варианты без нового вызова модели", async () => {
@@ -67,21 +68,21 @@ describe("Подсказки пустого поля", () => {
     fireEvent.focus(input);
     fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     await screen.findByText("Работа с книгами");
-    expect(post).toHaveBeenCalledTimes(1);
+    expect(postOperationIntent).toHaveBeenCalledTimes(1);
   });
 
   it("не вызывает ИИ для заполненного поля или режима просмотра", () => {
     const { input } = setup({ field: { ...empty, value: "Библиотекарь", certainty: "defined" } });
     fireEvent.focus(input);
-    expect(post).not.toHaveBeenCalled();
+    expect(postOperationIntent).not.toHaveBeenCalled();
     cleanup();
     const view = setup({ readOnly: true });
     fireEvent.focus(view.input);
-    expect(post).not.toHaveBeenCalled();
+    expect(postOperationIntent).not.toHaveBeenCalled();
   });
 
   it("показывает честное отсутствие данных", async () => {
-    vi.mocked(post).mockResolvedValue({ proposals: [], message: "Профессия из легенды неизвестна", context_hash: "hash" });
+    vi.mocked(postOperationIntent).mockResolvedValue({ proposals: [], message: "Профессия из легенды неизвестна", context_hash: "hash" });
     fireEvent.focus(setup().input);
     fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByText("Профессия из легенды неизвестна")).toBeInTheDocument();
@@ -89,7 +90,7 @@ describe("Подсказки пустого поля", () => {
   });
 
   it("показывает ошибку и повторяет запрос по кнопке", async () => {
-    vi.mocked(post).mockRejectedValueOnce(new ApiError(503, "llm_not_configured", "ИИ недоступен"));
+    vi.mocked(postOperationIntent).mockRejectedValueOnce(new ApiError(503, "llm_not_configured", "ИИ недоступен"));
     fireEvent.focus(setup().input);
     fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("ИИ недоступен");

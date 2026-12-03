@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Bot,
   CheckCircle2,
+  ChevronDown,
   FlaskConical,
   GitBranchPlus,
   History,
@@ -200,8 +201,10 @@ function PersonaEditor({ id }: { id: string }) {
   const [tab, setTab] = useState<Tab>("passport");
   const [section, setSection] = useState("legend");
   const [versionId, setVersionId] = useState<string | null>(null);
+  const [pendingVersion, setPendingVersion] = useState<string | null>(null);
   const [edit, setEdit] = useState<{ versionId: string; revision: number; passport: Passport } | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
+  const [conflictLoaded, setConflictLoaded] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [activateOpen, setActivateOpen] = useState(false);
@@ -249,7 +252,7 @@ function PersonaEditor({ id }: { id: string }) {
       qc.invalidateQueries({ queryKey: ["persona-history", id] });
     },
     onError: (e: ApiError) => {
-      if (e.code === "revision_conflict") setConflict(e.message);
+      if (e.code === "revision_conflict") { setConflict(e.message); setConflictLoaded(false); }
       else if (e.code === "validation_error" && Array.isArray(e.details))
         setSaveError(`${e.message}: ${(e.details as { message: string }[]).map((d) => d.message).join("; ")}`);
       else setSaveError(e.message);
@@ -341,10 +344,13 @@ function PersonaEditor({ id }: { id: string }) {
 
   const leaveDialog = (
     <UnsavedChangesDialog
-      open={blocker.state === "blocked"}
+      open={blocker.state === "blocked" || pendingVersion !== null}
       description="Если уйти со страницы, изменения паспорта будут потеряны."
-      onStay={() => blocker.reset?.()}
-      onDiscard={() => blocker.proceed?.()}
+      saving={save.isPending}
+      error={save.error ? "Не удалось сохранить изменения. Попробуйте ещё раз." : undefined}
+      onStay={() => { blocker.reset?.(); setPendingVersion(null); }}
+      onDiscard={() => { setEdit(null); if (pendingVersion) { setVersionId(pendingVersion); setPendingVersion(null); } else blocker.proceed?.(); }}
+      onSave={() => save.mutate(undefined, { onSuccess: () => { if (pendingVersion) { setVersionId(pendingVersion); setPendingVersion(null); } else blocker.proceed?.(); } })}
     />
   );
   const sch = editorDataUnavailable(schema.error) ? undefined : schema.data;
@@ -397,7 +403,7 @@ function PersonaEditor({ id }: { id: string }) {
             )}
           >
             <span className="w-4 font-mono text-[11px] text-muted">{i + 1}</span>
-            <span className="flex-1 truncate">{s.title}</span>
+            <span className="min-w-0 flex-1 leading-snug">{s.title}</span>
             {(secIssues[s.key] ?? 0) > 0 && (
               <span className="rounded-full bg-warning/15 px-1.5 text-[10px] font-bold text-warning" title="Замечания актуальной проверки целостности">
                 {`!${secIssues[s.key]}`}
@@ -435,7 +441,7 @@ function PersonaEditor({ id }: { id: string }) {
                 className="input h-7 w-auto py-0 font-mono text-xs"
                 value={vid}
                 onChange={(e) => {
-                  if (dirty && !window.confirm("Есть несохранённые правки. Переключить версию и потерять их?")) return;
+                  if (dirty) { setPendingVersion(e.target.value); return; }
                   setEdit(null);
                   setConflict(null);
                   setSaveError(null);
@@ -524,13 +530,16 @@ function PersonaEditor({ id }: { id: string }) {
             onClick={async () => {
               const result = await version.refetch();
               if (result.isSuccess && result.data?.id === vid) {
-                setEdit((current) => current === edit ? null : current);
-                setConflict(null);
+                setConflict("Актуальная версия загружена. Ваши правки сохранены на экране. Скопируйте их перед заменой.");
+                setConflictLoaded(true);
               }
             }}
           >
             Загрузить актуальную версию
           </button>
+          {currentEdit && <button className="btn-secondary btn-sm" onClick={() => void navigator.clipboard.writeText(JSON.stringify(currentEdit.passport, null, 2))}>Скопировать мои правки</button>}
+          {currentEdit && <button className="btn-secondary btn-sm" disabled={!conflictLoaded} onClick={() => { if (window.confirm("Заменить ваши несохранённые правки актуальной версией?")) { setEdit(null); setConflict(null); } }}>Отбросить мои правки</button>}
+          {conflictLoaded && v && <details className="basis-full text-sm"><summary className="cursor-pointer font-semibold">Посмотреть актуальную версию</summary>{sch.sections.map((section) => <div key={section.key} className="mt-3"><h3 className="font-medium">{section.title}</h3>{section.fields.map((field) => { const value = v.passport.sections[section.key]?.fields[field.key]?.value; return <p key={field.key}>{field.label}: {Array.isArray(value) ? value.join(", ") : value || "Не заполнено"}</p>; })}{v.passport.sections[section.key]?.narrative && <p>Описание: {v.passport.sections[section.key].narrative}</p>}</div>)}</details>}
         </div>
       )}
       {submit.error && (
@@ -548,13 +557,22 @@ function PersonaEditor({ id }: { id: string }) {
       )}
 
       {/* Вкладки рабочей карточки */}
-      <div className="mb-5 flex items-center gap-1 overflow-x-auto overflow-y-hidden border-b border-line" role="tablist">
+      <div className="mb-5 flex items-center gap-1 overflow-x-auto overflow-y-hidden border-b border-line" role="tablist" aria-label="Разделы личности" onKeyDown={(event) => {
+        if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+        const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        const current = tabs.indexOf(document.activeElement as HTMLButtonElement);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        event.preventDefault(); tabs[next]?.focus(); tabs[next]?.click();
+      }}>
         {TABS.filter((t) => readAll || t.key === "passport").map((t) => (
           <button
             key={t.key}
             role="tab"
+            id={`persona-tab-${t.key}`}
+            aria-controls={`persona-panel-${t.key}`}
+            tabIndex={tab === t.key ? 0 : -1}
             aria-selected={tab === t.key}
-            onClick={() => setTab(t.key)}
+            onClick={(event) => { setTab(t.key); event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }}
             className={clsx("relative whitespace-nowrap px-3 pb-2.5 pt-1 text-sm font-medium", tab === t.key ? "text-fg" : "text-muted hover:text-fg-soft")}
           >
             {t.label}
@@ -566,11 +584,12 @@ function PersonaEditor({ id }: { id: string }) {
         ))}
       </div>
 
+      <div role="tabpanel" id={`persona-panel-${tab}`} aria-labelledby={`persona-tab-${tab}`}>
       {tab === "passport" && (
         <div className="mb-4 flex gap-2 xl:hidden">
           <button className="btn-secondary min-w-0 flex-1 justify-start lg:hidden" onClick={() => setDrawer("nav")}>
             <PanelLeft className="h-4 w-4 shrink-0" />
-            <span className="truncate">{sec.title}</span>
+            <span className="truncate">{sec.title}</span><ChevronDown className="ml-auto h-4 w-4 shrink-0" aria-hidden />
           </button>
           {readAll && <button className="btn-secondary shrink-0" onClick={() => setDrawer("ai")} aria-label="ИИ-ассистент">
             <PanelRight className="h-4 w-4" />
@@ -604,6 +623,7 @@ function PersonaEditor({ id }: { id: string }) {
                     sectionKey={sec.key}
                     meta={f}
                     schema={sch}
+                    provenance={!dirty ? v?.profile_provenance?.[`${sec.key}.${f.key}`] : null}
                     field={local.sections[sec.key].fields[f.key]}
                     onChange={(nf) => updateField(f.key, nf)}
                     readOnly={readOnly}
@@ -729,6 +749,7 @@ function PersonaEditor({ id }: { id: string }) {
         </div>
       )}
 
+      </div>
       {/* Drawer для узких экранов */}
       <Modal open={drawer !== null} onOpenChange={(o) => !o && setDrawer(null)} title={drawer === "nav" ? "Разделы паспорта" : "ИИ-ассистент"}>
         {drawer === "nav" ? SectionNav : readAll && <AiPanel

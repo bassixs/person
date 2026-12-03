@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { ApiError, post } from "../../api/client";
+import { ApiError, postOperationIntent } from "../../api/client";
 import type { Passport, Proposal } from "../../api/types";
 import { Spinner } from "../ui";
+import { useAuth } from "../../lib/auth";
 
 export interface FieldAssistance {
   personaId: string;
@@ -28,14 +29,15 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
   schemaLabels: Record<string, string>;
 }) {
   const qc = useQueryClient();
+  const { me } = useAuth();
   const [applyError, setApplyError] = useState<string | null>(null);
-  const [ready, setReady] = useState(false);
+  const [intent, setIntent] = useState<{ version_id: string; expected_revision: number; field_path: string; passport: Passport } | null>(null);
   const q = useQuery({
-    queryKey: ["field-suggestions", a.personaId, a.versionId, a.revision, path, a.passport],
-    queryFn: () => post<SuggestionsOut>(`/personas/${a.personaId}/field-suggestions`, {
-      version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport,
+    queryKey: ["field-suggestions", a.personaId, intent],
+    queryFn: () => postOperationIntent<SuggestionsOut>(me?.id ?? "", `/personas/${a.personaId}/field-suggestions`, {
+      query: { generate: true }, body: intent, scope: path,
     }),
-    enabled: ready && a.configured && !a.busy,
+    enabled: !!intent && a.configured && !a.busy,
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     retry: false,
@@ -58,9 +60,9 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
     <section className="mt-4 space-y-3 rounded-lg border border-line-strong bg-surface p-4" aria-label={`Варианты ИИ: ${label}`}>
       <p className="text-sm font-semibold text-fg">Варианты по легенде и паспорту</p>
       {!a.configured && <p className="text-sm text-muted">ИИ не подключён. Поле можно заполнить вручную.</p>}
-      {a.configured && !ready && <button type="button" className="btn-secondary btn-sm" disabled={a.busy} onClick={() => setReady(true)}>Предложить варианты</button>}
-      {a.configured && !ready && <p className="text-xs text-muted">Запрос к ИИ может быть платным.</p>}
-      {a.configured && ready && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
+      {a.configured && !intent && <button type="button" className="btn-secondary btn-sm" disabled={a.busy} onClick={() => setIntent({ version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport })}>Предложить варианты</button>}
+      {a.configured && !intent && <p className="text-xs text-muted">Запрос к ИИ может быть платным.</p>}
+      {a.configured && !!intent && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
       {q.isError && (
         <div role="alert" className="text-sm text-danger">
           {(q.error as ApiError).message}
