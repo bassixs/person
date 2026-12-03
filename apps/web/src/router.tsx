@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Navigate, Outlet, createBrowserRouter, useLocation } from "react-router-dom";
 import { AppLayout } from "./components/Layout";
 import { ErrorState, Spinner } from "./components/ui";
@@ -16,11 +16,16 @@ const TasksPage = lazy(() => import("./pages/Tasks").then((module) => ({ default
 function LogoutPage() {
   const { logout } = useAuth();
   const started = useRef(false);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    void logout();
+    void logout().catch(() => setFailed(true));
   }, [logout]);
+  if (failed) return <ErrorState title="Не удалось выйти" error={new Error("Сервис временно недоступен. Повторите попытку.")} onRetry={() => {
+    setFailed(false);
+    void logout().catch(() => setFailed(true));
+  }} />;
   return <Spinner label="Выходим…" />;
 }
 
@@ -34,7 +39,7 @@ function RequireAuth() {
       </div>
     );
   if (error) return <div className="shell pt-8"><ErrorState title="Не удалось проверить вход" error={new Error("Сервис временно недоступен. Повторите попытку.")} onRetry={retry} /></div>;
-  if (!me) return <Navigate to="/login" replace state={{ from: loc.pathname + loc.search }} />;
+  if (!me) return <Navigate to="/login" replace state={loc.pathname === "/logout" ? undefined : { from: loc.pathname + loc.search }} />;
   return <Outlet />;
 }
 

@@ -232,4 +232,9 @@ test("отмена выхода сохраняет сессию и позвол�
   await expect(page).toHaveURL(/\/login$/);
   expect(logout).toHaveLength(1);
   expect((await page.request.get("/api/v1/auth/me")).status()).toBe(401);
+  await page.getByLabel("Рабочий email").fill(email!);
+  await page.getByLabel("Пароль").fill(password!);
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await expect(page).toHaveURL(/\/overview$/);
+  expect(logout).toHaveLength(1);
 });

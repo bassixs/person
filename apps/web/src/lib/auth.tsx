@@ -48,13 +48,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       qc.setQueryData(["me"], me);
     },
     logout: async () => {
-      try {
-        await post("/auth/logout");
-      } finally {
-        setCsrfToken(null);
-        qc.clear();
-        qc.setQueryData(["me"], null);
-      }
+      await post("/auth/logout");
+      await qc.cancelQueries();
+      setCsrfToken(null);
+      qc.setQueryData(["me"], null);
+      // Preserve the active auth observer so RequireAuth sees the session change.
+      qc.removeQueries({ predicate: (query) => query.queryKey[0] !== "me" });
+      qc.getMutationCache().clear();
     },
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
