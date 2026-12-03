@@ -41,6 +41,11 @@ describe("FieldEditor", () => {
     expect(screen.getByText("Исходная легенда")).toBeInTheDocument();
   });
 
+  it("показывает цитату подтверждённого происхождения", () => {
+    render(<FieldEditor sectionKey="legend" field={{ ...unknown, value: "Фермер", certainty: "defined" }} meta={schema.sections[0].fields[0]} schema={schema} onChange={vi.fn()} readOnly provenance={{ quote: "Работает на ферме" }} />);
+    expect(screen.getByText(/Цитата из исходного описания: «Работает на ферме»/)).toBeInTheDocument();
+  });
+
   it("в режиме чтения поле не редактируется", () => {
     setup({ ...unknown, value: "x", certainty: "defined" }, true);
     expect(screen.getByLabelText("Род занятий")).toHaveAttribute("readonly");
