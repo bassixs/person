@@ -15,7 +15,7 @@ from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import audit
+from app import audit, jobs
 from app.ai import interviewer as skill
 from app.ai.client import SkillCall, run_skill
 from app.deps import Principal
@@ -96,6 +96,7 @@ def active_session(db: Session, persona: Persona) -> InterviewSession | None:
 def start(
     db: Session, p: Principal, persona: Persona, request: Request | None = None
 ) -> InterviewSession:
+    jobs.lock_persona(db, persona)
     version = _draft(db, persona)
     existing = active_session(db, persona)
     if existing is not None:
@@ -143,6 +144,8 @@ def submit_round(
     finish: bool,
     request: Request | None = None,
 ) -> list[ChangeProposal]:
+    jobs.lock_persona(db, persona)
+    db.refresh(s)
     if s.status != "active":
         raise ApiError(409, "interview_completed", "Интервью уже завершено")
     version = _draft(db, persona)
@@ -150,12 +153,11 @@ def submit_round(
         raise ApiError(409, "interview_outdated", "Черновик сменился: начните новое интервью")
     current = [q for q in s.questions if q.round_no == s.rounds]
     by_id = {a.question_id: a for a in answers}
-    missing = [q for q in current if q.id not in by_id]
-    if missing:
+    if len(by_id) != len(answers) or set(by_id) != {q.id for q in current}:
         raise ApiError(
             422,
             "answers_incomplete",
-            "Ответьте, отметьте «неизвестно» или пропустите каждый вопрос раунда",
+            "Передайте ровно по одному ответу на каждый вопрос текущего раунда",
         )
     now = datetime.now(UTC)
     for q in current:
@@ -238,6 +240,10 @@ def complete(
     db: Session, p: Principal, s: InterviewSession, request: Request | None = None
 ) -> None:
     """Досрочное завершение без обработки текущего раунда: вопросы помечаются пропущенными."""
+    persona = db.get(Persona, s.persona_id)
+    if persona is not None:
+        jobs.lock_persona(db, persona)
+    db.refresh(s)
     if s.status != "active":
         return
     now = datetime.now(UTC)

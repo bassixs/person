@@ -44,19 +44,7 @@ class AitunnelDecisions:
     def decide(
         self, state: Any, questions: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        r = httpx.post(
-            self.url,
-            headers={"Authorization": f"Bearer {self.key}"},
-            json={"model": self.model, "state": state, "questions": questions},
-            timeout=30,
-        )
-        if r.status_code != 200:
-            raise DecisionsUnavailable(f"HTTP {r.status_code}")
-        d = r.json()
-        if not isinstance(d, dict):
-            raise DecisionsUnavailable("Некорректный формат ответа Decisions")
-        usage = d.get("usage")
-        return d.get("answers", {}), usage if isinstance(usage, dict) else {}
+        raise DecisionsUnavailable("ИИ-операция требует финансового допуска")
 
 
 _override: DecisionsProvider | None = None
@@ -136,6 +124,9 @@ def decide(
             ),
             decode,
         )
+
+    if isinstance(provider, AitunnelDecisions):
+        raise DecisionsUnavailable("ИИ-операция требует финансового допуска")
 
     started = time.perf_counter()
     error: str | None = None

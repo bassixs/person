@@ -14,6 +14,11 @@ import zipfile
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
+MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 4096
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_PDF_PAGES = 250
 MAX_TEXT_CHARS = 2_000_000
 MAX_XLSX_ROWS = 20_000
 
@@ -63,8 +68,25 @@ def _looks_html(text: str) -> bool:
     return "<html" in head or "<!doctype html" in head or "<body" in head
 
 
+def _archive_names(data: bytes) -> set[str]:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        members = archive.infolist()
+        if (
+            len(members) > MAX_ARCHIVE_MEMBERS
+            or sum(member.file_size for member in members) > MAX_ARCHIVE_BYTES
+            or any(
+                member.file_size > MAX_ARCHIVE_MEMBER_BYTES or member.flag_bits & 1
+                for member in members
+            )
+        ):
+            raise UnsupportedFormat("Архив зашифрован или превышает пределы распаковки")
+        return set(archive.namelist())
+
+
 def detect(data: bytes, filename: str = "", content_type: str = "") -> str:
     """Возвращает вид материала по сигнатуре; расширение уточняет только текстовые форматы."""
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise UnsupportedFormat("Документ превышает предел размера")
     if data.startswith(b"%PDF"):
         return "pdf"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -75,7 +97,7 @@ def detect(data: bytes, filename: str = "", content_type: str = "") -> str:
         return "webp"
     if data.startswith(b"PK\x03\x04"):
         try:
-            names = set(zipfile.ZipFile(io.BytesIO(data)).namelist())
+            names = _archive_names(data)
         except zipfile.BadZipFile as e:
             raise UnsupportedFormat("Повреждённый архив") from e
         if "word/document.xml" in names:
@@ -137,13 +159,21 @@ def _normalize(text: str) -> str:
     text = re.sub(r"[ \t ]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()[:MAX_TEXT_CHARS]
+    return text.strip()
 
 
 def _result(kind: str, text: str, note_ok: str = "Текст извлечён") -> Extracted:
     text = _normalize(text)
     if not text:
         return Extracted(kind, KINDS[kind], "", "failed", "Текст не найден: документ пустой")
+    if len(text) > MAX_TEXT_CHARS:
+        return Extracted(
+            kind,
+            KINDS[kind],
+            text[:MAX_TEXT_CHARS],
+            "partial",
+            f"Текст обрезан до {MAX_TEXT_CHARS} символов",
+        )
     return Extracted(kind, KINDS[kind], text, "ok", note_ok)
 
 
@@ -199,11 +229,18 @@ def _pdf(data: bytes) -> Extracted:
     parts: list[str] = []
     with_text = 0
     total = len(reader.pages)
+    inspected = 0
+    chars = 0
     for i, page in enumerate(reader.pages, start=1):
+        if i > MAX_PDF_PAGES or chars >= MAX_TEXT_CHARS:
+            break
+        inspected += 1
         t = (page.extract_text() or "").strip()
         if t:
             with_text += 1
-            parts.append(f"— стр. {i} —\n{t}")
+            chunk = f"— стр. {i} —\n{t}"
+            parts.append(chunk[: MAX_TEXT_CHARS - chars + 1])
+            chars += len(chunk) + 2
     text = _normalize("\n\n".join(parts))
     if not text:
         return Extracted(
@@ -211,9 +248,19 @@ def _pdf(data: bytes) -> Extracted:
             KINDS["pdf"],
             "",
             "failed",
-            f"Текст не найден ни на одной из {total} стр.: вероятно, скан. OCR не подключён.",
+            f"Текст не найден на проверенных страницах ({inspected} из {total}). OCR не подключён.",
             total,
             0,
+        )
+    if inspected < total or chars > MAX_TEXT_CHARS or len(text) > MAX_TEXT_CHARS:
+        return Extracted(
+            "pdf",
+            KINDS["pdf"],
+            text[:MAX_TEXT_CHARS],
+            "partial",
+            f"Достигнут предел разбора. Проверено {inspected} из {total} стр.",
+            total,
+            with_text,
         )
     if with_text < total:
         return Extracted(
@@ -221,8 +268,7 @@ def _pdf(data: bytes) -> Extracted:
             KINDS["pdf"],
             text,
             "partial",
-            f"Текст есть на {with_text} из {total} стр.; "
-            "остальные, вероятно, сканы — не разобраны.",
+            f"Текст есть на {with_text} из {total} стр.; остальные не разобраны.",
             total,
             with_text,
         )

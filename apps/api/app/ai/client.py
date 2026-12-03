@@ -66,18 +66,7 @@ class OpenAICompatibleProvider:
         return body
 
     def complete(self, messages: list[dict[str, str]]) -> Completion:
-        r = httpx.post(
-            f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.key}"},
-            json=self.request_body(messages),
-            timeout=self.timeout,
-        )
-        if r.status_code != 200:
-            raise ApiError(502, "llm_failed", f"LLM-провайдер ответил ошибкой HTTP {r.status_code}")
-        try:
-            return _completion(r.json())
-        except (ValueError, TypeError, KeyError, IndexError) as e:
-            raise ApiError(502, "llm_failed", "Некорректный формат ответа LLM-провайдера") from e
+        raise ApiError(503, "paid_execution_required", "ИИ-операция требует финансового допуска")
 
 
 def _completion(data: dict[str, Any]) -> Completion:
@@ -185,6 +174,9 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
             ),
             decode,
         )
+
+    if isinstance(provider, OpenAICompatibleProvider):
+        raise ApiError(503, "paid_execution_required", "ИИ-операция требует финансового допуска")
 
     started = time.perf_counter()
     prompt_tokens = completion_tokens = 0
