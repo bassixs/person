@@ -1,0 +1,93 @@
+name: POLISH isolated Linux
+on:
+  push:
+    branches: [codex/polish-release-blockers]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polish-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      QA_PROJECT: e040qa-polish-${{ github.run_id }}-${{ github.run_attempt }}
+      QA_CANDIDATE_SHA: ${{ github.sha }}
+      QA_PRODUCTION_SHAPE: '1'
+      QA_LONG_QUEUE: lichnosti-long
+      QA_SERVICE_QUEUE: lichnosti-service
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify isolated Linux stack
+        run: bash infra/docker/verify-queue.sh candidate
+      - name: Limits, load, and dev Compose
+        run: bash infra/docker/polish-linux.sh
+      - name: Publish measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polish-linux-measurements
+          path: ${{ runner.temp }}/polish-evidence/
+          if-no-files-found: warn
+
+  browser-and-migration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_USER: lichnosti
+          POSTGRES_PASSWORD: synthetic
+          POSTGRES_DB: polish_base
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lichnosti -d polish_base"
+          --health-interval 5s --health-timeout 4s --health-retries 12
+    env:
+      APP_ENV: test
+      POLISH_MIGRATION_DATABASE_URL: postgresql+psycopg://lichnosti:synthetic@127.0.0.1:5432/polish10_migration
+      TEST_DATABASE_URL: postgresql+psycopg://lichnosti:synthetic@127.0.0.1:5432/polish_base
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install locked dependencies and Chromium
+        run: |
+          python -m pip install -r apps/api/requirements-dev.txt
+          npm --prefix apps/web ci
+          cd apps/web
+          npx playwright install --with-deps chromium
+      - name: Migration 0013 refuses duplicate data
+        run: |
+          docker exec "$POSTGRES_CONTAINER" createdb -U lichnosti polish10_migration
+          cd apps/api
+          python -m pytest -o addopts= -q tests/test_e040_store_migration.py::test_0013_stops_on_active_duplicate_without_rewriting_history
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+      - name: Playwright against real API and two databases
+        run: bash infra/docker/polish-browser.sh
+      - name: Upload browser traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polish-browser-failure
+          path: apps/web/test-results/
+          if-no-files-found: ignore

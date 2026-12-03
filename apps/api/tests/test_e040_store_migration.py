@@ -121,6 +121,52 @@ def test_0013_stops_on_active_duplicate_without_rewriting_history():
                 text("UPDATE knowledge_items SET archived_at = now() WHERE id = :id"),
                 {"id": second},
             )
+            persona_id, version_id, left, right = uuid4(), uuid4(), uuid4(), uuid4()
+            passport = empty_passport()
+            db.execute(
+                text(
+                    "INSERT INTO personas (id, display_name, short_context, status, creation_mode, "
+                    "is_seed) VALUES (:id, 'QA', '', 'draft', 'manual', false)"
+                ),
+                {"id": persona_id},
+            )
+            db.execute(
+                text(
+                    "INSERT INTO persona_versions (id, persona_id, version_major, version_minor, "
+                    "state, schema_version, passport, content_hash, revision) VALUES "
+                    "(:id, :pid, 1, 0, 'draft', 1, CAST(:passport AS jsonb), :hash, 1)"
+                ),
+                {
+                    "id": version_id,
+                    "pid": persona_id,
+                    "passport": passport.model_dump_json(),
+                    "hash": content_hash(passport),
+                },
+            )
+            db.execute(
+                text(
+                    "INSERT INTO persona_interview_sessions (id, persona_id, version_id, status, rounds) "
+                    "VALUES (:left, :pid, :vid, 'active', 0), (:right, :pid, :vid, 'active', 0)"
+                ),
+                {"left": left, "right": right, "pid": persona_id, "vid": version_id},
+            )
+        reported = alembic("upgrade", "0013", check=False)
+        assert reported.returncode and b"reconcile multiple active sessions" in reported.stderr
+        with engine.begin() as db:
+            assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0012"
+            assert (
+                db.scalar(
+                    text("SELECT count(*) FROM persona_interview_sessions WHERE status='active'")
+                )
+                == 2
+            )
+            db.execute(
+                text("UPDATE persona_interview_sessions SET status='completed' WHERE id=:id"),
+                {"id": right},
+            )
+            interviews = db.execute(
+                text("SELECT to_jsonb(i) FROM persona_interview_sessions i ORDER BY id")
+            ).all()
             snapshot = db.execute(
                 text("SELECT to_jsonb(i) FROM knowledge_items i ORDER BY id")
             ).all()
@@ -129,6 +175,12 @@ def test_0013_stops_on_active_duplicate_without_rewriting_history():
             assert (
                 db.execute(text("SELECT to_jsonb(i) FROM knowledge_items i ORDER BY id")).all()
                 == snapshot
+            )
+            assert (
+                db.execute(
+                    text("SELECT to_jsonb(i) FROM persona_interview_sessions i ORDER BY id")
+                ).all()
+                == interviews
             )
             assert db.scalar(text("SELECT mode FROM queue_control WHERE id=1")) == "closed"
             assert db.scalar(text("SELECT to_regclass('uq_knowledge_items_active_sha')"))

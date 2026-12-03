@@ -27,6 +27,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: [redis-server, --appendonly, 'yes', --appendfsync, everysec, --maxmemory, 128mb, --maxmemory-policy, noeviction]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -51,10 +52,12 @@ services:
 
   long:
     <<: *worker
+    hostname: long
     command: celery -A app.celery_app worker -Q lichnosti-long --hostname=long@%h --concurrency=1
 
   service:
     <<: *worker
+    hostname: service
     command: celery -A app.celery_app worker -Q lichnosti-service --hostname=service@%h --concurrency=1
 
   beat:
