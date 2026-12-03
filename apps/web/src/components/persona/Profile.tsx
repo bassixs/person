@@ -40,7 +40,6 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
   const path = `/personas/${persona.id}/profile-runs`;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [sections, setSections] = useState<string[]>([]);
-  const [repeatSection, setRepeatSection] = useState(schema.sections[0]?.key ?? "");
   const [reviewUncertain, setReviewUncertain] = useState(false);
   const [notice, setNotice] = useState("");
   const history = useQuery({ queryKey: ["profile-runs", persona.id], queryFn: () => get<ProfileRun[]>(path, { limit: 20 }) });
@@ -100,18 +99,8 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
   const canApply = !!canEdit && !dirty && !busy && !detail.error && !reviewUncertain && !!run?.result && run.status === "done" && !run.review && run.skill_draft_revision == null && run.version_id === version?.id && sections.length > 0;
   const startBody = (selected?: string[]): StartBody => pending ?? { version_id: version!.id, expected_revision: version!.revision, ...(selected ? { sections: selected } : {}) };
   return <div className="space-y-4">
-    <section className="panel space-y-3 p-5">
-      <h2 className="text-lg font-semibold">Подготовить черновик профиля</h2>
-      <p className="text-sm text-muted">ИИ предложит сведения по исходному описанию. Ничего не изменится в паспорте до вашего решения. Запуск может быть платным.</p>
-      {!legend && <p className="text-sm text-warning">Для подготовки нужно сохранённое исходное описание.</p>}
-      {dirty && <p className="text-sm text-warning">Сначала сохраните ручные изменения паспорта.</p>}
-      {blocked && !pending && <p className="text-sm text-warning">Предыдущая подготовка ещё выполняется или требует решения. Проверьте её состояние.</p>}
-      {canEdit && <div className="flex flex-wrap items-end gap-3">
-        <button className="btn-primary" disabled={!canStart || (!legend && !pending)} onClick={() => start.mutate(startBody())}>{pending ? "Повторить отправку запроса" : "Подготовить все разделы"}</button>
-        {!pending && <><label className="text-sm">Повторить отдельный раздел<select className="input mt-1" value={repeatSection} onChange={(e) => setRepeatSection(e.target.value)}>{schema.sections.map((s) => <option key={s.key} value={s.key}>{s.title}</option>)}</select></label><button className="btn-secondary" disabled={!canStart || !legend || !repeatSection} onClick={() => start.mutate(startBody([repeatSection]))}>Подготовить раздел</button></>}
-      </div>}
-      {!!start.error && <p className="text-sm text-danger" role="alert">{explain(start.error)}</p>}
-    </section>
+    <ProfileStartForm schema={schema} legend={legend} dirty={dirty} blocked={!!blocked} canEdit={!!canEdit}
+      canStart={canStart} pending={!!pending} onStart={(selected) => start.mutate(startBody(selected))} error={start.error} />
     <section className="panel space-y-3 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Предложения и история</h2><button className="btn-secondary btn-sm" disabled={busy} onClick={() => void refresh()}>Обновить данные</button></div>
       <EditorLoadState resource="историю подготовки" query={history} empty={history.data && !history.data.length ? "Подготовка ещё не запускалась" : undefined} />
@@ -123,21 +112,51 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
       {run?.operation && <OperationStatus operation={run.operation} refresh={() => { void detail.refetch(); void history.refetch(); }} readError={detail.error} allowRetry={!dirty && !busy} />}
       {run && !run.operation && run.status === "failed" && <p className="text-sm text-danger">Подготовить профиль не удалось. Попробуйте ещё раз.</p>}
       {run && !run.operation && ["queued", "running"].includes(run.status) && <p className="text-sm text-muted">Подготовка выполняется. Можно продолжать работу.</p>}
-      {run?.result && <>
+      {run?.result && <ProfileReview run={run} result={run.result} schema={schema} version={version}
+        canEdit={!!canEdit} canApply={canApply} busy={busy} sections={sections} setSections={setSections}
+        onApply={() => apply.mutate()} error={apply.error} />}
+
+
+    </section>
+  </div>;
+}
+
+function ProfileStartForm({ schema, legend, dirty, blocked, canEdit, canStart, pending, onStart, error }: {
+  schema: PassportSchema; legend: boolean; dirty: boolean; blocked: boolean; canEdit: boolean;
+  canStart: boolean; pending: boolean; onStart: (sections?: string[]) => void; error: unknown;
+}) {
+  const [repeatSection, setRepeatSection] = useState(schema.sections[0]?.key ?? "");
+  return <section className="panel space-y-3 p-5">
+      <h2 className="text-lg font-semibold">Подготовить черновик профиля</h2>
+      <p className="text-sm text-muted">ИИ предложит сведения по исходному описанию. Ничего не изменится в паспорте до вашего решения. Запуск может быть платным.</p>
+      {!legend && <p className="text-sm text-warning">Для подготовки нужно сохранённое исходное описание.</p>}
+      {dirty && <p className="text-sm text-warning">Сначала сохраните ручные изменения паспорта.</p>}
+      {blocked && !pending && <p className="text-sm text-warning">Предыдущая подготовка ещё выполняется или требует решения. Проверьте её состояние.</p>}
+      {canEdit && <div className="flex flex-wrap items-end gap-3">
+        <button className="btn-primary" disabled={!canStart || (!legend && !pending)} onClick={() => onStart()}>{pending ? "Повторить отправку запроса" : "Подготовить все разделы"}</button>
+        {!pending && <><label className="text-sm">Повторить отдельный раздел<select className="input mt-1" value={repeatSection} onChange={(e) => setRepeatSection(e.target.value)}>{schema.sections.map((s) => <option key={s.key} value={s.key}>{s.title}</option>)}</select></label><button className="btn-secondary" disabled={!canStart || !legend || !repeatSection} onClick={() => onStart([repeatSection])}>Подготовить раздел</button></>}
+      </div>}
+      {!!error && <p className="text-sm text-danger" role="alert">{explain(error)}</p>}
+    </section>;
+}
+
+function ProfileReview({ run, result, schema, version, canEdit, canApply, busy, sections, setSections, onApply, error }: {
+  run: ProfileRun; result: NonNullable<ProfileRun["result"]>; schema: PassportSchema; version?: VersionDetail;
+  canEdit: boolean; canApply: boolean; busy: boolean; sections: string[]; setSections: (value: string[]) => void;
+  onApply: () => void; error: unknown;
+}) {
+  return <>
         <p className="text-sm text-muted">{run.review ? "Ниже показаны исходные предложения. Текущее содержимое паспорта отображается рядом." : "Предложения ещё не являются сохранёнными данными паспорта. Можно принять выбранные разделы один раз; остальные останутся без изменений."}</p>
         {run.version_id !== version?.id && <p className="text-sm text-warning">Результат относится к другой версии паспорта. Выберите её в шапке карточки.</p>}
         {run.skill_draft_revision != null && <p className="text-sm text-warning">Это тест черновика навыка. Такой результат нельзя применить.</p>}
         {run.review && <ReviewSummary review={run.review} schema={schema} />}
         {!run.review && canEdit && <a className="text-sm text-accent underline" href="#apply-profile">Перейти к принятию разделов</a>}
         <div className="space-y-3">{schema.sections.filter((section) => run.sections.includes(section.key)).map((section) => <ProfileSection key={section.key} section={section} run={run} version={version} selected={sections} setSelected={setSections} busy={busy} />)}</div>
-        {run.result.unknown_paths.length > 0 && <div><h3 className="font-semibold">Пробелы</h3><ul className="list-disc pl-5 text-sm text-muted">{run.result.unknown_paths.map((p) => <li key={p}>{fieldMeta(schema, p).section}: {fieldMeta(schema, p).label}</li>)}</ul></div>}
-        <Findings title="Противоречия" items={run.result.conflicts} schema={schema} /><Findings title="Уточняющие вопросы" items={run.result.questions} schema={schema} />
-        {!run.review && canEdit && <><p className="text-sm text-muted">Выбрано разделов: {sections.length}. Ручные правки и данные исходного описания защищены. Применённый паспорт останется черновиком и потребует обычного утверждения.</p><button id="apply-profile" className="btn-primary" disabled={!canApply} onClick={() => apply.mutate()}>{busy ? "Сохраняем решение…" : "Принять выбранные разделы"}</button></>}
-        {!!apply.error && !run.review && <p className="text-sm text-danger" role="alert">{explain(apply.error)}</p>}
-      </>}
-
-    </section>
-  </div>;
+        {result.unknown_paths.length > 0 && <div><h3 className="font-semibold">Пробелы</h3><ul className="list-disc pl-5 text-sm text-muted">{result.unknown_paths.map((p) => <li key={p}>{fieldMeta(schema, p).section}: {fieldMeta(schema, p).label}</li>)}</ul></div>}
+        <Findings title="Противоречия" items={result.conflicts} schema={schema} /><Findings title="Уточняющие вопросы" items={result.questions} schema={schema} />
+        {!run.review && canEdit && <><p className="text-sm text-muted">Выбрано разделов: {sections.length}. Ручные правки и данные исходного описания защищены. Применённый паспорт останется черновиком и потребует обычного утверждения.</p><button id="apply-profile" className="btn-primary" disabled={!canApply} onClick={() => onApply()}>{busy ? "Сохраняем решение…" : "Принять выбранные разделы"}</button></>}
+        {!!error && !run.review && <p className="text-sm text-danger" role="alert">{explain(error)}</p>}
+      </>;
 }
 
 function ProfileSection({ section, run, version, selected, setSelected, busy }: {
