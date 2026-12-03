@@ -75,6 +75,7 @@ export function FieldEditor({
   onChange,
   readOnly,
   assistance,
+  provenance,
 }: {
   sectionKey: string;
   field: PassportField;
@@ -83,6 +84,7 @@ export function FieldEditor({
   onChange: (f: PassportField) => void;
   readOnly: boolean;
   assistance?: FieldAssistance;
+  provenance?: { quote: string } | null;
 }) {
   const id = useId();
   const [showDeps, setShowDeps] = useState(false);
@@ -168,6 +170,7 @@ export function FieldEditor({
         />
       )}
 
+      {provenance && <p className="mt-2 text-sm text-muted">Цитата из исходного описания: «{provenance.quote}»</p>}
       {showSuggestions && isEmpty && (!readOnly || assistance?.busy) && path !== "legend.full_name" && assistance && (
         <FieldSuggestions assistance={assistance} path={path} label={meta.label} schemaLabels={Object.fromEntries(allPaths.map((p) => [p.path, p.label]))} />
       )}

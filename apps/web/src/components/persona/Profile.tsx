@@ -1,12 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, get, pendingOperationIntent, post, postOperationIntent } from "../../api/client";
 import type { OperationView, PassportSchema, PersonaDetail, VersionDetail } from "../../api/types";
 import { useAuth } from "../../lib/auth";
 import { fmtDateTime } from "../../lib/format";
 import { EditorLoadState } from "../EditorLoadState";
-import { OperationStatus, blocksOperationStart, operationBusy, operationError, pollOperations } from "../OperationStatus";
-import { EmptyState } from "../ui";
+import { OperationLabel, OperationStatus, blocksOperationStart, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import { fieldMeta } from "./AiWork";
 
 type Evidence = { kind: "source" | "hypothesis" | "unknown"; value: string | string[] | null; quote: string | null };
@@ -15,6 +14,7 @@ type Review = { revision: number; applied_paths: string[]; skipped_paths: Record
 type ProfileRun = {
   id: string; version_id: string; base_revision: number; sections: string[]; protected_paths: string[];
   skill_draft_revision: number | null; status: string; operation: OperationView | null; created_at: string;
+  confirmed_cost_rub?: string; cost_uncertain?: boolean;
   review: Review | null; result: { sections: Record<string, { fields: Record<string, Evidence>; narrative_hypothesis: string | null }>; unknown_paths: string[]; conflicts: Finding[]; questions: Finding[] } | null;
 };
 type StartBody = { version_id: string; expected_revision: number; sections?: string[] };
@@ -43,10 +43,14 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
   const [repeatSection, setRepeatSection] = useState(schema.sections[0]?.key ?? "");
   const [reviewUncertain, setReviewUncertain] = useState(false);
   const [notice, setNotice] = useState("");
-  const history = useQuery({ queryKey: ["profile-runs", persona.id], queryFn: () => get<ProfileRun[]>(path, { limit: 20 }), refetchInterval: (q) => pollOperations(q.state.data?.some((r) => operationBusy(r, r.status === "queued" || r.status === "running")) ?? false, q.state.error) });
+  const history = useQuery({ queryKey: ["profile-runs", persona.id], queryFn: () => get<ProfileRun[]>(path, { limit: 20 }) });
   const id = selectedId ?? history.data?.[0]?.id;
   const detail = useQuery({ queryKey: ["profile-run", persona.id, id], queryFn: () => get<ProfileRun>(`${path}/${id}`), enabled: !!id, refetchInterval: (q) => pollOperations(operationBusy(q.state.data, q.state.data?.status === "queued" || q.state.data?.status === "running"), q.state.error) });
   const run = detail.data;
+  useEffect(() => {
+    if (!run) return;
+    qc.setQueryData<ProfileRun[]>(["profile-runs", persona.id], (rows) => rows?.map((row) => row.id === run.id ? run : row));
+  }, [run, qc, persona.id]);
   const pending = me ? pendingOperationIntent<StartBody>(me.id, path)?.body : undefined;
   const refreshVersion = async () => {
     if (!version) return;
@@ -114,6 +118,8 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
       {history.data && history.data.length > 0 && <label className="block text-sm">Результат<select className="input mt-1" value={id ?? ""} onChange={(e) => { setSelectedId(e.target.value); setSections([]); setNotice(""); }} disabled={busy}>{history.data.map((r) => <option key={r.id} value={r.id}>{fmtDateTime(r.created_at)} · {r.review ? "решение сохранено" : r.operation ? ({ held: "приостановлено", queued: "в очереди", running: "выполняется", retry: "ожидание повтора", unknown: "исход неизвестен", done: "готово", failed: "ошибка" }[r.operation.state]) : r.status === "done" ? "готово" : r.status === "failed" ? "ошибка" : "выполняется"}</option>)}</select></label>}
       {id && <EditorLoadState resource="результат подготовки" query={detail} />}
       {notice && <p className="text-sm text-muted" role="status">{notice}</p>}
+      {run?.operation && <p className="text-sm">Состояние: <OperationLabel operation={run.operation} /></p>}
+      {run?.confirmed_cost_rub !== undefined && <p className="text-sm text-muted">Подтверждённые расходы: {run.confirmed_cost_rub} ₽{run.cost_uncertain ? " · Есть расходы с неизвестной стоимостью" : ""}</p>}
       {run?.operation && <OperationStatus operation={run.operation} refresh={() => { void detail.refetch(); void history.refetch(); }} readError={detail.error} allowRetry={!dirty && !busy} />}
       {run && !run.operation && run.status === "failed" && <p className="text-sm text-danger">Подготовить профиль не удалось. Попробуйте ещё раз.</p>}
       {run && !run.operation && ["queued", "running"].includes(run.status) && <p className="text-sm text-muted">Подготовка выполняется. Можно продолжать работу.</p>}
@@ -122,13 +128,14 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
         {run.version_id !== version?.id && <p className="text-sm text-warning">Результат относится к другой версии паспорта. Выберите её в шапке карточки.</p>}
         {run.skill_draft_revision != null && <p className="text-sm text-warning">Это тест черновика навыка. Такой результат нельзя применить.</p>}
         {run.review && <ReviewSummary review={run.review} schema={schema} />}
+        {!run.review && canEdit && <a className="text-sm text-accent underline" href="#apply-profile">Перейти к принятию разделов</a>}
         <div className="space-y-3">{schema.sections.filter((s) => run.sections.includes(s.key)).map((s) => {
           const suggested = run.result!.sections[s.key];
           if (!suggested) return null;
           const sameVersion = run.version_id === version?.id;
           const saved = sameVersion ? version?.passport.sections[s.key] : undefined;
           return <section className="rounded-ui border border-line p-4" key={s.key}>
-            <div className="flex items-start gap-2">{!run.review && <input type="checkbox" aria-label={`Принять раздел ${s.title}`} checked={sections.includes(s.key)} disabled={busy} onChange={(e) => setSections(e.target.checked ? [...sections, s.key] : sections.filter((x) => x !== s.key))} />}<h3 className="font-semibold">{s.title}</h3></div>
+            <label className="flex cursor-pointer items-start gap-2">{!run.review && <input type="checkbox" aria-label={`Принять раздел ${s.title}`} checked={sections.includes(s.key)} disabled={busy} onChange={(e) => setSections(e.target.checked ? [...sections, s.key] : sections.filter((x) => x !== s.key))} />}<span className="font-semibold">{s.title}</span></label>
             <div className="mt-3 space-y-3">{s.fields.filter((f) => suggested.fields[f.key]).map((f) => { const candidate = suggested.fields[f.key]; const pathKey = `${s.key}.${f.key}`; return <div key={f.key} className="text-sm"><div className="font-medium">{f.label}</div><p className="text-muted">Сохранено: {sameVersion ? valueText(saved?.fields[f.key]?.value) : "выберите версию запуска"}</p><p>{candidate.kind === "source" ? "Из описания" : candidate.kind === "hypothesis" ? "Гипотеза ИИ" : "Пробел"}: {valueText(candidate.value)}</p>{candidate.quote && <p className="text-muted">Цитата: «{candidate.quote}»</p>}{run.protected_paths.includes(pathKey) && <p className="text-warning">Ручное значение защищено от замены.</p>}</div>; })}
               {suggested.narrative_hypothesis && <div className="text-sm"><div className="font-medium">Описание раздела</div><p className="text-muted">Сохранено: {sameVersion ? valueText(saved?.narrative) : "выберите версию запуска"}</p><p>Гипотеза ИИ: {suggested.narrative_hypothesis}</p>{run.protected_paths.includes(`${s.key}.narrative`) && <p className="text-warning">Ручное описание защищено от замены.</p>}</div>}
             </div>
@@ -136,10 +143,10 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
         })}</div>
         {run.result.unknown_paths.length > 0 && <div><h3 className="font-semibold">Пробелы</h3><ul className="list-disc pl-5 text-sm text-muted">{run.result.unknown_paths.map((p) => <li key={p}>{fieldMeta(schema, p).section}: {fieldMeta(schema, p).label}</li>)}</ul></div>}
         <Findings title="Противоречия" items={run.result.conflicts} schema={schema} /><Findings title="Уточняющие вопросы" items={run.result.questions} schema={schema} />
-        {!run.review && canEdit && <><p className="text-sm text-muted">Ручные правки и данные исходного описания защищены. Применённый паспорт останется черновиком и потребует обычного утверждения.</p><button className="btn-primary" disabled={!canApply} onClick={() => apply.mutate()}>{busy ? "Сохраняем решение…" : "Принять выбранные разделы"}</button></>}
+        {!run.review && canEdit && <><p className="text-sm text-muted">Выбрано разделов: {sections.length}. Ручные правки и данные исходного описания защищены. Применённый паспорт останется черновиком и потребует обычного утверждения.</p><button id="apply-profile" className="btn-primary" disabled={!canApply} onClick={() => apply.mutate()}>{busy ? "Сохраняем решение…" : "Принять выбранные разделы"}</button></>}
         {!!apply.error && !run.review && <p className="text-sm text-danger" role="alert">{explain(apply.error)}</p>}
       </>}
-      {!id && !history.isLoading && !history.error && <EmptyState title="Предложений пока нет">Запустите подготовку, чтобы просмотреть предложения перед сохранением.</EmptyState>}
+
     </section>
   </div>;
 }

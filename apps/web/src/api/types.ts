@@ -166,6 +166,7 @@ export interface VersionDetail extends VersionSummary {
   persona_id: string;
   schema_version: number;
   passport: Passport;
+  profile_provenance?: Record<string, { run_id: string; source_id: string; quote: string }> | null;
   completeness: {
     fields_total: number;
     fields_filled: number;
