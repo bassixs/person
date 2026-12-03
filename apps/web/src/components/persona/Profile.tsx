@@ -129,18 +129,7 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
         {run.skill_draft_revision != null && <p className="text-sm text-warning">Это тест черновика навыка. Такой результат нельзя применить.</p>}
         {run.review && <ReviewSummary review={run.review} schema={schema} />}
         {!run.review && canEdit && <a className="text-sm text-accent underline" href="#apply-profile">Перейти к принятию разделов</a>}
-        <div className="space-y-3">{schema.sections.filter((s) => run.sections.includes(s.key)).map((s) => {
-          const suggested = run.result!.sections[s.key];
-          if (!suggested) return null;
-          const sameVersion = run.version_id === version?.id;
-          const saved = sameVersion ? version?.passport.sections[s.key] : undefined;
-          return <section className="rounded-ui border border-line p-4" key={s.key}>
-            <label className="flex cursor-pointer items-start gap-2">{!run.review && <input type="checkbox" aria-label={`Принять раздел ${s.title}`} checked={sections.includes(s.key)} disabled={busy} onChange={(e) => setSections(e.target.checked ? [...sections, s.key] : sections.filter((x) => x !== s.key))} />}<span className="font-semibold">{s.title}</span></label>
-            <div className="mt-3 space-y-3">{s.fields.filter((f) => suggested.fields[f.key]).map((f) => { const candidate = suggested.fields[f.key]; const pathKey = `${s.key}.${f.key}`; return <div key={f.key} className="text-sm"><div className="font-medium">{f.label}</div><p className="text-muted">Сохранено: {sameVersion ? valueText(saved?.fields[f.key]?.value) : "выберите версию запуска"}</p><p>{candidate.kind === "source" ? "Из описания" : candidate.kind === "hypothesis" ? "Гипотеза ИИ" : "Пробел"}: {valueText(candidate.value)}</p>{candidate.quote && <p className="text-muted">Цитата: «{candidate.quote}»</p>}{run.protected_paths.includes(pathKey) && <p className="text-warning">Ручное значение защищено от замены.</p>}</div>; })}
-              {suggested.narrative_hypothesis && <div className="text-sm"><div className="font-medium">Описание раздела</div><p className="text-muted">Сохранено: {sameVersion ? valueText(saved?.narrative) : "выберите версию запуска"}</p><p>Гипотеза ИИ: {suggested.narrative_hypothesis}</p>{run.protected_paths.includes(`${s.key}.narrative`) && <p className="text-warning">Ручное описание защищено от замены.</p>}</div>}
-            </div>
-          </section>;
-        })}</div>
+        <div className="space-y-3">{schema.sections.filter((section) => run.sections.includes(section.key)).map((section) => <ProfileSection key={section.key} section={section} run={run} version={version} selected={sections} setSelected={setSections} busy={busy} />)}</div>
         {run.result.unknown_paths.length > 0 && <div><h3 className="font-semibold">Пробелы</h3><ul className="list-disc pl-5 text-sm text-muted">{run.result.unknown_paths.map((p) => <li key={p}>{fieldMeta(schema, p).section}: {fieldMeta(schema, p).label}</li>)}</ul></div>}
         <Findings title="Противоречия" items={run.result.conflicts} schema={schema} /><Findings title="Уточняющие вопросы" items={run.result.questions} schema={schema} />
         {!run.review && canEdit && <><p className="text-sm text-muted">Выбрано разделов: {sections.length}. Ручные правки и данные исходного описания защищены. Применённый паспорт останется черновиком и потребует обычного утверждения.</p><button id="apply-profile" className="btn-primary" disabled={!canApply} onClick={() => apply.mutate()}>{busy ? "Сохраняем решение…" : "Принять выбранные разделы"}</button></>}
@@ -149,6 +138,26 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
 
     </section>
   </div>;
+}
+
+function ProfileSection({ section, run, version, selected, setSelected, busy }: {
+  section: PassportSchema["sections"][number]; run: ProfileRun; version?: VersionDetail;
+  selected: string[]; setSelected: (sections: string[]) => void; busy: boolean;
+}) {
+  const suggested = run.result?.sections[section.key];
+  if (!suggested) return null;
+  const sameVersion = run.version_id === version?.id;
+  const saved = sameVersion ? version?.passport.sections[section.key] : undefined;
+  return <section className="rounded-ui border border-line p-4">
+    <label className="flex cursor-pointer items-start gap-2">{!run.review && <input type="checkbox" aria-label={`Принять раздел ${section.title}`} checked={selected.includes(section.key)} disabled={busy} onChange={(e) => setSelected(e.target.checked ? [...selected, section.key] : selected.filter((key) => key !== section.key))} />}<span className="font-semibold">{section.title}</span></label>
+    <div className="mt-3 space-y-3">{section.fields.filter((field) => suggested.fields[field.key]).map((field) => {
+      const candidate = suggested.fields[field.key];
+      const path = `${section.key}.${field.key}`;
+      return <div key={field.key} className="text-sm"><div className="font-medium">{field.label}</div><p className="text-muted">Сохранено: {sameVersion ? valueText(saved?.fields[field.key]?.value) : "выберите версию запуска"}</p><p>{candidate.kind === "source" ? "Из описания" : candidate.kind === "hypothesis" ? "Гипотеза ИИ" : "Пробел"}: {valueText(candidate.value)}</p>{candidate.quote && <p className="text-muted">Цитата: «{candidate.quote}»</p>}{run.protected_paths.includes(path) && <p className="text-warning">Ручное значение защищено от замены.</p>}</div>;
+    })}
+      {suggested.narrative_hypothesis && <div className="text-sm"><div className="font-medium">Описание раздела</div><p className="text-muted">Сохранено: {sameVersion ? valueText(saved?.narrative) : "выберите версию запуска"}</p><p>Гипотеза ИИ: {suggested.narrative_hypothesis}</p>{run.protected_paths.includes(`${section.key}.narrative`) && <p className="text-warning">Ручное описание защищено от замены.</p>}</div>}
+    </div>
+  </section>;
 }
 
 function Findings({ title, items, schema }: { title: string; items: Finding[]; schema: PassportSchema }) {
