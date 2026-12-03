@@ -5,7 +5,6 @@ COPY apps/api/requirements.txt /app/requirements.txt
 COPY apps/api/requirements-constraints.txt /app/requirements-constraints.txt
 RUN pip install --no-cache-dir -c requirements-constraints.txt -r requirements.txt
 COPY apps/api /app
-COPY apps/worker/worker /app/worker
 RUN useradd --create-home appuser
 USER appuser
 EXPOSE 8000

@@ -27,9 +27,9 @@ sql() { dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U "$dbuser" -d "$dbname"
 h2_schema() {
   local target=$1
   [[ $target == "$dbname" || $target == qa_restore_0010 ]] || return 2
-  local verified
-  verified=$(dc exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U "$dbuser" -d "$target" <<'SQL'
-SELECT (SELECT version_num='0010' FROM public.alembic_version)
+  local expected=${2:-0010} verified
+  verified=$(dc exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -v "expected=$expected" -U "$dbuser" -d "$target" <<'SQL'
+SELECT (SELECT version_num=:'expected' FROM public.alembic_version)
  AND (SELECT count(*)=3 FROM information_schema.columns
       WHERE table_schema='public' AND table_name='queue_paid_attempts'
       AND (column_name,data_type,is_nullable) IN
@@ -41,6 +41,26 @@ SELECT (SELECT version_num='0010' FROM public.alembic_version)
 SQL
   )
   [[ $verified == t ]] || { echo "H2 schema mismatch: $target" >&2; return 1; }
+}
+candidate_schema() {
+  local expected verified
+  expected=$(dc run --rm --no-deps api python -c 'from scripts.queue_ready import application_migration_head; print(application_migration_head())')
+  h2_schema "$dbname" "$expected"
+  if [[ $expected == 0013 ]]; then
+    verified=$(sql -At <<'SQL'
+SELECT (SELECT mode='closed' FROM public.queue_control WHERE id=1)
+ AND (SELECT count(*)=2 FROM information_schema.columns
+      WHERE table_schema='public' AND table_name='queue_paid_attempts'
+      AND (column_name,data_type,is_nullable) IN
+      (('budget_upper_rub','numeric','YES'),('tariff_version','character varying','YES')))
+ AND to_regclass('public.uq_jobs_direct_action') IS NOT NULL
+ AND to_regclass('public.uq_interview_active_persona') IS NOT NULL
+ AND to_regclass('public.uq_knowledge_items_active_sha') IS NOT NULL
+ AND to_regclass('public.ix_ai_skill_runs_profile_history') IS NOT NULL;
+SQL
+    )
+    [[ $verified == t ]] || { echo "0013 schema or initial gate mismatch: $dbname" >&2; return 1; }
+  fi
 }
 events() { dc exec -T provider python /qa/provider.py events; }
 case ${1:-} in
@@ -73,7 +93,7 @@ case ${1:-} in
     dc build
     dc up -d --wait postgres redis provider
     dc run --rm --no-deps api alembic upgrade head
-    if [[ $1 == candidate ]]; then h2_schema "$dbname"; fi
+    if [[ $1 == candidate ]]; then candidate_schema; fi
     if [[ $1 == up ]]; then
       sql -c 'CREATE TABLE qa_probe_ticks(at timestamptz NOT NULL)'
     fi

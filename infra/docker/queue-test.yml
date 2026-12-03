@@ -20,9 +20,9 @@ x-app: &app
     dockerfile_inline: |
       FROM python:3.12-slim
       WORKDIR /app
-      COPY apps/api/requirements.txt .
+      COPY apps/api/requirements.txt apps/api/requirements-constraints.txt ./
       ARG QA_PROBE_DEPS
-      RUN pip install --no-cache-dir -r requirements.txt && if [ "$$QA_PROBE_DEPS" = 1 ]; then pip install --no-cache-dir "celery[redis]==5.4.0" redis==5.3.1; fi && python -c "import celery,redis"
+      RUN pip install --no-cache-dir -c requirements-constraints.txt -r requirements.txt && if [ "$$QA_PROBE_DEPS" = 1 ]; then pip install --no-cache-dir -c requirements-constraints.txt "celery[redis]==5.4.0" redis==5.3.1; fi && pip check && python -c "import celery,redis"
       COPY apps/api/ .
   environment: *env
   volumes:
