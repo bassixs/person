@@ -114,7 +114,30 @@ def check_load() -> None:
             },
         )
         response.raise_for_status()
-        headers = {"X-CSRF-Token": response.json()["csrf_token"]}
+        # The probe calls loopback inside the API container, below the TLS proxy.
+        # Keep Secure enabled and pass only the synthetic cookies from this login.
+        headers = {
+            "X-CSRF-Token": response.json()["csrf_token"],
+            "Cookie": "; ".join(
+                f"{key}={value}" for key, value in response.cookies.items()
+            ),
+        }
+        created = client.post(
+            "/api/v1/personas",
+            headers=headers,
+            json={"display_name": "Synthetic closed-gate test", "mode": "manual"},
+        )
+        created.raise_for_status()
+        persona_id = created.json()["id"]
+        denied = client.post(
+            f"/api/v1/personas/{persona_id}/validations",
+            headers=headers,
+            json={"kind": "final"},
+        )
+        assert (
+            denied.status_code == 503
+            and denied.json()["error"]["code"] == "queue_paused"
+        )
         baseline = latency(client, 12)
 
         def upload(item: tuple[int, bytes]) -> None:
@@ -135,6 +158,7 @@ def check_load() -> None:
         print(
             json.dumps(
                 {
+                    "closed_gate_http": denied.status_code,
                     "uploads": len(documents),
                     "concurrent_uploads": 2,
                     "ready_idle_p95_ms": p95(baseline),
