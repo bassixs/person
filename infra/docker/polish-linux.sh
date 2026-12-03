@@ -12,7 +12,7 @@ dev_project="$QA_PROJECT-dev"
 dev_override="$RUNNER_TEMP/polish-dev.yml"
 
 cleanup() {
-  prod logs --no-color >"$out/transport.log" 2>&1 || true
+  [[ -s $out/transport.log ]] || prod logs --no-color >"$out/transport.log" 2>&1 || true
   prod down --volumes >"$out/transport-cleanup.log" 2>&1 || true
   if [[ -f $dev_override ]]; then
     dev logs --no-color >"$out/dev.log" 2>&1 || true
@@ -50,6 +50,7 @@ cat "$out/document-load.json" "$out/closed-delivery-under-load.txt" "$out/resour
 q events | tee "$out/provider-events.json" | python -c 'import json,sys; assert not json.load(sys.stdin)'
 prod exec -T api python -c 'import json; from app.db import session_factory; from app.integrations.queue import aggregates
 with session_factory()() as db: print(json.dumps(aggregates(db), default=str))' | tee "$out/queue-aggregates.json"
+prod logs --no-color >"$out/transport.log" 2>&1
 prod down --volumes
 
 # Exercise development Compose independently, using exactly the shipped entry points.
@@ -70,4 +71,21 @@ dev up --build -d --wait
 for svc in long service beat; do
   [[ $(dev ps --status running -q "$svc" | wc -l) == 1 ]]
 done
-dev exec -T api python -c 'from scripts.queue_ready import verify; verify("closed", None)' | tee "$out/dev-delivery.txt"
+# Compose reports a worker as running before Celery subscribes to pidbox.
+dev exec -T api python - <<'PY' | tee "$out/dev-delivery.txt"
+from time import monotonic, sleep
+
+from app.celery_app import app
+from scripts.queue_ready import verify
+
+expected = {"long@long": {"ok": "pong"}, "service@service": {"ok": "pong"}}
+deadline = monotonic() + 30
+while True:
+    seen = app.control.inspect(timeout=2).ping()
+    if seen == expected:
+        break
+    if monotonic() >= deadline:
+        raise RuntimeError(f"Expected both worker replies after startup; got {seen!r}")
+    sleep(1)
+verify("closed", None)
+PY

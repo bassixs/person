@@ -7,10 +7,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 from pypdf import PdfWriter
+from redis import Redis
 
+from app.celery_app import app
 from app.config import get_settings
 from app.errors import ApiError
 from app.services import document_extract
@@ -103,6 +106,25 @@ def p95(items: list[float]) -> float:
     return round(sorted(items)[(95 * len(items) - 1) // 100] * 1000, 1)
 
 
+def service_delivery_ms() -> float:
+    broker = Redis.from_url(
+        get_settings().redis_url, socket_connect_timeout=2, socket_timeout=2
+    )
+    nonce = uuid4()
+    started = time.monotonic()
+    try:
+        app.send_task("jobs.service_probe", args=[str(nonce)], expires=5, retry=False)
+        while time.monotonic() - started < 5:
+            ack = broker.get(f"e040:probe:{nonce}")
+            if ack is not None:
+                assert ack == b"service@service", ack
+                return round((time.monotonic() - started) * 1000, 1)
+            time.sleep(0.02)
+    finally:
+        broker.close()
+    raise AssertionError("The service worker did not acknowledge the load probe")
+
+
 def check_load() -> None:
     documents = [pdf(i) for i in range(12)]
     with httpx.Client(base_url="http://127.0.0.1:8000", timeout=20) as client:
@@ -152,6 +174,10 @@ def check_load() -> None:
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(upload, item) for item in enumerate(documents)]
+            delivery_ms = service_delivery_ms()
+            assert any(
+                not job.done() for job in jobs
+            ), "Service probe missed the upload load"
             loaded = latency(client, 28)
             for job in jobs:
                 job.result()
@@ -161,6 +187,7 @@ def check_load() -> None:
                     "closed_gate_http": denied.status_code,
                     "uploads": len(documents),
                     "concurrent_uploads": 2,
+                    "service_delivery_load_ms": delivery_ms,
                     "ready_idle_p95_ms": p95(baseline),
                     "ready_load_p95_ms": p95(loaded),
                     "ready_load_max_ms": round(max(loaded) * 1000, 1),
