@@ -252,8 +252,8 @@ export function TopicMonitoringPanel({ topic }: { topic: TopicDetail }) {
                 ))}
               </select>
             </Field>
-            <Field label="Бюджет в месяц, ₽" htmlFor={`monitor-budget-${topic.id}`} hint={form.month_spend_uncertain ? unconfirmedSpend(form.month_spent_rub) : `Потрачено в этом месяце: ${form.month_spent_rub.toFixed(2)} ₽`}>
-              <input id={`monitor-budget-${topic.id}`} type="number" min={0} max={100000} className="input" value={form.monthly_budget_rub} disabled={!manage} onChange={(e) => set("monthly_budget_rub", Number(e.target.value))} />
+            <Field label={form.budget_limits_enabled ? "Бюджет в месяц, ₽" : "Лимит расходов отключён"} htmlFor={`monitor-budget-${topic.id}`} hint={form.month_spend_uncertain ? unconfirmedSpend(form.month_spent_rub) : `Потрачено в этом месяце: ${form.month_spent_rub.toFixed(2)} ₽`}>
+              {form.budget_limits_enabled && <input id={`monitor-budget-${topic.id}`} type="number" min={0} max={100000} className="input" value={form.monthly_budget_rub} disabled={!manage} onChange={(e) => set("monthly_budget_rub", Number(e.target.value))} />}
             </Field>
           </div>
           <Field label="Источники из реестра" hint="Страницы и RSS-ленты. Закрытый доступ и капчи не обходятся.">
@@ -377,8 +377,9 @@ export function MonitoringOverviewPage() {
                   <td className="px-4 py-2.5 font-mono text-xs">{t.pending_findings}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-muted">
                     {t.month_spend_uncertain
-                      ? <>{unconfirmedSpend(t.month_spent_rub)}<br />Лимит: {t.monthly_budget_rub} ₽</>
-                      : <>{t.month_spent_rub.toFixed(2)} / {t.monthly_budget_rub} ₽</>}
+                      ? unconfirmedSpend(t.month_spent_rub)
+                      : `${t.month_spent_rub.toFixed(2)} ₽`}
+                    {ov.data?.budget_limits_enabled && <><br />Лимит: {t.monthly_budget_rub} ₽</>}
                   </td>
                 </tr>
               ))}

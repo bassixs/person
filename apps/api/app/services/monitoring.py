@@ -31,7 +31,7 @@ from app import audit, jobs
 from app import job_queue as queue
 from app.ai import monitor_analyst as skill
 from app.ai.client import SkillCall, llm_configured, run_skill
-from app.config import model_for
+from app.config import get_settings, model_for
 from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError, not_found
@@ -171,7 +171,9 @@ class BudgetUsage:
     def block_reason(self, limit: float) -> str | None:
         if self.uncertain:
             return "Невозможно подтвердить доступный бюджет мониторинга: есть несверенный расход."
-        if self.confirmed_rub >= Decimal(str(limit)):
+        if get_settings().monitor_budget_limits_enabled and self.confirmed_rub >= Decimal(
+            str(limit)
+        ):
             return (
                 f"Месячный бюджет мониторинга исчерпан: {self.confirmed_rub:.2f} из {limit:.2f} ₽"
             )
@@ -277,7 +279,7 @@ def paid_send_denial(
     if usage.uncertain:
         return "ai_budget_uncertain"
     limit = Decimal(str(settings.monthly_budget_rub))
-    if usage.confirmed_rub >= limit:
+    if get_settings().monitor_budget_limits_enabled and usage.confirmed_rub >= limit:
         return "ai_budget_exhausted"
     return None
 

@@ -304,7 +304,10 @@ def test_without_llm_materials_collected_partial(client_for, net):
     )
 
 
-def test_budget_exhausted_skips(client_for, net):
+def test_budget_exhausted_skips(client_for, net, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "monitor_budget_limits_enabled", True)
     ed = client_for("ed@example.org", ["editor"])
     t, src = _active_topic(ed)
     _enable(ed, t["id"], src, monthly_budget_rub=0)

@@ -16,7 +16,7 @@ vi.mock("../../api/client", async (original) => ({
 vi.mock("../../lib/auth", () => ({ useAuth: () => ({ can: () => true }) }));
 
 const settings: MonitorSettings = {
-  topic_id: "topic-1", enabled: false, frequency: "daily", source_ids: ["source-1"],
+  budget_limits_enabled: false, topic_id: "topic-1", enabled: false, frequency: "daily", source_ids: ["source-1"],
   keywords: "", web_search: true, max_items_per_run: 20, monthly_budget_rub: 300,
   month_spent_rub: 0, month_spend_uncertain: false, next_run_at: null, last_run_at: null,
   web_search_state: "unavailable", llm_configured: false,
@@ -49,6 +49,8 @@ describe("Мониторинг", () => {
   it("отличает подтверждённый ноль от неполного расхода", async () => {
     const client = setup(<TopicMonitoringPanel topic={topic} />);
     expect(await screen.findByText("Потрачено в этом месяце: 0.00 ₽")).toBeVisible();
+    expect(screen.getByText("Лимит расходов отключён")).toBeVisible();
+    expect(screen.queryByRole("spinbutton", { name: /бюджет/i })).toBeNull();
     act(() => {
       client.setQueryData(["monitoring", "settings", topic.id], { ...settings, month_spend_uncertain: true });
     });

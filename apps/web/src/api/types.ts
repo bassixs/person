@@ -603,6 +603,7 @@ export interface SourceFetchOut {
 // ---------- итерация 4: мониторинг и уведомления ----------
 
 export interface MonitorSettings {
+  budget_limits_enabled: boolean;
   topic_id: string;
   enabled: boolean;
   frequency: "4h" | "daily" | "weekly";
@@ -668,6 +669,7 @@ export interface MonitorFinding {
 }
 
 export interface MonitorOverview {
+  budget_limits_enabled: boolean;
   llm_configured: boolean;
   search: { status: string; how_to_connect?: string };
   topics: {

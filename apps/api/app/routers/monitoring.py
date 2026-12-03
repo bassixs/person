@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from app import jobs
 from app.ai.client import llm_configured
+from app.config import get_settings
 from app.deps import DB, CurrentUser
 from app.errors import not_found
 from app.models import (
@@ -30,6 +31,7 @@ router = APIRouter(tags=["monitoring"])
 
 
 class SettingsOut(BaseModel):
+    budget_limits_enabled: bool
     topic_id: UUID
     enabled: bool
     frequency: str
@@ -123,6 +125,7 @@ class OverviewTopic(BaseModel):
 
 
 class OverviewOut(BaseModel):
+    budget_limits_enabled: bool
     llm_configured: bool
     search: dict[str, Any]
     topics: list[OverviewTopic]
@@ -144,6 +147,7 @@ def _settings_out(db: DB, topic_id: UUID) -> SettingsOut:
     st = svc.settings_of(db, topic_id)
     usage = svc.budget_usage(db, topic_id)
     return SettingsOut(
+        budget_limits_enabled=get_settings().monitor_budget_limits_enabled,
         topic_id=topic_id,
         enabled=st.enabled,
         frequency=st.frequency,
@@ -364,6 +368,7 @@ def overview(db: DB, p: CurrentUser) -> OverviewOut:
         )
     total_pending = db.scalar(select(func.count()).where(MonitorFinding.status == "pending"))
     return OverviewOut(
+        budget_limits_enabled=get_settings().monitor_budget_limits_enabled,
         llm_configured=llm_configured(),
         search=svc.search_provider_state(),
         topics=out,

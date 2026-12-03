@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     # AITUNNEL резервирует оплату именно по нему.
     llm_max_tokens: int = 8000
     ai_monthly_budget_rub: Decimal | None = Field(default=None, ge=0, lt=10**13)
+    monitor_budget_limits_enabled: bool = False
     # Веб-поиск (провайдер не выбран владельцем — только конфигурация)
     search_provider: str | None = None
     search_api_key: SecretStr | None = None

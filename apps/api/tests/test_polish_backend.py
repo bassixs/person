@@ -344,7 +344,7 @@ def test_interview_http_race_and_replay_use_one_send_per_action(
     monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal(0))
     unavailable = post(one, refused_path, refused_key)
     assert unavailable.status_code == 409 and calls == []
-    monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("3"))
+    monkeypatch.setattr(settings, "ai_monthly_budget_rub", None)
 
     def compete(url, payload, expected_status):
         keys = [str(uuid4()), str(uuid4())]

@@ -311,6 +311,7 @@ def test_analytics_delivery(runtime, client_for, monkeypatch, rss, kind, fault):
 
 @pytest.mark.parametrize("kind", ["lab", "index", "understanding"])
 def test_partial_unknown_child_reuses_only_confirmed_steps(runtime, client_for, monkeypatch, kind):
+    monkeypatch.setattr(get_settings(), "ai_monthly_budget_rub", None)
     api = client_for("editor@example.invalid", ["editor"])
     parent, path, expected = start(api, kind, runtime, monkeypatch, long=True)
     sent, _ = instrument(monkeypatch, kind, parent, "lost", at=2)

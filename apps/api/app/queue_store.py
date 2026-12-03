@@ -266,7 +266,7 @@ def _budget_denial(
 
     limit = get_settings().ai_monthly_budget_rub
     if limit is None:
-        return "ai_budget_not_configured"
+        return None
     # Retain this lock until the reservation or consumption is committed.
     if lock_application:
         job_queue.lock_identity(db, "paid-budget", "application")
@@ -295,8 +295,18 @@ def _budget_denial(
 
 
 def application_retry_denial(db: Session, job: BackgroundJob, *, lock: bool = False) -> str | None:
-    """Check confirmed spend and unresolved attempts before allowing a retry."""
-    return _budget_denial(db, job, job_queue.db_now(db), lock_application=lock)
+    """Keep ambiguous sends fenced even when no financial cap is configured."""
+    now = job_queue.db_now(db)
+    if get_settings().ai_monthly_budget_rub is not None:
+        return _budget_denial(db, job, now, lock_application=lock)
+    _, _, _, uncertain, _ = budget_terms(now)
+    unresolved = db.scalar(
+        select(PaidAttempt.id)
+        .join(PaidStep)
+        .where(PaidStep.operation_id == job.id, uncertain)
+        .limit(1)
+    )
+    return "ai_budget_uncertain" if unresolved is not None else None
 
 
 def _linked_to_paid_attempt():

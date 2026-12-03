@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from app import job_queue as queue
 from app import jobs, queue_store
+from app.config import get_settings
 from app.db import session_factory
 from app.models import (
     BackgroundJob,
@@ -243,6 +244,7 @@ import sys
 from uuid import UUID
 import httpx
 from app import jobs
+from app.config import get_settings
 from app.db import session_factory
 from app.models import BackgroundJob
 
@@ -307,10 +309,33 @@ def test_concurrent_manual_and_schedule_share_one_paid_run(client_for, net, monk
     assert len(received) == 1
 
 
+def test_disabled_monitor_limit_preserves_config_and_records_spend(client_for, net, monkeypatch):
+    assert not get_settings().monitor_budget_limits_enabled
+    api = client_for("editor@example.invalid", ["editor"])
+    topic, source = _active_topic(api)
+    topic_id = UUID(topic["id"])
+    _enable(api, topic_id, source, monthly_budget_rub=0)
+    net()
+    received = _provider(monkeypatch, 0.25, 0.30)
+    first = _execute(_start(api, topic_id))
+    _fresh(net)
+    second = _execute(_start(api, topic_id))
+    jobs.execute_job(first)
+    with session_factory()() as db:
+        assert db.get(BackgroundJob, second).state == "done"
+        assert monitoring.budget_usage(db, topic_id).confirmed_rub == Decimal("0.55")
+    settings = api.get(f"/api/v1/topics/{topic_id}/monitoring").json()
+    assert settings["budget_limits_enabled"] is False
+    assert settings["monthly_budget_rub"] == 0
+    assert settings["month_spent_rub"] == 0.55
+    assert len(received) == 2
+
+
 @pytest.mark.parametrize("price", [0.25, 0.30])
 def test_cost_at_or_over_limit_finishes_current_run_and_blocks_the_next(
     client_for, net, monkeypatch, price
 ):
+    monkeypatch.setattr(get_settings(), "monitor_budget_limits_enabled", True)
     api = client_for("editor@example.invalid", ["editor"])
     topic, source = _active_topic(api)
     topic_id = UUID(topic["id"])
@@ -333,6 +358,7 @@ def test_cost_at_or_over_limit_finishes_current_run_and_blocks_the_next(
 def test_budget_rechecked_at_transport_boundary_and_denial_is_not_unknown(
     client_for, net, monkeypatch
 ):
+    monkeypatch.setattr(get_settings(), "monitor_budget_limits_enabled", True)
     api = client_for("editor@example.invalid", ["editor"])
     topic, source = _active_topic(api)
     topic_id = UUID(topic["id"])
