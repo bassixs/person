@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, postOperationIntent } from "../../api/client";
 import type { Passport, PassportField, PassportSchema, Proposal } from "../../api/types";
 import { FieldEditor } from "./FieldEditor";
+import { FieldSuggestions } from "./FieldSuggestions";
 
 vi.mock("../../api/client", async (original) => ({
   ...await original<typeof import("../../api/client")>(), postOperationIntent: vi.fn(),
@@ -71,6 +72,20 @@ describe("Подсказки пустого поля", () => {
     expect(postOperationIntent).toHaveBeenCalledTimes(1);
   });
 
+  it("скрывает результат при изменении ревизии без повторного запуска", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    const assistance = { personaId: "persona-1", versionId: "version-1", revision: 3, passport, dirty: false, configured: true, busy: false, onApply: vi.fn() };
+    const view = (revision: number) => <QueryClientProvider client={client}><FieldSuggestions assistance={{ ...assistance, revision }} path="legend.occupation" label="Род занятий" schemaLabels={{}} /></QueryClientProvider>;
+    const { rerender } = render(view(3));
+    fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
+    await screen.findByText("Работа с книгами");
+    rerender(view(4));
+    expect(screen.queryByText("Работа с книгами")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Предложить варианты" })).toBeInTheDocument();
+    expect(postOperationIntent).toHaveBeenCalledTimes(1);
+  });
+
   it("не вызывает ИИ для заполненного поля или режима просмотра", () => {
     const { input } = setup({ field: { ...empty, value: "Библиотекарь", certainty: "defined" } });
     fireEvent.focus(input);
@@ -93,7 +108,7 @@ describe("Подсказки пустого поля", () => {
     vi.mocked(postOperationIntent).mockRejectedValueOnce(new ApiError(503, "llm_not_configured", "ИИ недоступен"));
     fireEvent.focus(setup().input);
     fireEvent.click(screen.getByRole("button", { name: "Предложить варианты" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ИИ недоступен");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Повторная отправка использует тот же ключ запроса");
     fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
     await waitFor(() => expect(screen.getByText("Работа с книгами")).toBeInTheDocument());
   });

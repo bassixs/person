@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { ApiError, postOperationIntent } from "../../api/client";
+import { postOperationIntent } from "../../api/client";
 import type { Passport, Proposal } from "../../api/types";
 import { Spinner } from "../ui";
+import { operationError } from "../OperationStatus";
 import { useAuth } from "../../lib/auth";
 
 export interface FieldAssistance {
@@ -32,23 +33,26 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
   const { me } = useAuth();
   const [applyError, setApplyError] = useState<string | null>(null);
   const [intent, setIntent] = useState<{ version_id: string; expected_revision: number; field_path: string; passport: Passport } | null>(null);
+  const current = { version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport };
+  const matches = !!intent && JSON.stringify(intent) === JSON.stringify(current);
   const q = useQuery({
     queryKey: ["field-suggestions", a.personaId, intent],
     queryFn: () => postOperationIntent<SuggestionsOut>(me?.id ?? "", `/personas/${a.personaId}/field-suggestions`, {
       query: { generate: true }, body: intent, scope: path,
     }),
-    enabled: !!intent && a.configured && !a.busy,
+    enabled: matches && a.configured && !a.busy,
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     retry: false,
     retryOnMount: false,
   });
+  const data = matches ? q.data : undefined;
   useEffect(() => {
-    if (q.data?.proposals.length) {
+    if (data?.proposals.length) {
       qc.invalidateQueries({ queryKey: ["proposals", a.personaId] });
       qc.invalidateQueries({ queryKey: ["persona", a.personaId] });
     }
-  }, [q.data, qc, a.personaId]);
+  }, [data, qc, a.personaId]);
 
   const apply = async (id: string) => {
     setApplyError(null);
@@ -60,20 +64,20 @@ export function FieldSuggestions({ assistance: a, path, label, schemaLabels }: {
     <section className="mt-4 space-y-3 rounded-lg border border-line-strong bg-surface p-4" aria-label={`Варианты ИИ: ${label}`}>
       <p className="text-sm font-semibold text-fg">Варианты по легенде и паспорту</p>
       {!a.configured && <p className="text-sm text-muted">ИИ не подключён. Поле можно заполнить вручную.</p>}
-      {a.configured && !intent && <button type="button" className="btn-secondary btn-sm" disabled={a.busy} onClick={() => setIntent({ version_id: a.versionId, expected_revision: a.revision, field_path: path, passport: a.passport })}>Предложить варианты</button>}
-      {a.configured && !intent && <p className="text-xs text-muted">Запрос к ИИ может быть платным.</p>}
-      {a.configured && !!intent && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
-      {q.isError && (
+      {a.configured && !matches && <button type="button" className="btn-secondary btn-sm" disabled={a.busy} onClick={() => setIntent(current)}>Предложить варианты</button>}
+      {a.configured && !matches && <p className="text-xs text-muted">Запрос к ИИ может быть платным.</p>}
+      {a.configured && matches && q.isPending && <Spinner label="ИИ сверяет легенду и заполненные поля…" />}
+      {matches && q.isError && (
         <div role="alert" className="text-sm text-danger">
-          {(q.error as ApiError).message}
+          {operationError(q.error, true)}
           <button type="button" className="btn-ghost btn-sm ml-2" onClick={() => void q.refetch()}>Повторить</button>
         </div>
       )}
-      {q.data?.message && <p className="text-sm text-muted">{q.data.message}</p>}
-      {a.dirty && !!q.data?.proposals.length && (
+      {data?.message && <p className="text-sm text-muted">{data.message}</p>}
+      {a.dirty && !!data?.proposals.length && (
         <p className="text-xs text-muted">Учтены несохранённые правки. При выборе сначала сохранится текущий черновик.</p>
       )}
-      {q.data?.proposals.map((pr) => (
+      {data?.proposals.map((pr) => (
         <article key={pr.id} className="space-y-2 rounded-lg border border-line p-3">
           <p className="whitespace-pre-wrap text-sm font-medium text-fg">
             {Array.isArray(pr.proposed_value) ? pr.proposed_value.join(" · ") : pr.proposed_value}
