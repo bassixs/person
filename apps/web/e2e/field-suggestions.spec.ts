@@ -1,10 +1,11 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Request } from "@playwright/test";
 
 const email = process.env.E2E_EMAIL;
 const password = process.env.E2E_PASSWORD;
 test.skip(!email || !password, "Задайте E2E_EMAIL и E2E_PASSWORD (редактор, подключён ИИ)");
 
-test("пустое поле: контекст несохранённых правок → варианты → выбор → сохранённый паспорт", async ({ page }) => {
+test("пустое поле: контекст несохранённых правок → варианты → выбор → сохранённый паспорт", async ({ page, baseURL }) => {
+  expect(["127.0.0.1", "localhost"]).toContain(new URL(baseURL!).hostname);
   test.setTimeout(120_000);
   await page.goto("/login");
   await page.getByLabel("Рабочий email").fill(email!);
@@ -21,18 +22,59 @@ test("пустое поле: контекст несохранённых пра�
   expect(created.ok()).toBeTruthy();
   const persona = await created.json();
   await page.goto(`/personas/${persona.id}`);
-  await page.getByLabel("Род занятий", { exact: true }).fill("Библиотекарь");
-  const previewResponse = page.waitForResponse((r) => r.url().endsWith("/field-suggestions") && r.request().method() === "POST");
+  const occupation = page.getByLabel("Род занятий", { exact: true });
   const target = page.getByLabel("Жизненная ситуация", { exact: true });
+  const suggestionsPath = `/api/v1/personas/${persona.id}/field-suggestions`;
+  const isSuggestionsPost = (request: Request) =>
+    request.method() === "POST" && new URL(request.url()).pathname === suggestionsPath;
+  const posts: Request[] = [];
+  page.on("request", (request) => {
+    if (isSuggestionsPost(request)) posts.push(request);
+  });
+  const responseFor = (generate: boolean) => page.waitForResponse((response) =>
+    isSuggestionsPost(response.request()) &&
+    new URL(response.url()).searchParams.get("generate") === String(generate),
+  );
+
+  await occupation.fill("Библиотекарь");
   await target.click();
-  const response = await previewResponse;
+  await target.press("Tab");
+  await target.fill("Черновая формулировка");
+  await target.clear();
+  await occupation.focus();
+  await target.click();
+
+  const panel = page.getByRole("region", { name: "Варианты ИИ: Жизненная ситуация" });
+  const showReady = panel.getByRole("button", { name: "Показать готовые", exact: true });
+  await expect(showReady).toBeVisible();
+  expect(posts).toHaveLength(0);
+
+  const firstRead = responseFor(false);
+  await showReady.click();
+  const empty = await firstRead;
+  expect(empty.ok()).toBeTruthy();
+  expect((await empty.json()).proposals).toEqual([]);
+  expect(posts).toEqual([empty.request()]);
+
+  const generated = responseFor(true);
+  await panel.getByRole("button", { name: "Предложить варианты", exact: true }).click();
+  const response = await generated;
   expect(response.ok()).toBeTruthy();
   const preview = await response.json();
   expect(preview.proposals.length).toBeGreaterThan(0);
-  const request = response.request().postDataJSON();
-  expect(request.passport.sections.legend.fields.occupation.value).toBe("Библиотекарь");
+  const request = response.request();
+  expect(request.headers()["idempotency-key"]).toMatch(
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i,
+  );
+  expect(request.postDataJSON().passport.sections.legend.fields.occupation.value).toBe("Библиотекарь");
   await expect(target).toHaveValue("");
-  const panel = page.getByRole("region", { name: "Варианты ИИ: Жизненная ситуация" });
+
+  const secondRead = responseFor(false);
+  await showReady.click();
+  const matching = await secondRead;
+  expect(matching.ok()).toBeTruthy();
+  expect((await matching.json()).proposals).toEqual(preview.proposals);
+  expect(posts).toEqual([empty.request(), request, matching.request()]);
   await expect(panel.getByRole("button", { name: "Сохранить черновик и выбрать" }).first()).toBeVisible();
   await page.screenshot({ path: "test-results/field-suggestions-desktop.png", fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
