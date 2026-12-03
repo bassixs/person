@@ -22,8 +22,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import job_queue, queue_store
-from app.ai.pricing import VerifiedTariff, upper_price
+from app import job_queue
 from app.config import get_settings
 from app.db import session_factory
 from app.job_queue import Execution, LeaseLost
@@ -70,6 +69,8 @@ class PaidStepStore(Protocol):
         self,
         step_id: UUID,
         token: UUID,
+        *,
+        reuse_only: bool = False,
     ) -> Reservation: ...
 
     def confirm_send(
@@ -110,7 +111,6 @@ class PaidStepContext:
     actor_id: UUID | None = None
     # A schema/normalizer change can invalidate reuse independently of a prompt version.
     schema_version: str = "1"
-    tariff_for: Callable[[str, str, str], VerifiedTariff | None] | None = None
 
 
 class PaidStepStopped(Exception):
@@ -354,29 +354,6 @@ def _receipt(
         raise PaidStepStopped("payment_outcome_unknown")
 
 
-class _BudgetReserve(Protocol):
-    def __call__(self, step_id: UUID, token: UUID, *, quote: Any) -> Reservation: ...
-
-
-def _quote(
-    context: PaidStepContext, request: PaidRequest, provider: str, endpoint: str, model: str
-) -> Any:
-    if context.tariff_for is None:
-        return None
-    tariff = context.tariff_for(provider, endpoint, model)
-    amount = upper_price(
-        tariff,
-        provider=provider,
-        endpoint=endpoint,
-        model=model,
-        requested_output_tokens=request.body.get("max_tokens"),
-    )
-    constructor = getattr(queue_store, "BudgetQuote", None)
-    if amount is None or tariff is None or constructor is None:
-        return None
-    return constructor(upper_rub=amount, tariff_version=tariff.version)
-
-
 def execute_paid_step(
     context: PaidStepContext,
     request: PaidRequest,
@@ -411,7 +388,6 @@ def execute_paid_step(
         }
     )
     store = context.store
-    reserve = cast(_BudgetReserve, store.reserve)
     if _domain_step.get() or context.stage == "monitor":
         execution = job_queue.current_execution.get()
         if (
@@ -434,7 +410,6 @@ def execute_paid_step(
             )
             if changed is not None:
                 raise PaidStepStopped("input_changed")
-    quote = _quote(context, request, provider, endpoint.path, model)
     try:
         step_id = store.prepare(
             context.operation_id,
@@ -448,7 +423,7 @@ def execute_paid_step(
             instruction_version=request.instruction_version,
             schema_version=context.schema_version,
         )
-        reservation = reserve(step_id, context.token, quote=quote)
+        reservation = store.reserve(step_id, context.token)
     except LeaseLost:
         raise PaidStepStopped("lost_lease") from None
     except (SQLAlchemyError, TypeError):
@@ -471,16 +446,11 @@ def execute_paid_step(
             if isinstance(code, str) and code in {
                 "ai_budget_exhausted",
                 "ai_budget_uncertain",
-                "ai_price_unavailable",
                 "ai_budget_not_configured",
             }:
                 reason = code
-            elif quote is None:
-                reason = "ai_price_unavailable"
         raise PaidStepStopped(reason)
 
-    if quote is None:
-        raise PaidStepStopped("ai_price_unavailable")
     attempt_id = reservation["attempt_id"]
     client_request_id = reservation["client_request_id"]
     if reservation["status"] != "reserved" or attempt_id is None or client_request_id is None:
@@ -596,6 +566,6 @@ def execute_paid_step(
     evidence.update(context.results.store_result(attempt_id, payload))
     _receipt(context, attempt_id, "confirmed_result", evidence, request, started)
     # The store must fence reuse too. A late receipt can account for spend, but does not grant ownership.
-    if reserve(step_id, context.token, quote=None)["status"] != "reused":
+    if store.reserve(step_id, context.token, reuse_only=True)["status"] != "reused":
         raise PaidStepStopped("lost_lease")
     return result

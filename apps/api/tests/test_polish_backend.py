@@ -92,44 +92,70 @@ def open_queue(monkeypatch):
         gate.mode, gate.epoch_id = "open", epoch.id
 
 
-QUOTE = queue_store.BudgetQuote(Decimal("2"), "synthetic-v1")
-
-
 def _prepare(operation, token):
     return queue_store.prepare(operation, token, "fixture", "unit", "a" * 64, "fake", "fake")
 
 
-def test_budget_serializes_reservations_in_different_scopes(open_queue):
+def test_budget_serializes_sends_in_different_scopes(open_queue):
     with session_factory().begin() as db:
         ids = [queue.enqueue(db, spec()).id, queue.enqueue(db, spec()).id]
     ready = Barrier(2, timeout=10)
-    consumed = []
+    finished = Barrier(2, timeout=10)
 
     def attempt(operation):
         with queue.claim(operation) as owner:
             assert owner is not None
             step = _prepare(operation, owner.token)
-            assert queue_store.reserve(step, owner.token)["status"] == "blocked"
+            assert queue_store.reserve(step, owner.token, reuse_only=True)["status"] == "blocked"
+            permit = queue_store.reserve(step, owner.token)
+            assert permit["status"] == "reserved"
+            args = (operation, owner.token, permit["attempt_id"], permit["client_request_id"])
             ready.wait()
-            reservation = queue_store.reserve(step, owner.token, quote=QUOTE)
-            if reservation["status"] == "reserved":
-                args = (
-                    operation,
-                    owner.token,
-                    reservation["attempt_id"],
-                    reservation["client_request_id"],
-                )
-                assert queue_store.confirm_send(*args)
-                consumed.append(reservation["client_request_id"])
-                assert not queue_store.confirm_send(*args)
-            return reservation["status"]
+            allowed = queue_store.confirm_send(*args)
+            assert not queue_store.confirm_send(*args)
+            finished.wait()
+            return allowed
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(attempt, ids)) == ["blocked", "reserved"]
-    assert len(consumed) == 1
+        assert sorted(pool.map(attempt, ids)) == [False, True]
     with session_factory()() as db:
         rows = list(db.scalars(select(PaidAttempt)))
-        assert len(rows) == 1 and rows[0].budget_upper_rub == Decimal("2")
+        assert len(rows) == 2
+        assert sum(row.send_consumed_at is not None for row in rows) == 1
+        assert all(row.budget_upper_rub is None for row in rows)
+
+
+def test_application_limit_counts_actual_spend_after_the_send(open_queue):
+    with session_factory().begin() as db:
+        first_id = queue.enqueue(db, spec()).id
+        next_id = queue.enqueue(db, spec()).id
+
+    with queue.claim(first_id) as owner:
+        assert owner is not None
+        permit = queue_store.reserve(_prepare(first_id, owner.token), owner.token)
+        assert permit["status"] == "reserved"
+        assert queue_store.confirm_send(
+            first_id, owner.token, permit["attempt_id"], permit["client_request_id"]
+        )
+        assert (
+            queue_store.record_receipt(
+                permit["attempt_id"],
+                "confirmed_error",
+                {"amount": 4, "currency": "RUB", "cost_kind": "synthetic"},
+            )
+            == "recorded"
+        )
+
+    with queue.claim(next_id) as owner:
+        assert owner is not None
+        step = _prepare(next_id, owner.token)
+        assert queue_store.reserve(step, owner.token)["reason_code"] == "ai_budget_exhausted"
+
+    with session_factory()() as db:
+        settled = list(db.scalars(select(PaidAttempt)))
+        assert len(settled) == 1
+        assert settled[0].amount == Decimal("4")
+        assert settled[0].budget_upper_rub is None
 
 
 def test_direct_intent_concurrent_replay_and_zero_extra_sends(open_queue, make_user):
@@ -147,7 +173,7 @@ def test_direct_intent_concurrent_replay_and_zero_extra_sends(open_queue, make_u
     def run(intent_key):
         with jobs.direct_paid_context(**args, intent_key=intent_key) as context:
             step = _prepare(context.operation_id, context.token)
-            reservation = queue_store.reserve(step, context.token, quote=QUOTE)
+            reservation = queue_store.reserve(step, context.token)
             assert reservation["status"] == "reserved"
             assert queue_store.confirm_send(
                 context.operation_id,
@@ -281,11 +307,8 @@ def test_interview_http_race_and_replay_use_one_send_per_action(
     import httpx
 
     from app.ai import paid_steps
-    from app.config import VerifiedTariffSettings
     from tests.test_interviews_proposals import PROCESS, ROUND1, _persona
 
-    if not hasattr(paid_steps.PaidStepContext, "tariff_for"):
-        pytest.skip("Requires the coordinated POLISH-30 transport")
     one = client_for("one@example.invalid", ["editor"])
     two = client_for("two@example.invalid", ["editor"])
     persona = _persona(one)["id"]
@@ -293,18 +316,6 @@ def test_interview_http_race_and_replay_use_one_send_per_action(
     monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid/v1")
     monkeypatch.setattr(settings, "llm_api_key", SecretStr("synthetic-only"))
     monkeypatch.setattr(settings, "llm_model", "fixture")
-    monetary = {
-        "provider": "synthetic.invalid",
-        "endpoint": "/v1/chat/completions",
-        "model": "fixture",
-        "version": "fixture-v1",
-        "evidence_ref": "mock transport synthetic bounds",
-        "max_input_tokens": 0,
-        "max_output_tokens": 8000,
-        "input_rub_per_million": Decimal(0),
-        "output_rub_per_million": Decimal(0),
-        "fixed_rub": Decimal("0.25"),
-    }
     calls = []
     replies = iter([ROUND1, PROCESS, ROUND1, ROUND1])
 
@@ -330,9 +341,10 @@ def test_interview_http_race_and_replay_use_one_send_per_action(
     refused_path = f"/api/v1/personas/{refused_persona}/interviews"
     refused_key = str(uuid4())
     monkeypatch.setattr(settings, "queue_retry_delay_seconds", 0)
+    monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal(0))
     unavailable = post(one, refused_path, refused_key)
     assert unavailable.status_code == 409 and calls == []
-    monkeypatch.setattr(settings, "ai_verified_tariffs", [VerifiedTariffSettings(**monetary)])
+    monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("3"))
 
     def compete(url, payload, expected_status):
         keys = [str(uuid4()), str(uuid4())]

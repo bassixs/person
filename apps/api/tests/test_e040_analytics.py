@@ -20,7 +20,7 @@ from app import job_queue as queue
 from app import jobs, queue_store
 from app.ai import embeddings, paid_steps, topic_researcher
 from app.ai.lab import SUITE
-from app.config import VerifiedTariffSettings, get_settings
+from app.config import get_settings
 from app.db import session_factory
 from app.knowledge.chunks import split
 from app.models import (
@@ -66,32 +66,6 @@ def runtime(monkeypatch):
     }.items():
         monkeypatch.setattr(settings, key, value)
     monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("100"))
-    monkeypatch.setattr(
-        settings,
-        "ai_verified_tariffs",
-        [
-            VerifiedTariffSettings(
-                provider="synthetic.invalid",
-                endpoint=f"/v1/{endpoint}",
-                model=model,
-                version="e040-test",
-                evidence_ref="in-process counted transport",
-                max_input_tokens=0,
-                max_output_tokens=8000,
-                input_rub_per_million=Decimal(0),
-                output_rub_per_million=Decimal(0),
-                fixed_rub=Decimal("2"),
-            )
-            for endpoint, model in (
-                ("chat/completions", "simulator"),
-                ("chat/completions", "reviewer"),
-                ("chat/completions", "final"),
-                ("chat/completions", "required"),
-                ("decisions", "decider"),
-                ("embeddings", "vectors"),
-            )
-        ],
-    )
     deliveries = []
     monkeypatch.setattr(jobs, "send_uuid", deliveries.append)
     with session_factory().begin() as db:

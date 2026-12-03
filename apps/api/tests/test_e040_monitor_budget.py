@@ -16,8 +16,6 @@ from sqlalchemy import select
 
 from app import job_queue as queue
 from app import jobs, queue_store
-from app.ai.paid_steps import PaidStepContext
-from app.config import VerifiedTariffSettings, get_settings, model_for
 from app.db import session_factory
 from app.models import (
     BackgroundJob,
@@ -53,25 +51,7 @@ def _fresh(net, number=2):
     net(RSS.replace(b"example.org/n/", f"example.org/synthetic-{number}/".encode()))
 
 
-def _provider(monkeypatch, *costs, before_confirm=None, upper="0.25"):
-    if not hasattr(PaidStepContext, "tariff_for"):
-        pytest.skip("Requires the coordinated POLISH-30 transport")
-    settings = get_settings()
-    model = model_for("check")
-    assert model is not None
-    tariff = VerifiedTariffSettings(
-        provider="synthetic.invalid",
-        endpoint="/v1/chat/completions",
-        model=model,
-        version="mock-v1",
-        evidence_ref="in-process monitoring fixture",
-        max_input_tokens=0,
-        max_output_tokens=8000,
-        input_rub_per_million=Decimal(0),
-        output_rub_per_million=Decimal(0),
-        fixed_rub=Decimal(upper),
-    )
-    monkeypatch.setattr(settings, "ai_verified_tariffs", [tariff])
+def _provider(monkeypatch, *costs, before_confirm=None):
     received = []
 
     def send(request):
@@ -327,19 +307,20 @@ def test_concurrent_manual_and_schedule_share_one_paid_run(client_for, net, monk
     assert len(received) == 1
 
 
-def test_known_cost_at_exact_limit_finishes_current_run_and_blocks_the_next(
-    client_for, net, monkeypatch
+@pytest.mark.parametrize("price", [0.25, 0.30])
+def test_cost_at_or_over_limit_finishes_current_run_and_blocks_the_next(
+    client_for, net, monkeypatch, price
 ):
     api = client_for("editor@example.invalid", ["editor"])
     topic, source = _active_topic(api)
     topic_id = UUID(topic["id"])
     _enable(api, topic_id, source, monthly_budget_rub=0.25)
     net()
-    received = _provider(monkeypatch, 0.25)
+    received = _provider(monkeypatch, price)
     first = _execute(_start(api, topic_id))
     with session_factory()() as db:
         assert db.get(BackgroundJob, first).state == "done"
-        assert monitoring.budget_usage(db, topic_id).confirmed_rub == Decimal("0.25")
+        assert monitoring.budget_usage(db, topic_id).confirmed_rub == Decimal(str(price))
     _fresh(net)
     denied = _result(_start(api, topic_id))
     assert denied["status"] == "skipped" and denied["operation"] is None
@@ -362,7 +343,8 @@ def test_budget_rechecked_at_transport_boundary_and_denial_is_not_unknown(
         with session_factory().begin() as db:
             attempt = db.scalar(select(PaidAttempt))
             assert attempt.state == "possibly_sent" and attempt.send_consumed_at is None
-            assert monitoring.budget_usage(db, topic_id).reserved_rub == Decimal("0.25")
+            assert attempt.budget_upper_rub is None
+            assert not monitoring.budget_usage(db, topic_id).uncertain
             assert not monitoring.budget_usage(db, uuid4()).uncertain
         assert (
             api.put(
@@ -414,9 +396,10 @@ def test_period_attribution_and_pending_reservation_across_midnight(client_for, 
         db.flush()
         assert monitoring.budget_usage(db, topic_id, now=december).confirmed_rub == 0
         assert monitoring.budget_usage(db, topic_id, now=january).confirmed_rub == Decimal("0.75")
-        # A pending reservation carries its upper price across midnight.
-        attempt.send_consumed_at = None
+        # An admitted but unsettled send still blocks after midnight.
+        attempt.send_consumed_at = december
+        attempt.amount = None
         attempt.state = "possibly_sent"
         db.flush()
-        assert monitoring.budget_usage(db, topic_id, now=january).reserved_rub == Decimal("0.25")
+        assert monitoring.budget_usage(db, topic_id, now=january).uncertain
     assert len(received) == 1

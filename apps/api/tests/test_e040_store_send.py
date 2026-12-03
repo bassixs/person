@@ -18,7 +18,7 @@ from app import queue_store as ledger
 from app.config import get_settings
 from app.db import get_engine, session_factory
 from app.models import BackgroundJob, PaidAttempt, QueueControl, QueueEpoch, QueueScope
-from tests.test_e040_store import TEST_QUOTE, enqueue, expire, prepare, read, spec
+from tests.test_e040_store import enqueue, expire, prepare, read, spec
 from tests.test_e040_store import opened as opened
 
 pytestmark = pytest.mark.usefixtures("opened")
@@ -30,7 +30,7 @@ def reserved():
     with queue.claim(job_id) as owner:
         assert owner is not None
         step = prepare(job_id, owner)
-        reservation = ledger.reserve(step, owner.token, quote=TEST_QUOTE)
+        reservation = ledger.reserve(step, owner.token)
         assert reservation["status"] == "reserved"
         yield (
             owner,
@@ -64,7 +64,7 @@ def test_confirm_is_committed_before_transport_and_cannot_be_reused(reserved):
         assert client.send(request).status_code == 200
         assert not ledger.confirm_send(*args)
     assert len(calls) == 1
-    assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == "blocked"
+    assert ledger.reserve(step, owner.token)["status"] == "blocked"
     with session_factory()() as db:
         count = db.scalar(
             select(func.count()).select_from(PaidAttempt).where(PaidAttempt.step_id == step)
@@ -86,7 +86,7 @@ def test_expired_lease_during_transport_setup_stops_before_send(reserved):
             client.send(request)
     assert not calls
     assert get_attempt(args[2]).send_consumed_at is None
-    assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == "lost_lease"
+    assert ledger.reserve(step, owner.token)["status"] == "lost_lease"
 
 
 def test_reservation_cannot_be_used_for_other_operation_or_request(reserved):
@@ -136,7 +136,7 @@ def test_lost_advisory_lock_blocks_even_unexpired_reservation():
     job = enqueue(spec())
     with queue.claim(job) as owner:
         step = prepare(job, owner)
-        attempt = ledger.reserve(step, owner.token, quote=TEST_QUOTE)
+        attempt = ledger.reserve(step, owner.token)
     assert not ledger.confirm_send(
         job, owner.token, attempt["attempt_id"], attempt["client_request_id"]
     )
@@ -194,7 +194,7 @@ def test_recovery_preserves_unknown_and_accepts_late_receipt(consumed):
     job = enqueue(spec())
     with queue.claim(job) as owner:
         step = prepare(job, owner)
-        sent = ledger.reserve(step, owner.token, quote=TEST_QUOTE)
+        sent = ledger.reserve(step, owner.token)
         args = job, owner.token, sent["attempt_id"], sent["client_request_id"]
         if consumed:
             assert ledger.confirm_send(*args)

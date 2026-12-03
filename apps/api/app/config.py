@@ -5,22 +5,8 @@ from decimal import Decimal
 from functools import lru_cache
 from uuid import UUID
 
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-
-class VerifiedTariffSettings(BaseModel):
-    # The operator installs entries only after verifying the provider's tariff evidence.
-    provider: str = Field(min_length=1, max_length=128)
-    endpoint: str = Field(min_length=1, max_length=200)
-    model: str = Field(min_length=1, max_length=200)
-    version: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,128}$")
-    evidence_ref: str = Field(min_length=1, max_length=500)
-    max_input_tokens: int = Field(ge=0, le=2**31 - 1, strict=True)
-    max_output_tokens: int = Field(ge=0, le=2**31 - 1, strict=True)
-    input_rub_per_million: Decimal = Field(ge=0, lt=10**13)
-    output_rub_per_million: Decimal = Field(ge=0, lt=10**13)
-    fixed_rub: Decimal = Field(ge=0, lt=10**13)
 
 
 class Settings(BaseSettings):
@@ -65,15 +51,6 @@ class Settings(BaseSettings):
     # AITUNNEL резервирует оплату именно по нему.
     llm_max_tokens: int = 8000
     ai_monthly_budget_rub: Decimal | None = Field(default=None, ge=0, lt=10**13)
-    ai_verified_tariffs: list[VerifiedTariffSettings] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def check_tariff_identity(self):
-        identities = {(t.provider, t.endpoint, t.model) for t in self.ai_verified_tariffs}
-        if len(identities) != len(self.ai_verified_tariffs):
-            raise ValueError("Duplicate verified tariff for the same provider, endpoint and model")
-        return self
-
     # Веб-поиск (провайдер не выбран владельцем — только конфигурация)
     search_provider: str | None = None
     search_api_key: SecretStr | None = None

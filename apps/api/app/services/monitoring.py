@@ -167,12 +167,11 @@ def update_settings(
 class BudgetUsage:
     confirmed_rub: Decimal
     uncertain: bool
-    reserved_rub: Decimal = Decimal(0)
 
     def block_reason(self, limit: float) -> str | None:
         if self.uncertain:
             return "Невозможно подтвердить доступный бюджет мониторинга: есть несверенный расход."
-        if self.confirmed_rub + self.reserved_rub >= Decimal(str(limit)):
+        if self.confirmed_rub >= Decimal(str(limit)):
             return (
                 f"Месячный бюджет мониторинга исчерпан: {self.confirmed_rub:.2f} из {limit:.2f} ₽"
             )
@@ -223,12 +222,11 @@ def budget_usages(
             .group_by(MonitorRun.topic_id)
         )
     }
-    period, pending, known, reserved, uncertain, hold = budget_terms(now)
+    period, pending, known, uncertain, hold = budget_terms(now)
     ledger = (
         select(
             BackgroundJob.scope_key,
-            func.sum(PaidAttempt.amount).filter(period, known, ~reserved),
-            func.sum(PaidAttempt.budget_upper_rub).filter(reserved),
+            func.sum(PaidAttempt.amount).filter(period, known),
             func.count().filter(uncertain),
         )
         .select_from(PaidAttempt)
@@ -247,12 +245,11 @@ def budget_usages(
     usages = {
         topic_id: BudgetUsage(legacy.get(topic_id) or Decimal(0), False) for topic_id in topic_ids
     }
-    for scope, paid, exposure, unresolved in db.execute(ledger):
+    for scope, paid, unresolved in db.execute(ledger):
         topic_id = UUID(scope)
         usages[topic_id] = BudgetUsage(
             usages[topic_id].confirmed_rub + (paid or Decimal(0)),
             unresolved > 0,
-            exposure or Decimal(0),
         )
     return usages
 
@@ -268,7 +265,6 @@ def paid_send_denial(
     *,
     now: datetime | None = None,
     own_reservation: UUID | None = None,
-    upper: Decimal,
 ) -> str | None:
     # The caller locks the topic/settings, run and scope before reading the budget.
     run = db.get(MonitorRun, job.domain_id)
@@ -281,7 +277,7 @@ def paid_send_denial(
     if usage.uncertain:
         return "ai_budget_uncertain"
     limit = Decimal(str(settings.monthly_budget_rub))
-    if usage.confirmed_rub + usage.reserved_rub + upper > limit:
+    if usage.confirmed_rub >= limit:
         return "ai_budget_exhausted"
     return None
 

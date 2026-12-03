@@ -24,7 +24,7 @@ from app import job_queue as queue
 from app.ai import decisions, embeddings, monitor_analyst, report_rules, topic_researcher, validator
 from app.ai import lab as lab_skill
 from app.ai.paid_steps import PaidStepContext, PaidStepStopped, paid_step_scope
-from app.config import VerifiedTariffSettings, get_settings, model_for
+from app.config import get_settings, model_for
 from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError, not_found
@@ -1181,22 +1181,7 @@ def _settle_transaction(execution: queue.Execution, reason: str, *, retry: bool 
         queue.finish(db, job.id, execution.token, state, reason)
 
 
-def _verified_tariff(provider: str, endpoint: str, model: str) -> VerifiedTariffSettings | None:
-    return next(
-        (
-            tariff
-            for tariff in get_settings().ai_verified_tariffs
-            if (tariff.provider, tariff.endpoint, tariff.model) == (provider, endpoint, model)
-        ),
-        None,
-    )
-
-
 def _paid_context(execution: queue.Execution, kind: str, actor_id: UUID | None) -> PaidStepContext:
-    # The adapter from 30 consumes the tariff resolver when that package is integrated.
-    options: dict[str, Any] = (
-        {"tariff_for": _verified_tariff} if hasattr(PaidStepContext, "tariff_for") else {}
-    )
     return PaidStepContext(
         execution.id,
         execution.token,
@@ -1205,7 +1190,6 @@ def _paid_context(execution: queue.Execution, kind: str, actor_id: UUID | None) 
         queue_store,
         queue_store,
         actor_id=actor_id,
-        **options,
     )
 
 

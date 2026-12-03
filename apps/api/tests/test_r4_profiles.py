@@ -10,8 +10,7 @@ from sqlalchemy import select
 
 from app import jobs, queue_store
 from app.ai import persona_profile as profile
-from app.ai.paid_steps import PaidStepContext
-from app.config import VerifiedTariffSettings, get_settings
+from app.config import get_settings
 from app.db import session_factory
 from app.models import PaidAttempt, PaidStep, SkillConfig
 from app.passport import FIELD_TYPES
@@ -99,28 +98,8 @@ def _result(sections, household="Предположительно много ч�
 
 
 def _provider(monkeypatch, response=None, *, lost=False, model="simulator"):
-    if not hasattr(PaidStepContext, "tariff_for"):
-        pytest.skip("Requires the coordinated POLISH-30 transport")
     settings = get_settings()
     monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("100"))
-    monkeypatch.setattr(
-        settings,
-        "ai_verified_tariffs",
-        [
-            VerifiedTariffSettings(
-                provider="synthetic.invalid",
-                endpoint="/v1/chat/completions",
-                model="simulator",
-                version="mock-v1",
-                evidence_ref="in-process R4 fixture",
-                max_input_tokens=0,
-                max_output_tokens=8000,
-                input_rub_per_million=Decimal(0),
-                output_rub_per_million=Decimal(0),
-                fixed_rub=Decimal("0.25"),
-            )
-        ],
-    )
     calls = []
 
     def send(request):

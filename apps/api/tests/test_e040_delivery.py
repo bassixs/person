@@ -28,7 +28,7 @@ from app.models import (
 )
 from app.services import monitoring, validation
 from scripts import queue_cutover
-from tests.test_e040_store import TEST_QUOTE, expire, read, spec
+from tests.test_e040_store import expire, read, spec
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +85,7 @@ def ledger_attempt(job_id):
         step = queue_store.prepare(
             job_id, owner.token, "check", "fixture", "a" * 64, "model", "fake"
         )
-        result = queue_store.reserve(step, owner.token, quote=TEST_QUOTE)
+        result = queue_store.reserve(step, owner.token)
         assert result["status"] == "reserved"
         return result["attempt_id"]
 

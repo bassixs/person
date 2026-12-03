@@ -2,7 +2,6 @@
 
 import json
 import re
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -209,22 +208,6 @@ def load_compatible_result(step_id: UUID) -> StepView | None:
         return _result(step, _compatible_attempt(db, step)) if step is not None else None
 
 
-@dataclass(frozen=True)
-class BudgetQuote:
-    upper_rub: Decimal
-    tariff_version: str
-
-    def valid(self) -> bool:
-        amount = self.upper_rub
-        return (
-            isinstance(amount, Decimal)
-            and amount.is_finite()
-            and 0 <= amount < 10**13
-            and amount == amount.quantize(Decimal("0.000000000001"))
-            and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", self.tariff_version) is not None
-        )
-
-
 def calendar_month(now: datetime) -> tuple[datetime, datetime]:
     start = now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     return start, (start + timedelta(days=32)).replace(day=1)
@@ -249,24 +232,28 @@ def budget_terms(now: datetime):
     start, end = calendar_month(now)
     accounted_at = func.coalesce(PaidAttempt.send_consumed_at, PaidAttempt.reserved_at)
     period = (accounted_at >= start) & (accounted_at < end)
-    pending = PaidAttempt.state == "possibly_sent"
+    consumed = PaidAttempt.send_consumed_at.is_not(None)
+    # An unconsumed candidate cannot have incurred a charge. An admitted send
+    # must settle before another send can use the same budget.
+    pending = (PaidAttempt.state == "possibly_sent") & consumed
     known = PaidAttempt.amount.is_not(None) & (PaidAttempt.currency == "RUB")
-    reserved = pending & PaidAttempt.budget_upper_rub.is_not(None)
-    uncertain = (pending & ~reserved) | (
-        period
-        & (
-            PaidAttempt.reconcile_required
-            | (~known & ~reserved & ~func.coalesce(attempt_not_sent(), False))
+    hold = PaidAttempt.reconcile_required | ((PaidAttempt.state == "unknown") & ~known)
+    uncertain = (
+        pending
+        | hold
+        | (
+            period
+            & (consumed | (PaidAttempt.state != "possibly_sent"))
+            & ~known
+            & ~func.coalesce(attempt_not_sent(), False)
         )
     )
-    historical_hold = PaidAttempt.reconcile_required | ((PaidAttempt.state == "unknown") & ~known)
-    return period, pending, known, reserved, uncertain | historical_hold, historical_hold
+    return period, pending, known, uncertain, hold
 
 
 def _budget_denial(
     db: Session,
     job: BackgroundJob,
-    upper: Decimal,
     now: datetime,
     *,
     own_reservation: UUID | None = None,
@@ -275,7 +262,7 @@ def _budget_denial(
     if job.kind == "monitor":
         from app.services.monitoring import paid_send_denial
 
-        return paid_send_denial(db, job, now=now, own_reservation=own_reservation, upper=upper)
+        return paid_send_denial(db, job, now=now, own_reservation=own_reservation)
 
     limit = get_settings().ai_monthly_budget_rub
     if limit is None:
@@ -285,11 +272,10 @@ def _budget_denial(
         job_queue.lock_identity(db, "paid-budget", "application")
         if own_reservation is None:
             now = job_queue.db_now(db)
-    period, pending, known, reserved, uncertain, hold = budget_terms(now)
+    period, pending, known, uncertain, hold = budget_terms(now)
     statement = (
         select(
-            func.sum(PaidAttempt.amount).filter(period, known, ~reserved),
-            func.sum(PaidAttempt.budget_upper_rub).filter(reserved),
+            func.sum(PaidAttempt.amount).filter(period, known),
             func.count().filter(uncertain),
         )
         .select_from(PaidAttempt)
@@ -299,18 +285,18 @@ def _budget_denial(
     )
     if own_reservation is not None:
         statement = statement.where(PaidAttempt.id != own_reservation)
-    paid, exposure, unresolved = db.execute(statement).one()
+    paid, unresolved = db.execute(statement).one()
     legacy_paid, legacy_unknown = _legacy_application_budget(db, now)
     if unresolved or legacy_unknown:
         return "ai_budget_uncertain"
-    if (paid or Decimal(0)) + legacy_paid + (exposure or Decimal(0)) + upper > limit:
+    if (paid or Decimal(0)) + legacy_paid >= limit:
         return "ai_budget_exhausted"
     return None
 
 
 def application_retry_denial(db: Session, job: BackgroundJob, *, lock: bool = False) -> str | None:
-    """Check readiness without reserving the unknown price of a future step."""
-    return _budget_denial(db, job, Decimal(0), job_queue.db_now(db), lock_application=lock)
+    """Check confirmed spend and unresolved attempts before allowing a retry."""
+    return _budget_denial(db, job, job_queue.db_now(db), lock_application=lock)
 
 
 def _linked_to_paid_attempt():
@@ -348,7 +334,12 @@ def reconcile_legacy_application_cost(
     run_id: UUID, actor_id: UUID, *, amount_rub: Decimal, evidence_ref: str
 ) -> Literal["recorded", "already_recorded"]:
     """Record operator-verified external evidence for a legacy application trace."""
-    if not BudgetQuote(amount_rub, "legacy-reconciliation").valid():
+    if not (
+        isinstance(amount_rub, Decimal)
+        and amount_rub.is_finite()
+        and 0 <= amount_rub < 10**13
+        and amount_rub == amount_rub.quantize(Decimal("0.000000000001"))
+    ):
         raise ValueError("Provide a confirmed nonnegative RUB amount")
     evidence_ref = evidence_ref.strip()
     if not evidence_ref or len(evidence_ref) > 500:
@@ -402,8 +393,8 @@ def reconcile_legacy_application_cost(
         return "recorded"
 
 
-def reserve(step_id: UUID, token: UUID, *, quote: BudgetQuote | None = None) -> Reservation:
-    """Persist a reservation for one send. The caller must confirm it at the transport boundary."""
+def reserve(step_id: UUID, token: UUID, *, reuse_only: bool = False) -> Reservation:
+    """Record a candidate for one send, without reserving any money."""
     with session_factory().begin() as db:
         step = db.get(PaidStep, step_id)
         if step is None:
@@ -426,6 +417,8 @@ def reserve(step_id: UUID, token: UUID, *, quote: BudgetQuote | None = None) -> 
             if compatible.step_id != step.id:
                 step.reused_from_step_id = compatible.step_id
             return _reservation("reused")
+        if reuse_only:
+            return _reservation("blocked")
         if job.kind == "direct" and job.attempt > 1:
             prior_attempt = db.scalar(
                 select(PaidAttempt.id)
@@ -446,9 +439,7 @@ def reserve(step_id: UUID, token: UUID, *, quote: BudgetQuote | None = None) -> 
             )
         ):
             return _reservation("blocked")
-        if quote is None or not quote.valid():
-            return _reservation("blocked", "ai_price_unavailable")
-        reason = _budget_denial(db, job, quote.upper_rub, job_queue.db_now(db))
+        reason = _budget_denial(db, job, job_queue.db_now(db))
         if reason is not None:
             return _reservation("blocked", reason)
         assert job.epoch_id is not None
@@ -458,8 +449,6 @@ def reserve(step_id: UUID, token: UUID, *, quote: BudgetQuote | None = None) -> 
             operation_attempt=job.attempt,
             reservation_token=token,
             reservation_epoch_id=job.epoch_id,
-            budget_upper_rub=quote.upper_rub,
-            tariff_version=quote.tariff_version,
             state="possibly_sent",
         )
         db.add(attempt)
@@ -519,12 +508,7 @@ def confirm_send(
                 return False
             if attempt.amount is not None:
                 return False
-            upper = attempt.budget_upper_rub
-            denial = (
-                _budget_denial(db, job, upper, now, own_reservation=attempt.id)
-                if upper is not None
-                else "ai_price_unavailable"
-            )
+            denial = _budget_denial(db, job, now, own_reservation=attempt.id)
             after_check = job_queue.db_now(db)
             if job.lease_until <= after_check:
                 return False

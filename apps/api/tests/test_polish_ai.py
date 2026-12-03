@@ -5,8 +5,6 @@ import io
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from decimal import Decimal
 from threading import Event
 from uuid import uuid4
 
@@ -16,13 +14,11 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import queue_store
 from app.ai import decisions, embeddings, paid_steps
 from app.ai.client import SkillCall, run_skill
 from app.ai.interviewer import RoundOut
 from app.ai.paid_steps import PaidStepStopped
 from app.ai.persona_profile import _schema
-from app.ai.pricing import VerifiedTariff, upper_price
 from app.ai.skill_registry import OutputSchema
 from app.config import get_settings
 from app.errors import ApiError
@@ -259,38 +255,6 @@ def test_fetch_uses_validated_address_in_public_transport(monkeypatch):
     assert connections == [("8.8.8.8", 80)]
 
 
-def test_tariff_conservative_rounding_and_unknown():
-    tariff = VerifiedTariff(
-        "synthetic.invalid",
-        "/v1/chat/completions",
-        "exact",
-        "test-1",
-        "test document",
-        1000,
-        100,
-        Decimal("3"),
-        Decimal("10"),
-        Decimal("0.0000000000001"),
-    )
-    match = dict(
-        provider=tariff.provider,
-        endpoint=tariff.endpoint,
-        model=tariff.model,
-        requested_output_tokens=20,
-    )
-    assert upper_price(tariff, **match) == Decimal("0.004000000001")
-    assert upper_price(tariff, **{**match, "model": "alias"}) is None
-    assert upper_price(tariff, **{**match, "requested_output_tokens": 101}) is None
-    assert upper_price(replace(tariff, fixed_rub=Decimal("NaN")), **match) is None
-    assert upper_price(None, **match) is None
-
-
-@dataclass(frozen=True)
-class Quote:
-    upper_rub: Decimal
-    tariff_version: str
-
-
 class Port:
     def __init__(self, mode):
         self.mode = mode
@@ -299,14 +263,13 @@ class Port:
         self.sent = False
         self.unknown = False
         self.payload = None
-        self.quote = None
 
     def prepare(self, operation_id, token, stage, unit, digest, model, provider, **kwargs):
         self.digest = digest
         assert model == "exact" and provider == "synthetic.invalid"
         return self.step
 
-    def reserve(self, step, token, *, quote=None):
+    def reserve(self, step, token, *, reuse_only=False):
         assert step == self.step
         if self.mode == "ambiguous":
             raise SQLAlchemyError("synthetic commit lost")
@@ -314,20 +277,16 @@ class Port:
             return dict(status="reused", attempt_id=None, client_request_id=None)
         if self.mode == "closed":
             return dict(status="lost_lease", attempt_id=None, client_request_id=None)
-        if self.mode == "budget" or quote is None or self.unknown:
+        if self.mode == "budget" or reuse_only or self.unknown:
             return dict(
                 status="blocked",
                 attempt_id=None,
                 client_request_id=None,
-                reason_code="ai_budget_exhausted"
-                if self.mode == "budget"
-                else "ai_price_unavailable",
+                reason_code="ai_budget_exhausted" if self.mode == "budget" else None,
             )
-        self.quote = quote
         return dict(status="reserved", attempt_id=self.attempt, client_request_id=self.request)
 
     def confirm_send(self, operation_id, token, attempt, request):
-        assert self.quote is not None
         assert (attempt, request) == (self.attempt, self.request)
         if self.sent or self.mode == "expired":
             return False
@@ -370,44 +329,24 @@ class Port:
         ("budget", "ai_budget_exhausted", 0),
         ("ambiguous", "operation_failed", 0),
         ("expired", "lost_lease", 0),
-        ("no_tariff", "ai_price_unavailable", 0),
         ("lost", "payment_outcome_unknown", 1),
         ("success", None, 1),
     ],
 )
 def test_paid_port_counts_physical_posts(monkeypatch, mode, code, calls):
     port = Port(mode)
-    monkeypatch.setattr(queue_store, "BudgetQuote", Quote, raising=False)
     monkeypatch.setattr(paid_steps, "_trace", lambda *args: None)
     sent = []
 
     def send(request):
-        assert port.sent and port.quote == Quote(Decimal("0.004000000000"), "v1")
+        assert port.sent
         sent.append(request)
         if mode == "lost":
             raise httpx.ReadTimeout("synthetic")
         return httpx.Response(200, json={"model": "exact"})
 
     monkeypatch.setattr(httpx, "HTTPTransport", lambda **_: httpx.MockTransport(send))
-    tariff = VerifiedTariff(
-        "synthetic.invalid",
-        "/v1/chat/completions",
-        "exact",
-        "v1",
-        "fixture only",
-        1000,
-        100,
-        Decimal(3),
-        Decimal(10),
-        Decimal(0),
-    )
-
-    def provider_tariff(*_):
-        return None if mode == "no_tariff" else tariff
-
-    context = paid_steps.PaidStepContext(
-        uuid4(), uuid4(), "test", "unit", port, port, tariff_for=provider_tariff
-    )
+    context = paid_steps.PaidStepContext(uuid4(), uuid4(), "test", "unit", port, port)
     req = paid_steps.PaidRequest(
         "https://synthetic.invalid/v1/chat/completions",
         "fake",
