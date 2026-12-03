@@ -218,7 +218,7 @@ def test_retry_race_keys_rights_and_audit(opened, client_for, broker):
     attempt = ledger_attempt(parent)
     assert queue_store.mark_unknown(attempt, "payment_outcome_unknown") == "recorded"
     view = first.get(path).json()[0]
-    assert view["operation"]["can_authorize_retry"]
+    assert not view["operation"]["can_authorize_retry"]
     assert view["status"] == "failed"
     assert not admin.get(path).json()[0]["operation"]["can_authorize_retry"]
     assert post(first, path, {"kind": "check"}, key=uuid4()).json()["error"]["code"] == (
@@ -236,6 +236,18 @@ def test_retry_race_keys_rights_and_audit(opened, client_for, broker):
         == 403
     )
     assert post(first, endpoint, payload).status_code == 422
+    assert post(first, endpoint, payload, key=uuid4()).status_code == 409
+    assert (
+        queue_store.record_receipt(
+            attempt,
+            "financial_only",
+            {"amount": "0", "currency": "RUB", "cost_kind": "synthetic_reconciliation"},
+        )
+        == "recorded"
+    )
+    view = first.get(path).json()[0]
+    assert view["operation"]["can_authorize_retry"]
+    payload["expected_revision"] = view["operation"]["revision"]
     ready = Barrier(2, timeout=10)
     contenders = [(first, uuid4()), (other, uuid4())]
 

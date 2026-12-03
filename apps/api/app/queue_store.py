@@ -270,6 +270,7 @@ def _budget_denial(
     now: datetime,
     *,
     own_reservation: UUID | None = None,
+    lock_application: bool = True,
 ) -> str | None:
     if job.kind == "monitor":
         from app.services.monitoring import paid_send_denial
@@ -280,9 +281,10 @@ def _budget_denial(
     if limit is None:
         return "ai_budget_not_configured"
     # Retain this lock until the reservation or consumption is committed.
-    job_queue.lock_identity(db, "paid-budget", "application")
-    if own_reservation is None:
-        now = job_queue.db_now(db)
+    if lock_application:
+        job_queue.lock_identity(db, "paid-budget", "application")
+        if own_reservation is None:
+            now = job_queue.db_now(db)
     period, pending, known, reserved, uncertain, hold = budget_terms(now)
     statement = (
         select(
@@ -304,6 +306,11 @@ def _budget_denial(
     if (paid or Decimal(0)) + legacy_paid + (exposure or Decimal(0)) + upper > limit:
         return "ai_budget_exhausted"
     return None
+
+
+def application_retry_denial(db: Session, job: BackgroundJob, *, lock: bool = False) -> str | None:
+    """Check readiness without reserving the unknown price of a future step."""
+    return _budget_denial(db, job, Decimal(0), job_queue.db_now(db), lock_application=lock)
 
 
 def _linked_to_paid_attempt():

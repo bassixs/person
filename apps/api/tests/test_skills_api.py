@@ -14,7 +14,7 @@ from app import jobs
 from app.ai import skill_registry as registry
 from app.db import session_factory
 from app.models import AuditEvent, KnowledgeItem, PaidAttempt, PaidStep, SkillVersion
-from tests.test_e040_analytics import due, instrument, replies, status
+from tests.test_e040_analytics import due, instrument, reconcile_received_request, replies, status
 from tests.test_e040_analytics import runtime as runtime
 from tests.test_understanding import MATERIAL
 
@@ -235,7 +235,7 @@ def test_unknown_retry_needs_original_actor_and_explicit_confirmation(client_for
     sent, _ = instrument(monkeypatch, "understanding", operation, "lost")
     jobs.execute_job(operation)
     view = status(editor, path)
-    assert view["operation"]["can_authorize_retry"]
+    assert not view["operation"]["can_authorize_retry"]
     retry = f"/api/v1/jobs/{operation}/retry"
     payload = {
         "expected_revision": view["operation"]["revision"],
@@ -246,7 +246,13 @@ def test_unknown_retry_needs_original_actor_and_explicit_confirmation(client_for
     assert (
         _post(editor, retry, {**payload, "acknowledge_possible_charge": False}).status_code == 422
     )
+    denied = _post(editor, retry, payload)
+    assert denied.status_code == 409 and denied.json()["error"]["code"] == "retry_not_allowed"
     assert len(sent) == 1
+    reconcile_received_request(sent[0])
+    view = status(editor, path)
+    assert view["operation"]["can_authorize_retry"]
+    payload["expected_revision"] = view["operation"]["revision"]
     response = _post(editor, retry, payload)
     assert response.status_code == 202, response.text
     jobs.execute_job(UUID(response.json()["operation_id"]))

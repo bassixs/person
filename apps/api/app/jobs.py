@@ -68,6 +68,10 @@ REASONS = {
     "model_mismatch": "Ответ получен от другой модели.",
     "worker_interrupted": "Работа прервана. Проверяется возможность восстановления.",
     "operation_failed": "Фоновая операция завершилась с ошибкой.",
+    "ai_budget_exhausted": "Доступный бюджет ИИ исчерпан.",
+    "ai_budget_uncertain": "Сначала необходимо сверить расходы ИИ.",
+    "ai_budget_not_configured": "Бюджет ИИ не настроен.",
+    "ai_price_unavailable": "Верхняя стоимость запроса не подтверждена.",
 }
 
 
@@ -820,7 +824,7 @@ def retry_current(db: Session, job: BackgroundJob) -> bool:
     if not inputs_current(db, job):
         return False
     if job.kind != "monitor":
-        return True
+        return queue_store.application_retry_denial(db, job) is None
     from app.services import monitoring
 
     topic_id = UUID(job.inputs["topic_id"])
@@ -970,8 +974,13 @@ def authorize(
     def create_domain(parent: BackgroundJob) -> UUID:
         if not inputs_current(db, parent):
             raise ApiError(409, "content_changed", REASONS["input_changed"])
-        if parent.kind == "monitor" and not retry_current(db, parent):
-            raise ApiError(409, "retry_not_allowed", "Невозможно подтвердить бюджет мониторинга")
+        if parent.kind == "monitor":
+            if not retry_current(db, parent):
+                raise ApiError(
+                    409, "retry_not_allowed", "Невозможно подтвердить бюджет мониторинга"
+                )
+        elif denial := queue_store.application_retry_denial(db, parent, lock=True):
+            raise ApiError(409, "retry_not_allowed", REASONS[denial], {"reason_code": denial})
         return _child_domain(db, parent, p)
 
     try:

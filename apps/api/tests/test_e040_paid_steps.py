@@ -7,6 +7,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from decimal import Decimal
 from multiprocessing import get_context
 from multiprocessing.managers import BaseManager
 from threading import Event, Lock
@@ -26,6 +27,7 @@ from app.ai.paid_steps import (
     execute_paid_step,
     paid_step_scope,
 )
+from app.ai.pricing import VerifiedTariff
 from app.ai.validator import ValidationOut
 from app.config import get_settings
 from app.db import session_factory
@@ -90,14 +92,14 @@ class Ledger:
         with self.lock:
             return dict(self.rows[step_id])
 
-    def reserve(self, step_id, token):
+    def reserve(self, step_id, token, *, quote=None):
         with self.lock:
             if token != self.token:
                 return {"status": "lost_lease", "attempt_id": None, "client_request_id": None}
             row = self.rows[step_id]
             if row["state"] == "confirmed_result":
                 return {"status": "reused", "attempt_id": None, "client_request_id": None}
-            if row["state"] != "prepared" or row["attempt_count"] >= 3:
+            if quote is None or row["state"] != "prepared" or row["attempt_count"] >= 3:
                 return {"status": "blocked", "attempt_id": None, "client_request_id": None}
             row["state"] = "possibly_sent"
             row["attempt_count"] += 1
@@ -173,6 +175,22 @@ class Ledger:
         return data
 
 
+def fixture_tariff(provider: str, endpoint: str, model: str) -> VerifiedTariff:
+    # Only the test contexts receive this tariff, with a counted fake transport.
+    return VerifiedTariff(
+        provider=provider,
+        endpoint=endpoint,
+        model=model,
+        version="adapter-test",
+        evidence_ref="synthetic transport fixture",
+        max_input_tokens=0,
+        max_output_tokens=8000,
+        input_rub_per_million=Decimal(0),
+        output_rub_per_million=Decimal(0),
+        fixed_rub=Decimal("2"),
+    )
+
+
 @pytest.fixture
 def bench(monkeypatch):
     settings = get_settings()
@@ -187,7 +205,9 @@ def bench(monkeypatch):
     }.items():
         monkeypatch.setattr(settings, key, value)
     ledger = Ledger()
-    return ledger, PaidStepContext(uuid4(), ledger.token, "validation", "final", ledger, ledger)
+    return ledger, PaidStepContext(
+        uuid4(), ledger.token, "validation", "final", ledger, ledger, tariff_for=fixture_tariff
+    )
 
 
 def register_transport(monkeypatch, send):
@@ -493,7 +513,13 @@ def test_process_exit_after_send_and_repeated_delivery(monkeypatch):
     with LedgerManager(ctx=mp) as manager:
         ledger = manager.ledger()
         context = PaidStepContext(
-            uuid4(), ledger.current_token(), "validation", "final", ledger, ledger
+            uuid4(),
+            ledger.current_token(),
+            "validation",
+            "final",
+            ledger,
+            ledger,
+            tariff_for=fixture_tariff,
         )
         worker = mp.Process(target=_crashing_worker, args=(context, counter))
         worker.start()

@@ -362,23 +362,19 @@ def test_unknown_payment_holds_other_profile_requests_and_manual_requires_source
     assert conflict.status_code == 409
     assert conflict.json()["error"]["code"] == "payment_confirmation_required"
     assert len(called) == 1
-    assert result["operation"]["can_authorize_retry"]
-    retry = _post(
-        api,
-        f"/api/v1/jobs/{queued['operation']['id']}/retry",
-        {
-            "expected_revision": result["operation"]["revision"],
-            "acknowledge_possible_charge": True,
-            "reason": "Явное решение в тесте",
-        },
-    )
-    assert retry.status_code == 202, retry.text
+    assert not result["operation"]["can_authorize_retry"]
+    retry_url = f"/api/v1/jobs/{queued['operation']['id']}/retry"
+    retry_body = {
+        "expected_revision": result["operation"]["revision"],
+        "acknowledge_possible_charge": True,
+        "reason": "Явное решение в тесте",
+    }
+    denied = _post(api, retry_url, retry_body)
+    assert denied.status_code == 409
+    assert denied.json()["error"]["details"]["reason_code"] == "ai_budget_uncertain"
     sent = _provider(monkeypatch, _result(["family"]))
-    retry_id = UUID(retry.json()["operation_id"])
-    jobs.execute_job(retry_id)
-    retried = status(api, retry.json()["status_url"])
-    assert sent == [] and retried["status"] == "failed"
-    assert retried["input_digest"] == queued["input_digest"]
+    jobs.maintenance()
+    assert sent == []
     with session_factory()() as db:
         attempt_id = db.scalar(select(PaidAttempt.id).where(PaidAttempt.state == "unknown"))
     assert attempt_id is not None
@@ -394,8 +390,17 @@ def test_unknown_payment_holds_other_profile_requests_and_manual_requires_source
         )
         == "recorded"
     )
-    jobs.execute_job(retry_id)
+    jobs.maintenance()
     assert sent == []
-    fresh, fresh_path, _ = _start(api, base, version, sections=["family"])
-    _execute(fresh)
-    assert len(sent) == 1 and status(api, fresh_path)["status"] == "done"
+    result = status(api, path)
+    assert result["operation"]["state"] == "unknown"
+    assert result["operation"]["can_authorize_retry"]
+    retry_body["expected_revision"] = result["operation"]["revision"]
+    retry = _post(api, retry_url, retry_body)
+    assert retry.status_code == 202, retry.text
+    retry_id = UUID(retry.json()["operation_id"])
+    jobs.execute_job(retry_id)
+    jobs.execute_job(retry_id)
+    retried = status(api, retry.json()["status_url"])
+    assert len(sent) == 1 and retried["status"] == "done"
+    assert retried["input_digest"] == queued["input_digest"]

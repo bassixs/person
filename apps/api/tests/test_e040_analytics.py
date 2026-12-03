@@ -20,7 +20,7 @@ from app import job_queue as queue
 from app import jobs, queue_store
 from app.ai import embeddings, paid_steps, topic_researcher
 from app.ai.lab import SUITE
-from app.config import get_settings
+from app.config import VerifiedTariffSettings, get_settings
 from app.db import session_factory
 from app.knowledge.chunks import split
 from app.models import (
@@ -65,6 +65,33 @@ def runtime(monkeypatch):
         "embedding_dimensions": 1024,
     }.items():
         monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("100"))
+    monkeypatch.setattr(
+        settings,
+        "ai_verified_tariffs",
+        [
+            VerifiedTariffSettings(
+                provider="synthetic.invalid",
+                endpoint=f"/v1/{endpoint}",
+                model=model,
+                version="e040-test",
+                evidence_ref="in-process counted transport",
+                max_input_tokens=0,
+                max_output_tokens=8000,
+                input_rub_per_million=Decimal(0),
+                output_rub_per_million=Decimal(0),
+                fixed_rub=Decimal("2"),
+            )
+            for endpoint, model in (
+                ("chat/completions", "simulator"),
+                ("chat/completions", "reviewer"),
+                ("chat/completions", "final"),
+                ("chat/completions", "required"),
+                ("decisions", "decider"),
+                ("embeddings", "vectors"),
+            )
+        ],
+    )
     deliveries = []
     monkeypatch.setattr(jobs, "send_uuid", deliveries.append)
     with session_factory().begin() as db:
@@ -210,6 +237,23 @@ def instrument(monkeypatch, kind, operation, fault=None, at=1):
     return sent, connections
 
 
+def reconcile_received_request(request_id):
+    """Attach verified synthetic billing evidence without changing the domain outcome."""
+    with session_factory()() as db:
+        attempt_id = db.scalar(
+            select(PaidAttempt.id).where(PaidAttempt.client_request_id == request_id)
+        )
+    assert attempt_id is not None
+    assert (
+        queue_store.record_receipt(
+            attempt_id,
+            "financial_only",
+            {"amount": "0.25", "currency": "RUB", "cost_kind": "synthetic_reconciliation"},
+        )
+        == "recorded"
+    )
+
+
 def due(operation):
     with session_factory().begin() as db:
         db.get(BackgroundJob, operation).available_at = queue.db_now(db) - timedelta(seconds=1)
@@ -299,18 +343,28 @@ def test_partial_unknown_child_reuses_only_confirmed_steps(runtime, client_for, 
     jobs.execute_job(parent)
     before = status(api, path)
     assert len(sent) == 2 and before["operation"]["state"] == "unknown"
-    assert before["operation"]["can_authorize_retry"]
+    assert not before["operation"]["can_authorize_retry"]
     jobs.execute_job(parent)
     assert len(sent) == 2
-    response = api.c.post(
-        f"/api/v1/jobs/{parent}/retry",
-        headers={**api._h(), "Idempotency-Key": str(uuid4())},
-        json={
-            "expected_revision": before["operation"]["revision"],
-            "acknowledge_possible_charge": True,
-            "reason": "Повтор для синтетической сверки",
-        },
-    )
+    headers = {**api._h(), "Idempotency-Key": str(uuid4())}
+    retry_url = f"/api/v1/jobs/{parent}/retry"
+    payload = {
+        "expected_revision": before["operation"]["revision"],
+        "acknowledge_possible_charge": True,
+        "reason": "Повтор для синтетической сверки",
+    }
+    denied = api.c.post(retry_url, headers=headers, json=payload)
+    assert denied.status_code == 409
+    assert denied.json()["error"]["details"]["reason_code"] == "ai_budget_uncertain"
+    assert len(sent) == 2
+    with session_factory()() as db:
+        assert db.scalar(select(BackgroundJob.id).where(BackgroundJob.parent_id == parent)) is None
+    reconcile_received_request(sent[-1])
+    before = status(api, path)
+    assert before["operation"]["state"] == "unknown"
+    assert before["operation"]["can_authorize_retry"]
+    payload["expected_revision"] = before["operation"]["revision"]
+    response = api.c.post(retry_url, headers=headers, json=payload)
     assert response.status_code == 202, response.text
     child = UUID(response.json()["operation_id"])
     jobs.execute_job(child)
@@ -500,6 +554,7 @@ def test_lab_explanations_are_a_distinct_paid_step(runtime, client_for, monkeypa
                 json={
                     "model": model,
                     "answers": {"verdict": {"choice": "warning"}},
+                    "usage": {"cost_rub": 0.25},
                 },
             )
         if model == "reviewer":
@@ -507,6 +562,7 @@ def test_lab_explanations_are_a_distinct_paid_step(runtime, client_for, monkeypa
                 200,
                 json={
                     "model": model,
+                    "usage": {"cost_rub": 0.25},
                     "choices": [
                         {
                             "message": {

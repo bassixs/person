@@ -9,7 +9,7 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from app import jobs
+from app import jobs, queue_store
 from app.ai.skill_registry import BUILTIN
 from app.db import get_engine
 from scripts import queue_ready
@@ -51,11 +51,21 @@ def _snapshot():
             table: db.scalar(
                 text(
                     f"SELECT coalesce(jsonb_agg(row_data ORDER BY row_data::text), '[]'::jsonb) "
-                    f"FROM (SELECT to_jsonb(t) AS row_data FROM {table} AS t) snapshot"
+                    f"FROM (SELECT to_jsonb(t) - ARRAY['direct_response', 'budget_upper_rub', 'tariff_version'] AS row_data FROM {table} AS t) snapshot"
                 )
             )
             for table in _TABLES
         }
+
+
+def _as_legacy_fixture():
+    # The current API populates synthetic data on its own schema. Convert only
+    # fixture-only metadata absent from the source revisions before migrating.
+    with get_engine().begin() as conn:
+        assert not conn.scalar(text("SELECT count(*) FROM background_jobs WHERE kind='direct'"))
+        conn.execute(
+            text("UPDATE queue_paid_attempts SET budget_upper_rub=NULL, tariff_version=NULL")
+        )
 
 
 def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
@@ -65,11 +75,7 @@ def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
     config = Config(str(api_dir / "alembic.ini"))
     config.set_main_option("script_location", str(api_dir / "alembic"))
     head = queue_ready.application_migration_head()
-    command.downgrade(config, "0010")
     try:
-        with pytest.raises(RuntimeError, match=f"expected {head}, found 0010"):
-            queue_ready.gate("open", None)
-
         api = client_for("migration-editor@example.invalid", ["editor"])
         done, done_url, _ = start(api, "validation", runtime, monkeypatch)
         sent, _ = instrument(monkeypatch, "validation", done)
@@ -97,6 +103,11 @@ def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
         assert len(before["queue_intents"]) == 1
         gate_epoch = UUID(before["queue_control"][0]["epoch_id"])
 
+        _as_legacy_fixture()
+        command.downgrade(config, "0010")
+        assert before == _snapshot()
+        with pytest.raises(RuntimeError, match=f"expected {head}, found 0010"):
+            queue_ready.gate("open", None)
         command.upgrade(config, "0011")
         assert before == _snapshot()
         command.upgrade(config, "head")
@@ -114,6 +125,20 @@ def test_populated_upgrade_preserves_e040_history_and_executes_queued_work(
         jobs.execute_job(done)
         jobs.execute_job(lost)
         assert not connections
+        assert status(api, lost_url)["operation"]["state"] == "unknown"
+        with get_engine().connect() as conn:
+            lost_attempt = conn.execute(
+                text("SELECT id FROM queue_paid_attempts WHERE client_request_id=:request_id"),
+                {"request_id": lost_sends[0]},
+            ).scalar_one()
+        assert (
+            queue_store.record_receipt(
+                lost_attempt,
+                "financial_only",
+                {"amount": "0", "currency": "RUB", "cost_kind": "synthetic_reconciliation"},
+            )
+            == "recorded"
+        )
         assert status(api, lost_url)["operation"]["state"] == "unknown"
         jobs.execute_job(pending)
         jobs.execute_job(pending)
@@ -155,12 +180,15 @@ def test_r4_upgrade_preserves_populated_r3_registry_runs_and_payment(client_for,
             ]
 
     previous = _snapshot(), r3_rows()
+    _as_legacy_fixture()
     command.downgrade(config, "0011")
     try:
         assert previous == (_snapshot(), r3_rows())
-        with pytest.raises(RuntimeError, match="expected 0012, found 0011"):
+        with pytest.raises(
+            RuntimeError, match=f"expected {queue_ready.application_migration_head()}, found 0011"
+        ):
             queue_ready.gate("open", None)
-        command.upgrade(config, "0012")
+        command.upgrade(config, "head")
         assert previous == (_snapshot(), r3_rows())
         assert status(api, path) == original
         config_slug = "/api/v1/skills/persona-profile"

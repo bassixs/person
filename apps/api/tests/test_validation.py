@@ -5,17 +5,19 @@
 """
 
 import json
+from uuid import UUID
 
 import httpx
 import pytest
-from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from app import jobs
 from app.ai.client import Completion, set_provider_override
 from app.ai.decisions import set_decisions_override
 from app.config import get_settings, model_for
 from app.db import get_engine
+from tests.test_e040_analytics import runtime as runtime
 
 pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
 
@@ -339,28 +341,28 @@ def test_missing_final_setting_never_calls_main(client_for, ai, monkeypatch, val
     "outcome, reported, expected_error",
     [
         (200, "required", None),
-        (200, "main", "не подтвердил"),
-        (200, None, "не подтвердил"),
-        (404, None, "404"),
-        (500, None, "500"),
-        ("timeout", None, "Timeout"),
-        ("bad-json", None, "формат"),
+        (200, "main", "model_mismatch"),
+        (200, None, "model_mismatch"),
+        (404, None, "provider_rejected"),
+        (500, None, "payment_outcome_unknown"),
+        ("timeout", None, "payment_outcome_unknown"),
+        ("bad-json", None, "payment_outcome_unknown"),
     ],
 )
+@pytest.mark.usefixtures("runtime")
 def test_required_model_at_provider_boundary(
     client_for, monkeypatch, outcome, reported, expected_error
 ):
     api = client_for("ed@example.org", ["editor"])
     pid = _persona(api)["id"]
     settings = get_settings()
-    monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid")
-    monkeypatch.setattr(settings, "llm_api_key", SecretStr("synthetic"))
-    monkeypatch.setattr(settings, "llm_model", "main")
+    monkeypatch.delenv("E040_LEGACY_TEST_INLINE", raising=False)
     monkeypatch.setattr(settings, "llm_model_final", "required")
     requested = []
 
-    def fake_post(url, *, headers, json, timeout):
-        requested.append(json["model"])
+    def receive(request):
+        assert request.url.host == "synthetic.invalid"
+        requested.append(json.loads(request.content)["model"])
         if outcome == "timeout":
             raise httpx.ReadTimeout("synthetic")
         if outcome == "bad-json":
@@ -368,22 +370,35 @@ def test_required_model_at_provider_boundary(
         payload = {"choices": [{"message": {"content": '{"issues":[]}'}}]}
         if reported:
             payload["model"] = reported
+        if outcome != 200:
+            payload = {"error": {"message": "synthetic provider rejection"}}
         return httpx.Response(outcome, json=payload)
 
-    monkeypatch.setattr(httpx, "post", fake_post)
-    run = _run(api, pid, "final")
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **_: httpx.MockTransport(receive))
+    path = f"/api/v1/personas/{pid}/validations"
+    started = api.post(path, json={"kind": "final"})
+    assert started.status_code == 202, started.text
+    operation_id = UUID(started.json()["operation"]["id"])
+    jobs.execute_job(operation_id)
+    jobs.execute_job(operation_id)
+    run = api.get(f"{path}/{started.json()['id']}").json()
     assert requested == ["required"]
     if expected_error:
-        assert run["status"] == "failed" and expected_error in run["error"]
+        assert run["operation"]["reason_code"] == expected_error
+        assert run["operation"]["state"] == (
+            "unknown" if expected_error == "payment_outcome_unknown" else "failed"
+        )
         assert "validation_missing" in _blockers(api, pid)
     else:
         assert run["status"] == "done" and run["model"] == reported
         assert "validation_missing" not in _blockers(api, pid)
     with get_engine().connect() as conn:
-        assert conn.execute(text("SELECT status, model FROM ai_runs")).one() == (
-            "error" if expected_error else "ok",
-            reported,
-        )
+        trace = conn.execute(text("SELECT status, model FROM ai_runs")).one_or_none()
+        if expected_error == "payment_outcome_unknown":
+            assert trace is None
+        else:
+            assert trace == ("error" if expected_error else "ok", reported)
+        assert conn.execute(text("SELECT count(*) FROM queue_paid_attempts")).scalar_one() == 1
 
 
 def test_nonfinal_roles_keep_main_fallback(monkeypatch):
