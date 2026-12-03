@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Request, Response
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 
 from app import audit
@@ -31,8 +32,16 @@ def _me(user: User, csrf: str) -> MeOut:
 def login(body: LoginIn, request: Request, response: Response, db: DB) -> MeOut:
     s = get_settings()
     email = body.email.lower()
-    key = f"{request.client.host if request.client else '-'}|{email}"
-    if not login_limiter.check_and_hit(key, s.login_max_attempts, s.login_window_seconds):
+    ip = request.client.host if request.client else "-"
+    try:
+        allowed = login_limiter.check_and_hit(
+            ip, email, s.login_max_attempts, s.login_window_seconds
+        )
+    except RedisError as exc:
+        raise ApiError(
+            503, "login_unavailable", "Вход временно недоступен. Попробуйте позже"
+        ) from exc
+    if not allowed:
         raise ApiError(429, "too_many_attempts", "Слишком много попыток входа, попробуйте позже")
     # FOR SHARE keeps the password stable until the new session is committed.
     user = db.scalar(select(User).where(func.lower(User.email) == email).with_for_update(read=True))
@@ -48,7 +57,6 @@ def login(body: LoginIn, request: Request, response: Response, db: DB) -> MeOut:
         )
         db.commit()
         raise ApiError(401, "invalid_credentials", "Неверный email или пароль")
-    login_limiter.reset(key)
     token, csrf = new_token(), new_token()
     db.add(
         UserSession(

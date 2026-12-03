@@ -11,10 +11,10 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import Request
-from sqlalchemy import func, select, text
+from sqlalchemy import Select, false, func, select, text
 from sqlalchemy.orm import Session
 
-from app import audit
+from app import audit, job_queue
 from app.deps import Principal
 from app.errors import ApiError, forbidden, not_found
 from app.knowledge import storage
@@ -22,6 +22,7 @@ from app.knowledge.extract import Extracted, UnsupportedFormat, extract
 from app.knowledge.fetch import FetchBlocked, FetchFailed, check_url, fetch
 from app.models import KnowledgeItem, KnowledgeItemTopic, Source, SourceFetch, Topic
 from app.rbac import Perm
+from app.services.document_extract import extract_upload
 
 # ---------- материалы ----------
 
@@ -34,17 +35,34 @@ def visible_item(db: Session, p: Principal, item_id: UUID) -> KnowledgeItem:
     return item
 
 
-def _set_links(db: Session, item: KnowledgeItem, layer: str, topic_ids: list[UUID]) -> None:
+def visible_topics(stmt: Select[Any], p: Principal) -> Select[Any]:
+    if p.has(Perm.TOPIC_READ_ALL):
+        return stmt
+    if p.has(Perm.TOPIC_READ_ACTIVE):
+        return stmt.where(Topic.active_version_id.is_not(None))
+    return stmt.where(false())
+
+
+def _check_links(db: Session, p: Principal, ids: list[UUID]) -> None:
+    if ids:
+        stmt = visible_topics(select(Topic.id).where(Topic.id.in_(ids)), p)
+        # Keep topic -> content order with monitoring before the FK is checked.
+        locked = stmt.order_by(Topic.id).with_for_update(read=True, key_share=True)
+        found = set(db.scalars(locked))
+        missing = [str(i) for i in ids if i not in found]
+        if missing:
+            raise ApiError(422, "topic_not_found", "Тема не найдена", missing)
+
+
+def _set_links(
+    db: Session, p: Principal, item: KnowledgeItem, layer: str, topic_ids: list[UUID]
+) -> None:
     ids = list(dict.fromkeys(topic_ids))
     if layer == "topic" and not ids:
         raise ApiError(
             422, "topic_required", "Материал темы должен быть связан хотя бы с одной темой"
         )
-    if ids:
-        found = set(db.scalars(select(Topic.id).where(Topic.id.in_(ids))).all())
-        missing = [str(i) for i in ids if i not in found]
-        if missing:
-            raise ApiError(422, "topic_not_found", "Тема не найдена", missing)
+    _check_links(db, p, ids)
     item.layer = layer
     item.topic_links = [KnowledgeItemTopic(topic_id=i) for i in ids]
 
@@ -58,7 +76,13 @@ def _check_source(db: Session, source_id: UUID | None) -> Source | None:
     return src
 
 
+def lock_content(db: Session, hashes: set[str]) -> None:
+    for sha in sorted(hashes):
+        job_queue.lock_identity(db, "knowledge-sha", sha)
+
+
 def _duplicate(db: Session, sha: str) -> KnowledgeItem | None:
+    lock_content(db, {sha})
     return db.scalar(
         select(KnowledgeItem).where(
             KnowledgeItem.sha256 == sha, KnowledgeItem.archived_at.is_(None)
@@ -115,7 +139,7 @@ def _create(
         published_at=published_at,
         created_by_id=p.user.id,
     )
-    _set_links(db, item, layer, topic_ids)
+    _set_links(db, p, item, layer, topic_ids)
     db.add(item)
     db.flush()
     audit.record(
@@ -154,13 +178,13 @@ def add_file(
         raise ApiError(413, "file_too_large", "Файл больше 20 МБ")
     source = _check_source(db, source_id)
     sha = hashlib.sha256(data).hexdigest()
-    dup = _duplicate(db, sha)
-    if dup is not None:
-        _raise_duplicate(dup)
     try:
-        ex = extract(data, filename)
+        ex = extract_upload(data, filename)
     except UnsupportedFormat as e:
         raise ApiError(415, "unsupported_format", str(e)) from e
+    _check_links(db, p, topic_ids)
+    if dup := _duplicate(db, sha):
+        _raise_duplicate(dup)
     stored = storage.put(db, data, ex.mime)
     return _create(
         db,
@@ -242,6 +266,7 @@ def add_url(
     if not res.body:
         raise ApiError(502, "fetch_failed", "Источник вернул пустой ответ")
     sha = hashlib.sha256(res.body).hexdigest()
+    _check_links(db, p, topic_ids)
     dup = _duplicate(db, sha)
     if dup is not None:
         _raise_duplicate(dup)
@@ -302,6 +327,7 @@ def add_text(
 ) -> KnowledgeItem:
     data = body.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
+    _check_links(db, p, topic_ids)
     dup = _duplicate(db, sha)
     if dup is not None:
         _raise_duplicate(dup)
@@ -327,8 +353,22 @@ def update_meta(
     item: KnowledgeItem,
     changes: dict[str, Any],
     request: Request | None = None,
-) -> KnowledgeItem:
+) -> bool:
     _require_owner_or_manager(p, item)
+    replaces_links = changes.get("topic_ids") is not None
+    checks_layer = changes.get("layer") is not None
+    link_ids = changes["topic_ids"] if replaces_links else None
+    if checks_layer and link_ids is None:
+        link_ids = [link.topic_id for link in item.topic_links]
+    if link_ids is not None:
+        _check_links(db, p, link_ids)
+    db.refresh(item, with_for_update={"of": KnowledgeItem})
+    _require_owner_or_manager(p, item)
+    if checks_layer and not replaces_links:
+        current_ids = [link.topic_id for link in item.topic_links]
+        if set(current_ids) != set(link_ids or []):
+            raise ApiError(409, "operation_changed", "Связи материала изменились")
+    old_title = item.title
     diff: dict[str, Any] = {}
     if "title" in changes and changes["title"] is not None:
         item.title = changes["title"].strip()[:500]
@@ -345,10 +385,15 @@ def update_meta(
         diff["source_id"] = str(item.source_id) if item.source_id else None
     if changes.get("layer") is not None or changes.get("topic_ids") is not None:
         layer = changes.get("layer") or item.layer
-        ids = changes.get("topic_ids")
-        if ids is None:
-            ids = [link.topic_id for link in item.topic_links]
-        _set_links(db, item, layer, ids)
+        ids = link_ids or []
+        if replaces_links:
+            _set_links(db, p, item, layer, ids)
+        elif layer == "topic" and not ids:
+            raise ApiError(
+                422, "topic_required", "Материал темы должен быть связан хотя бы с одной темой"
+            )
+        else:
+            item.layer = layer
         diff["layer"] = layer
         diff["topics"] = [str(i) for i in ids]
     item.updated_at = datetime.now(UTC)
@@ -361,7 +406,7 @@ def update_meta(
         details=diff,
         request=request,
     )
-    return item
+    return old_title != item.title
 
 
 def _require_owner_or_manager(p: Principal, item: KnowledgeItem) -> None:
@@ -374,6 +419,8 @@ def set_archived(
     db: Session, p: Principal, item: KnowledgeItem, archived: bool, request: Request | None
 ) -> KnowledgeItem:
     _require_owner_or_manager(p, item)
+    lock_content(db, {item.sha256})
+    db.refresh(item, with_for_update={"of": KnowledgeItem})
     if archived and item.archived_at is None:
         item.archived_at = datetime.now(UTC)
     elif not archived and item.archived_at is not None:

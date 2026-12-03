@@ -427,6 +427,7 @@ def dispatchable_ids(limit: int = 100, *, operation_id: UUID | None = None) -> l
                 )
                 .where(
                     QueueControl.mode == "open",
+                    BackgroundJob.kind != "direct",
                     BackgroundJob.id == operation_id if operation_id is not None else text("true"),
                     BackgroundJob.state.in_(DUE),
                     BackgroundJob.available_at <= now,
@@ -518,7 +519,7 @@ def live(db: Session, job: BackgroundJob, token: UUID, *, starting: bool = False
 
 
 @contextmanager
-def claim(operation_id: UUID) -> Iterator[Execution | None]:
+def claim(operation_id: UUID, *, direct: bool = False) -> Iterator[Execution | None]:
     """Hold the session advisory lock for the full execution; duplicate UUIDs are harmless."""
     if not get_settings().queue_execution_enabled:
         yield None
@@ -533,6 +534,7 @@ def claim(operation_id: UUID) -> Iterator[Execution | None]:
                     gate.mode == "open"
                     and runtime_enabled(gate.epoch_id)
                     and identity is not None
+                    and (identity.kind == "direct") == direct
                     and identity.epoch_id == gate.epoch_id
                 ):
                     scope = lock_scope(db, identity.kind, identity.scope_key)
@@ -590,6 +592,23 @@ def transition(job: BackgroundJob, state: str, now: datetime, reason: str | None
         seconds = get_settings().queue_retry_delay_seconds * 2 ** (job.attempt - 1)
         job.available_at = now + timedelta(seconds=min(300, seconds))
         job.dispatched_at = None
+
+
+def has_confirmed_artifact(db: Session, operation_id: UUID) -> bool:
+    return (
+        db.scalar(
+            select(PaidAttempt.id)
+            .join(PaidStep)
+            .where(
+                PaidStep.operation_id == operation_id,
+                PaidAttempt.state == "confirmed_result",
+                PaidAttempt.reconcile_required.is_(False),
+                PaidAttempt.evidence["result_ref"].as_string().is_not(None),
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def unresolved_attempt(db: Session, operation_id: UUID) -> UUID | None:
@@ -760,6 +779,8 @@ def recover(
                 state, reason = "failed", "operation_failed"
             elif outcome is True or outcome == "done":
                 state, reason = "done", None
+            elif job.kind == "direct" and not has_confirmed_artifact(db, job.id):
+                state, reason = "failed", "worker_interrupted"
             elif _nonretryable_receipt(db, job.id):
                 state, reason = "failed", "provider_rejected"
             elif job.attempt >= job.max_attempts:

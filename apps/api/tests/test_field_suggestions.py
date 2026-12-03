@@ -221,3 +221,6 @@ def test_list_field_accepts_grounded_tags(client_for, provider):
     field = _draft(ed, persona["id"])["passport"]["sections"]["experience"]["fields"]["hobbies"]
     assert field["value"] == ["рыбалка", "гараж"]
     assert field["source_kind"] == "ai_suggestion" and field["certainty"] == "hypothesis"
+
+
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")

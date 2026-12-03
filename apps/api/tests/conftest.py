@@ -48,7 +48,8 @@ def _clean():
                 "persona_source_materials, persona_versions, personas, topic_claim_flags, "
                 "topic_versions, topics, knowledge_item_topics, knowledge_chunks, knowledge_items, "
                 "stored_files, notifications, monitor_findings, monitor_runs, topic_monitor_settings, "
-                "source_fetches, source_registry, queue_epochs, queue_scopes, queue_intents CASCADE"
+                "source_fetches, source_registry, queue_epochs, queue_scopes, queue_intents, "
+                "ai_runs CASCADE"
             )
         )
         # Truncating epochs also clears the singleton and dependent queue history.

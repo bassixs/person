@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -26,11 +27,13 @@ from app.models import (
 )
 
 DIGEST = "a" * 64
+TEST_QUOTE = ledger.BudgetQuote(Decimal("1"), "synthetic-test-v1")
 
 
 @pytest.fixture
 def opened(monkeypatch):
     monkeypatch.setattr(get_settings(), "queue_execution_enabled", True)
+    monkeypatch.setattr(get_settings(), "ai_monthly_budget_rub", Decimal("100"))
     with session_factory().begin() as db:
         gate = db.get(QueueControl, 1)
         epoch = QueueEpoch(actor_id=uuid4(), reason="Synthetic test epoch")
@@ -129,7 +132,7 @@ def test_simultaneous_domain_orders_and_paid_reservations_have_one_winner(opened
 
         def reserve(_):
             start.wait()
-            return ledger.reserve(step, owner.token)
+            return ledger.reserve(step, owner.token, quote=TEST_QUOTE)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(reserve, range(2)))
@@ -139,7 +142,12 @@ def test_simultaneous_domain_orders_and_paid_reservations_have_one_winner(opened
             attempt = db.get(PaidAttempt, sent["attempt_id"])
             assert attempt.state == "possibly_sent"
             assert attempt.client_request_id == sent["client_request_id"]
-        assert ledger.reserve(prepare(job_id, owner, "part-2"), owner.token)["status"] == "blocked"
+        assert (
+            ledger.reserve(prepare(job_id, owner, "part-2"), owner.token, quote=TEST_QUOTE)[
+                "status"
+            ]
+            == "blocked"
+        )
 
 
 def test_expired_or_disconnected_owner_cannot_send_or_write(opened):
@@ -151,7 +159,7 @@ def test_expired_or_disconnected_owner_cannot_send_or_write(opened):
         expire(job)
         assert not queue.heartbeat(job, owner.token)
         assert read(job).revision == revision
-        assert ledger.reserve(step, owner.token)["status"] == "lost_lease"
+        assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == "lost_lease"
         with pytest.raises(queue.LeaseLost), session_factory().begin() as db:
             queue.finish(db, job, owner.token, "done")
         # Expiration alone cannot steal a session advisory lock.
@@ -159,7 +167,7 @@ def test_expired_or_disconnected_owner_cannot_send_or_write(opened):
     job2 = enqueue(spec())
     with queue.claim(job2) as owner2:
         step2 = prepare(job2, owner2)
-    assert ledger.reserve(step2, owner2.token)["status"] == "lost_lease"
+    assert ledger.reserve(step2, owner2.token, quote=TEST_QUOTE)["status"] == "lost_lease"
     assert not queue.heartbeat(job2, owner2.token)
     assert queue.recover(job, domain_committed=lambda *_: False) == "retry"
     with queue.claim(job) as early:
@@ -172,7 +180,7 @@ def test_expired_or_disconnected_owner_cannot_send_or_write(opened):
         )
     with queue.claim(job) as successor:
         assert successor.attempt == 2 and successor.token != owner.token
-        assert ledger.reserve(step, owner.token)["status"] == "lost_lease"
+        assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == "lost_lease"
 
 
 def test_uncertain_charge_stops_automation_and_one_child_inherits_confirmed_steps(
@@ -197,7 +205,7 @@ def test_uncertain_charge_stops_automation_and_one_child_inherits_confirmed_step
     physical_sends = []
     with queue.claim(job_id) as owner:
         first = prepare(job_id, owner, "confirmed")
-        reserved = ledger.reserve(first, owner.token)
+        reserved = ledger.reserve(first, owner.token, quote=TEST_QUOTE)
         physical_sends.append(reserved["client_request_id"])
         result = ledger.store_result(reserved["attempt_id"], {"answer": "fixture"})
         evidence = {
@@ -216,7 +224,7 @@ def test_uncertain_charge_stops_automation_and_one_child_inherits_confirmed_step
             == "already_recorded"
         )
         second = prepare(job_id, owner, "uncertain")
-        lost = ledger.reserve(second, owner.token)
+        lost = ledger.reserve(second, owner.token, quote=TEST_QUOTE)
         physical_sends.append(lost["client_request_id"])
         # Simulate loss of the response and worker, including the unavoidable window before send.
         expire(job_id)
@@ -225,7 +233,7 @@ def test_uncertain_charge_stops_automation_and_one_child_inherits_confirmed_step
     for _ in range(3):
         with queue.claim(job_id) as duplicate:
             assert duplicate is None
-        assert ledger.reserve(second, owner.token)["status"] == "lost_lease"
+        assert ledger.reserve(second, owner.token, quote=TEST_QUOTE)["status"] == "lost_lease"
         assert queue.recover(job_id, domain_committed=lambda *_: False) is None
     assert physical_sends.count(lost["client_request_id"]) == 1
     assert_error("payment_confirmation_required", enqueue, replace(specification, domain_key="new"))
@@ -269,10 +277,10 @@ def test_uncertain_charge_stops_automation_and_one_child_inherits_confirmed_step
     assert authorize(contenders[winner], wait=False) == child
     with queue.claim(child) as new_owner:
         inherited = prepare(child, new_owner, "confirmed")
-        assert ledger.reserve(inherited, new_owner.token)["status"] == "reused"
+        assert ledger.reserve(inherited, new_owner.token, quote=TEST_QUOTE)["status"] == "reused"
         assert ledger.read_result(ledger.load(inherited)["result_ref"]) == {"answer": "fixture"}
         new_step = prepare(child, new_owner, "uncertain")
-        assert ledger.reserve(new_step, new_owner.token)["status"] == "reserved"
+        assert ledger.reserve(new_step, new_owner.token, quote=TEST_QUOTE)["status"] == "reserved"
     with session_factory()() as db:
         assert db.get(QueueRetryAuthorization, job_id).attempt_id == lost["attempt_id"]
         assert db.get(ValidationRun, run.id).status == "failed"
@@ -328,18 +336,18 @@ def test_retry_budget_conflicting_receipts_and_accounting(opened):
     evidence = {"safe_to_retry": True, "amount": 0, "currency": "RUB", "cost_kind": "no_charge"}
     with queue.claim(job_id) as owner:
         step = prepare(job_id, owner)
-        sent = [ledger.reserve(step, owner.token)]
+        sent = [ledger.reserve(step, owner.token, quote=TEST_QUOTE)]
         for _ in range(2):
             assert (
                 ledger.record_receipt(sent[-1]["attempt_id"], "confirmed_error", evidence)
                 == "recorded"
             )
-            sent.append(ledger.reserve(step, owner.token))
+            sent.append(ledger.reserve(step, owner.token, quote=TEST_QUOTE))
         assert len({item["client_request_id"] for item in sent}) == 3
         assert (
             ledger.record_receipt(sent[-1]["attempt_id"], "confirmed_error", evidence) == "recorded"
         )
-        assert ledger.reserve(step, owner.token)["status"] == "blocked"
+        assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == "blocked"
         differing_cost = {**evidence, "amount": "12"}
         assert (
             ledger.record_receipt(sent[0]["attempt_id"], "confirmed_error", differing_cost)
@@ -397,11 +405,11 @@ def test_draining_keeps_receipts_and_stops_new_external_steps(opened):
     job_id = enqueue(spec())
     with queue.claim(job_id) as owner:
         step = prepare(job_id, owner)
-        sent = ledger.reserve(step, owner.token)
+        sent = ledger.reserve(step, owner.token, quote=TEST_QUOTE)
         with session_factory().begin() as db:
             db.get(QueueControl, 1).mode = "draining"
         assert_error("queue_paused", enqueue, spec())
-        assert ledger.reserve(step, owner.token)["status"] == "lost_lease"
+        assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == "lost_lease"
         assert ledger.record_receipt(sent["attempt_id"], "confirmed_error", {}) == "recorded"
         with session_factory().begin() as db:
             queue.finish(db, job_id, owner.token, "failed", "provider_rejected")
@@ -412,7 +420,7 @@ def test_recovery_does_not_retry_a_confirmed_nonretryable_charge(opened):
     job_id = enqueue(spec())
     with queue.claim(job_id) as owner:
         step = prepare(job_id, owner)
-        sent = ledger.reserve(step, owner.token)
+        sent = ledger.reserve(step, owner.token, quote=TEST_QUOTE)
         assert (
             ledger.record_receipt(
                 sent["attempt_id"],
@@ -473,7 +481,7 @@ def test_pinned_decisions_reuse_checks_endpoint(opened, endpoint, reusable):
             "api.aitunnel.ru",
             endpoint=endpoint,
         )
-        reserved = ledger.reserve(step, owner.token)
+        reserved = ledger.reserve(step, owner.token, quote=TEST_QUOTE)
         attempt = reserved["attempt_id"]
         result = ledger.store_result(attempt, {"model": actual})
         assert (
@@ -484,6 +492,8 @@ def test_pinned_decisions_reuse_checks_endpoint(opened, endpoint, reusable):
             )
             == "recorded"
         )
-        assert ledger.reserve(step, owner.token)["status"] == ("reused" if reusable else "blocked")
+        assert ledger.reserve(step, owner.token, quote=TEST_QUOTE)["status"] == (
+            "reused" if reusable else "blocked"
+        )
         with session_factory()() as db:
             assert queue._nonretryable_receipt(db, job_id) is not reusable

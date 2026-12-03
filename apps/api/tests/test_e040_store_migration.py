@@ -77,3 +77,76 @@ def test_upgrade_from_populated_0009_leaves_history_and_closed_gate():
             assert db.execute(snapshot, {"id": rid}).one() == before
     finally:
         engine.dispose()
+
+
+def test_0013_stops_on_active_duplicate_without_rewriting_history():
+    raw_url = os.getenv("POLISH_MIGRATION_DATABASE_URL")
+    if not raw_url:
+        pytest.skip("requires a dedicated POLISH migration database")
+    url = make_url(raw_url)
+    assert url.host in ("127.0.0.1", "localhost") and url.database == "polish10_migration"
+    env = dict(os.environ, DATABASE_URL=raw_url, APP_ENV="test")
+
+    def alembic(*args, check=True):
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "alembic", *args],
+            env=env,
+            check=check,
+            capture_output=True,
+        )
+
+    alembic("upgrade", "0012")
+    engine = create_engine(url)
+    try:
+        first, second = uuid4(), uuid4()
+        with engine.begin() as db:
+            db.execute(
+                text(
+                    "INSERT INTO knowledge_items (id, title, kind, layer, format, mime, "
+                    "sha256, text, text_chars, extraction_status, extraction_note) VALUES "
+                    "(:first, 'fixture A', 'text', 'global', 'txt', 'text/plain', :sha, 'x', 1, 'ok', ''), "
+                    "(:second, 'fixture B', 'text', 'global', 'txt', 'text/plain', :sha, 'x', 1, 'ok', '')"
+                ),
+                {"first": first, "second": second, "sha": "a" * 64},
+            )
+        reported = alembic("upgrade", "0013", check=False)
+        assert reported.returncode and b"reconcile duplicate active material SHA" in reported.stderr
+        with engine.begin() as db:
+            assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0012"
+            assert (
+                db.scalar(text("SELECT count(*) FROM knowledge_items WHERE archived_at IS NULL"))
+                == 2
+            )
+            db.execute(
+                text("UPDATE knowledge_items SET archived_at = now() WHERE id = :id"),
+                {"id": second},
+            )
+            snapshot = db.execute(
+                text("SELECT to_jsonb(i) FROM knowledge_items i ORDER BY id")
+            ).all()
+        alembic("upgrade", "0013")
+        with engine.connect() as db:
+            assert (
+                db.execute(text("SELECT to_jsonb(i) FROM knowledge_items i ORDER BY id")).all()
+                == snapshot
+            )
+            assert db.scalar(text("SELECT mode FROM queue_control WHERE id=1")) == "closed"
+            assert db.scalar(text("SELECT to_regclass('uq_knowledge_items_active_sha')"))
+            assert db.scalar(text("SELECT to_regclass('ix_ai_skill_runs_profile_history')"))
+            db.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = db.scalars(
+                text(
+                    "EXPLAIN SELECT id FROM ai_skill_runs "
+                    "WHERE slug = 'persona-profile' AND profile_input ->> 'persona_id' = 'fixture' "
+                    "ORDER BY created_at DESC, id DESC LIMIT 20"
+                )
+            ).all()
+            assert any("ix_ai_skill_runs_profile_history" in line for line in plan)
+        alembic("downgrade", "0012")
+        with engine.connect() as db:
+            assert (
+                db.execute(text("SELECT to_jsonb(i) FROM knowledge_items i ORDER BY id")).all()
+                == snapshot
+            )
+    finally:
+        engine.dispose()

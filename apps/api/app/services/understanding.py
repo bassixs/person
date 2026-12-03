@@ -42,7 +42,7 @@ from app.models import (
 )
 from app.services import semantic
 from app.services import topics as tsvc
-from app.topic_dossier import Claim, ClaimSource, dossier_hash
+from app.topic_dossier import Claim, ClaimSource
 
 STUCK_AFTER = timedelta(minutes=15)
 APPLY_KINDS = ("fact", "unverified", "conflict", "question", "gap")
@@ -332,15 +332,19 @@ def apply_item(
     kind: str,
     index: int,
     request: Request | None,
+    *,
+    expected_revision: int | None = None,
 ) -> TopicVersion:
     """Переносит пункт карточки в черновик досье (решение редактора, не ИИ)."""
     if kind not in APPLY_KINDS:
         raise ApiError(422, "invalid_kind", "Неизвестный вид пункта")
     if run.status != "done" or run.card is None:
         raise ApiError(409, "run_not_done", "Карточка ещё не готова")
+    tsvc.lock_topic_for_edit(db, topic)
     draft = tsvc.current_draft(db, topic.id)
     if draft is None or draft.id != run.version_id:
         raise ApiError(409, "run_outdated", "Карточка относится к другой версии темы")
+    tsvc.lock_draft(db, draft, expected_revision)
     key = {
         "fact": "known_facts",
         "unverified": "unverified_claims",
@@ -391,14 +395,7 @@ def apply_item(
         if any(_norm(x) == _norm(text) for x in current):
             raise ApiError(409, "already_applied", "Этот пункт уже есть в черновике")
         d = d.model_copy(update={field: [*current, text[:2000]]})
-    draft.dossier = d.model_dump(mode="json")
-    draft.content_hash = dossier_hash(d)
-    draft.revision += 1
-    draft.updated_by_id = p.user.id
-    draft.updated_at = datetime.now(UTC)
-    if topic.status == "under_review":
-        topic.status = tsvc._rest_status(db, topic)
-    topic.updated_at = datetime.now(UTC)
+    tsvc.save_dossier(db, p, topic, draft, d)
     audit.record(
         db,
         actor_id=p.user.id,

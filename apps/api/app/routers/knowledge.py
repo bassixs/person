@@ -1,13 +1,18 @@
 """База знаний (/knowledge) и реестр источников (/sources)."""
 
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import date, datetime
+from threading import BoundedSemaphore
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import Text, cast, func, or_, select
+from sqlalchemy.orm import defer
 
 from app import jobs
 from app.ai.embeddings import embeddings_configured
@@ -15,13 +20,26 @@ from app.ai.embeddings import model_name as embedding_model_name
 from app.deps import DB, CurrentUser, Principal
 from app.errors import ApiError, not_found
 from app.knowledge import storage
-from app.models import KnowledgeItem, KnowledgeItemTopic, Source, SourceFetch, Topic
+from app.models import BackgroundJob, KnowledgeItem, KnowledgeItemTopic, Source, SourceFetch, Topic
 from app.rbac import Perm
 from app.schemas import OperationView, Page, UserRef
 from app.services import knowledge as svc
 from app.services import semantic
 
 router = APIRouter(tags=["knowledge"])
+
+_ingestion_slots = BoundedSemaphore(2)
+
+
+@contextmanager
+def _ingestion_slot() -> Iterator[None]:
+    if not _ingestion_slots.acquire(blocking=False):
+        raise ApiError(503, "ingestion_busy", "Слишком много одновременных загрузок")
+    try:
+        yield
+    finally:
+        _ingestion_slots.release()
+
 
 Layer = Literal["global", "topic"]
 
@@ -120,17 +138,50 @@ def _ref(u) -> UserRef | None:  # type: ignore[no-untyped-def]
     return UserRef(id=u.id, display_name=u.display_name) if u else None
 
 
-def _item_out(db: DB, it: KnowledgeItem, p: Principal) -> KnowledgeItemOut:
-    ids = [link.topic_id for link in it.topic_links]
-    topics = (
-        [
-            TopicRef(id=t.id, title=t.title)
-            for t in db.scalars(select(Topic).where(Topic.id.in_(ids)))
-        ]
-        if ids
-        else []
+def _material_context(
+    db: DB,
+    p: Principal,
+    items: Sequence[KnowledgeItem],
+    text_hashes: dict[UUID, str] | None = None,
+) -> tuple[dict[UUID, list[TopicRef]], dict[UUID, BackgroundJob]]:
+    ids = [item.id for item in items]
+    if not ids:
+        return {}, {}
+    linked = svc.visible_topics(
+        select(KnowledgeItemTopic.item_id, Topic.id, Topic.title)
+        .join(Topic, Topic.id == KnowledgeItemTopic.topic_id)
+        .where(KnowledgeItemTopic.item_id.in_(ids))
+        .order_by(Topic.title, Topic.id),
+        p,
     )
-    job = jobs.index_operation(db, it)
+    topics: dict[UUID, list[TopicRef]] = defaultdict(list)
+    for item_id, topic_id, title in db.execute(linked):
+        topics[item_id].append(TopicRef(id=topic_id, title=title))
+    fingerprints = {
+        item.id: jobs.digest(
+            jobs.index_inputs(item, text_hash=text_hashes[item.id] if text_hashes else None)
+        )
+        for item in items
+    }
+    operations = jobs.latest_operations(db, "index", ids, fingerprints=fingerprints)
+    if not embeddings_configured():
+        pending = [item_id for item_id in ids if item_id not in operations]
+        operations.update(jobs.latest_operations(db, "index", pending))
+    return topics, operations
+
+
+def _item_out(
+    db: DB,
+    it: KnowledgeItem,
+    p: Principal,
+    *,
+    batch: tuple[dict[UUID, list[TopicRef]], dict[UUID, BackgroundJob]] | None = None,
+) -> KnowledgeItemOut:
+    if batch is None:
+        batch = _material_context(db, p, [it])
+    topics_by_item, jobs_by_item = batch
+    topics = topics_by_item.get(it.id, [])
+    job = jobs_by_item.get(it.id)
     operation_fields = jobs.operation_fields(db, p, job)
     operation = OperationView.model_validate(operation_fields) if operation_fields else None
     index_status, index_error = it.index_status, it.index_error
@@ -214,13 +265,24 @@ def list_items(
     if status:
         stmt = stmt.where(KnowledgeItem.extraction_status == status)
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(
-        stmt.order_by(KnowledgeItem.created_at.desc(), KnowledgeItem.id)
+    # PostgreSQL hashes the JSON string just as jobs.digest does, without sending text to the API.
+    text_hash = func.encode(
+        func.sha256(func.convert_to(cast(func.to_json(KnowledgeItem.text), Text), "UTF8")), "hex"
+    )
+    rows = db.execute(
+        stmt.options(defer(KnowledgeItem.text), defer(KnowledgeItem.search_vector))
+        .add_columns(text_hash)
+        .order_by(KnowledgeItem.created_at.desc(), KnowledgeItem.id)
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
+    materials = [item for item, _ in rows]
+    batch = _material_context(db, p, materials, {item.id: digest for item, digest in rows})
     return Page(
-        items=[_item_out(db, r, p) for r in rows], total=total, page=page, page_size=page_size
+        items=[_item_out(db, item, p, batch=batch) for item in materials],
+        total=total,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -239,11 +301,12 @@ def search(
     hits, used = semantic.hybrid_search(
         db, q, topic_id=topic_id, layer=layer, limit=limit, semantic=mode == "hybrid"
     )
+    batch = _material_context(db, p, [hit.item for hit in hits])
     return SearchOut(
         semantic=used,
         hits=[
             SearchHit(
-                item=_item_out(db, h.item, p),
+                item=_item_out(db, h.item, p, batch=batch),
                 score=h.score,
                 excerpt=h.excerpt,
                 match=h.match,  # type: ignore[arg-type]
@@ -270,23 +333,24 @@ def index_status(db: DB, p: CurrentUser) -> IndexStatusOut:
     )
 
 
-@router.post("/knowledge/reindex")
+@router.post("/knowledge/reindex", response_model=None)
 def reindex(
     db: DB,
     p: CurrentUser,
     request: Request,
     all: bool = False,
+    after: UUID | None = None,
     _intent_key: UUID | None = Header(None, alias="Idempotency-Key"),
-) -> dict:
+) -> jobs.ReindexPage:
     """Проиндексировать материалы без индекса (или все — после смены модели)."""
     p.require(Perm.KNOWLEDGE_MANAGE)
     if jobs.legacy_test_inline():
         return {"queued": semantic.reindex(db, only_missing=not all)}
-    return jobs.reindex(db, p, request, all)
+    return jobs.reindex(db, p, request, all, after=after)
 
 
 @router.post("/knowledge/files", response_model=KnowledgeItemDetail, status_code=201)
-async def upload_file(
+def upload_file(
     request: Request,
     db: DB,
     p: CurrentUser,
@@ -298,19 +362,20 @@ async def upload_file(
     published_at: Annotated[date | None, Form()] = None,
 ) -> KnowledgeItemDetail:
     p.require(Perm.KNOWLEDGE_ADD)
-    data = await file.read(storage.MAX_FILE_BYTES + 1)
-    item = svc.add_file(
-        db,
-        p,
-        data=data,
-        filename=(file.filename or "file").replace("\\", "/").rsplit("/", 1)[-1],
-        title=title,
-        layer=layer,
-        topic_ids=topic_ids or [],
-        source_id=source_id,
-        published_at=published_at,
-        request=request,
-    )
+    with _ingestion_slot():
+        data = file.file.read(storage.MAX_FILE_BYTES + 1)
+        item = svc.add_file(
+            db,
+            p,
+            data=data,
+            filename=(file.filename or "file").replace("\\", "/").rsplit("/", 1)[-1],
+            title=title,
+            layer=layer,
+            topic_ids=topic_ids or [],
+            source_id=source_id,
+            published_at=published_at,
+            request=request,
+        )
     if jobs.legacy_test_inline():
         semantic.mark_pending(item)
     else:
@@ -325,17 +390,18 @@ async def upload_file(
 @router.post("/knowledge/urls", response_model=KnowledgeItemDetail, status_code=201)
 def add_url(body: UrlIn, request: Request, db: DB, p: CurrentUser) -> KnowledgeItemDetail:
     p.require(Perm.KNOWLEDGE_ADD)
-    item = svc.add_url(
-        db,
-        p,
-        url=body.url,
-        title=body.title,
-        layer=body.layer,
-        topic_ids=body.topic_ids,
-        source_id=body.source_id,
-        published_at=body.published_at,
-        request=request,
-    )
+    with _ingestion_slot():
+        item = svc.add_url(
+            db,
+            p,
+            url=body.url,
+            title=body.title,
+            layer=body.layer,
+            topic_ids=body.topic_ids,
+            source_id=body.source_id,
+            published_at=body.published_at,
+            request=request,
+        )
     if jobs.legacy_test_inline():
         semantic.mark_pending(item)
     else:
@@ -406,10 +472,8 @@ def patch_item(
     item_id: UUID, body: ItemPatch, request: Request, db: DB, p: CurrentUser
 ) -> KnowledgeItemDetail:
     item = svc.visible_item(db, p, item_id)
-    db.refresh(item, with_for_update={"of": KnowledgeItem})
-    old_title = item.title
-    svc.update_meta(db, p, item, body.model_dump(exclude_unset=True), request)
-    if old_title != item.title and not jobs.legacy_test_inline():
+    title_changed = svc.update_meta(db, p, item, body.model_dump(exclude_unset=True), request)
+    if title_changed and not jobs.legacy_test_inline():
         item.index_status, item.index_error = "none", None
         jobs.record_index(db, item, p.user.id)
     jobs.commit(db)

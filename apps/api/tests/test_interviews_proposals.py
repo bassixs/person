@@ -465,3 +465,42 @@ def test_tolerant_parsing_keeps_good_items():
     )
     assert len(rnd.questions) == 5 and len(rnd.questions[0].why) == 400
     assert "bad.path" not in rnd.questions[0].field_paths and len(rnd.questions[0].field_paths) <= 8
+
+
+pytestmark = pytest.mark.usefixtures("legacy_queue_inline")
+
+
+def test_accept_and_reject_concurrently_keep_one_decision(client_for, llm):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    editor = client_for("editor@example.invalid", ["editor"])
+    reviewer = client_for("reviewer@example.invalid", ["editor"])
+    persona = _persona(editor)["id"]
+    llm(ROUND1, PROCESS)
+    assert _answer_all(editor, persona, _round1(editor, persona)).status_code == 200
+    version = _draft(editor, persona)
+    base = f"/api/v1/personas/{persona}/proposals"
+    proposal = editor.get(base).json()[0]["id"]
+    ready = Barrier(2)
+
+    def send(item):
+        api, action, body = item
+        ready.wait(timeout=10)
+        return api.post(f"{base}/{proposal}/{action}", json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        accepted, rejected = pool.map(
+            send,
+            [
+                (editor, "accept", {"expected_revision": version["revision"]}),
+                (reviewer, "reject", {"note": "Синтетическое решение"}),
+            ],
+        )
+    assert sorted([accepted.status_code, rejected.status_code]) == [200, 409]
+    result = editor.get(base, params={"status": "all"}).json()
+    decided = next(item for item in result if item["id"] == proposal)
+    assert decided["status"] == ("accepted" if accepted.status_code == 200 else "rejected")
+    assert _draft(editor, persona)["revision"] == version["revision"] + (
+        accepted.status_code == 200
+    )

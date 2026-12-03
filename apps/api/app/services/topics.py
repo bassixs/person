@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime
 from uuid import UUID
 
 from fastapi import Request
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -207,6 +208,55 @@ def apply_claim_rules(
     return incoming.model_copy(update={"claims": out}), notes
 
 
+def lock_topic_for_edit(db: Session, topic: Topic) -> None:
+    db.refresh(topic, with_for_update={"of": Topic})
+    if topic.status == "archived":
+        raise ApiError(409, "topic_archived", "Тема в архиве")
+
+
+def lock_draft(db: Session, version: TopicVersion, expected_revision: int | None = None) -> None:
+    db.refresh(version, with_for_update={"of": TopicVersion})
+    if version.state != "draft":
+        raise ApiError(409, "version_immutable", "Изменять можно только черновик")
+    if expected_revision is not None and version.revision != expected_revision:
+        raise ApiError(
+            409,
+            "revision_conflict",
+            "Черновик изменён другим пользователем — обновите страницу",
+            {"current_revision": version.revision},
+        )
+
+
+def save_dossier(
+    db: Session,
+    p: Principal,
+    topic: Topic,
+    version: TopicVersion,
+    dossier: Dossier,
+    *,
+    now: datetime | None = None,
+    reset_review_on_noop: bool = True,
+) -> None:
+    """Save a validated draft while the caller owns the topic and version locks."""
+    try:
+        # model_copy(update=...) bypasses validation, including nested claims.
+        validated = Dossier.model_validate(dossier.model_dump(mode="json"))
+    except ValidationError as exc:
+        details = [{"loc": list(error["loc"]), "message": error["msg"]} for error in exc.errors()]
+        raise ApiError(422, "invalid_dossier", "Досье не прошло проверку", details) from exc
+    new_hash = dossier_hash(validated)
+    changed = new_hash != version.content_hash
+    now = now or datetime.now(UTC)
+    version.dossier = validated.model_dump(mode="json")
+    version.content_hash = new_hash
+    version.revision += 1
+    version.updated_by_id = p.user.id
+    version.updated_at = now
+    if topic.status == "under_review" and (changed or reset_review_on_noop):
+        topic.status = _rest_status(db, topic)
+    topic.updated_at = now
+
+
 def update_draft(
     db: Session,
     p: Principal,
@@ -217,35 +267,12 @@ def update_draft(
     change_note: str | None,
     request: Request | None = None,
 ) -> tuple[TopicVersion, list[str]]:
-    # Единый порядок блокировок с активацией и принятием находок: тема → версия.
-    db.scalar(select(Topic.id).where(Topic.id == topic.id).with_for_update())
-    db.refresh(topic)
-    if topic.status == "archived":
-        raise ApiError(409, "topic_archived", "Тема в архиве")
-    if version.state != "draft":
-        raise ApiError(409, "version_immutable", "Изменять можно только черновик")
-    db.scalar(select(TopicVersion.id).where(TopicVersion.id == version.id).with_for_update())
-    db.refresh(version)
-    if version.revision != expected_revision:
-        raise ApiError(
-            409,
-            "revision_conflict",
-            "Черновик изменён другим пользователем — обновите страницу",
-            {"current_revision": version.revision},
-        )
+    lock_topic_for_edit(db, topic)
+    lock_draft(db, version, expected_revision)
     merged, notes = apply_claim_rules(p, dossier_of(version), incoming)
-    new_hash = dossier_hash(merged)
-    changed = new_hash != version.content_hash
-    version.dossier = merged.model_dump(mode="json")
-    version.content_hash = new_hash
+    save_dossier(db, p, topic, version, merged, reset_review_on_noop=False)
     if change_note is not None:
         version.change_note = change_note.strip()
-    version.revision += 1
-    version.updated_by_id = p.user.id
-    version.updated_at = datetime.now(UTC)
-    if changed and topic.status == "under_review":
-        topic.status = _rest_status(db, topic)
-    topic.updated_at = datetime.now(UTC)
     db.flush()
     audit.record(
         db,
@@ -254,7 +281,11 @@ def update_draft(
         entity_type="topic_version",
         entity_id=version.id,
         entity_version=version.label,
-        details={"content_hash": new_hash, "claims": len(merged.claims), "notes": notes},
+        details={
+            "content_hash": version.content_hash,
+            "claims": len(merged.claims),
+            "notes": notes,
+        },
         request=request,
     )
     return version, notes
@@ -539,6 +570,7 @@ def flag_claim(
 
 
 def archive(db: Session, p: Principal, topic: Topic, request: Request | None) -> None:
+    db.refresh(topic, with_for_update={"of": Topic})
     if topic.status == "archived":
         return
     topic.status_before_archive = topic.status
@@ -555,6 +587,7 @@ def archive(db: Session, p: Principal, topic: Topic, request: Request | None) ->
 
 
 def unarchive(db: Session, p: Principal, topic: Topic, request: Request | None) -> None:
+    db.refresh(topic, with_for_update={"of": Topic})
     if topic.status != "archived":
         return
     topic.status = topic.status_before_archive or _rest_status(db, topic)

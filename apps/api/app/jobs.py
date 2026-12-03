@@ -6,14 +6,16 @@ import hashlib
 import logging
 import os
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from enum import Enum
 from time import perf_counter
-from typing import Any, Literal, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import Request
-from sqlalchemy import event, func, or_, select, update
+from sqlalchemy import event, func, or_, select, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, SessionTransaction, object_session
 
@@ -22,7 +24,7 @@ from app import job_queue as queue
 from app.ai import decisions, embeddings, monitor_analyst, report_rules, topic_researcher, validator
 from app.ai import lab as lab_skill
 from app.ai.paid_steps import PaidStepContext, PaidStepStopped, paid_step_scope
-from app.config import get_settings, model_for
+from app.config import VerifiedTariffSettings, get_settings, model_for
 from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError, not_found
@@ -140,17 +142,23 @@ def send_uuid(operation_id: UUID) -> None:
         )
 
 
-def publish(operation_id: UUID) -> bool:
+class DeliveryResult(Enum):
+    SENT = "sent"
+    SKIPPED = "skipped"
+    DEFERRED = "deferred"
+
+
+def publish(operation_id: UUID) -> DeliveryResult:
     """Publish only a committed due UUID, with Redis I/O outside database transactions."""
     try:
         if not queue.dispatchable_ids(limit=1, operation_id=operation_id):
-            return False
+            return DeliveryResult.SKIPPED
         send_uuid(operation_id)
         queue.note_dispatched(operation_id)
-        return True
+        return DeliveryResult.SENT
     except Exception:  # noqa: BLE001 — durable outbox; never log broker URLs/credentials.
         log.warning("queue_delivery_deferred operation=%s", operation_id)
-        return False
+        return DeliveryResult.DEFERRED
 
 
 def admit(
@@ -173,6 +181,28 @@ def latest_operation(
     return db.scalar(
         stmt.order_by(BackgroundJob.created_at.desc(), BackgroundJob.id.desc()).limit(1)
     )
+
+
+def latest_operations(
+    db: Session,
+    kind: str,
+    domain_ids: list[UUID],
+    *,
+    fingerprints: dict[UUID, str] | None = None,
+) -> dict[UUID, BackgroundJob]:
+    if not domain_ids:
+        return {}
+    statement = select(BackgroundJob).where(
+        BackgroundJob.kind == kind, BackgroundJob.domain_id.in_(domain_ids)
+    )
+    if fingerprints is not None:
+        statement = statement.where(
+            tuple_(BackgroundJob.domain_id, BackgroundJob.input_digest).in_(fingerprints.items())
+        )
+    statement = statement.distinct(BackgroundJob.domain_id).order_by(
+        BackgroundJob.domain_id, BackgroundJob.created_at.desc(), BackgroundJob.id.desc()
+    )
+    return {job.domain_id: job for job in db.scalars(statement)}
 
 
 def lock_persona(db: Session, persona: Persona) -> None:
@@ -272,10 +302,10 @@ def monitor_inputs(db: Session, topic: Topic) -> dict[str, Any]:
     }
 
 
-def index_inputs(item: KnowledgeItem) -> dict[str, Any]:
+def index_inputs(item: KnowledgeItem, *, text_hash: str | None = None) -> dict[str, Any]:
     return {
         "material_id": str(item.id),
-        "text_hash": digest(item.text),
+        "text_hash": text_hash if text_hash is not None else digest(item.text),
         "title_hash": digest(item.title),
         "model": embeddings.model_name(),
         "dimensions": embeddings.dimensions(),
@@ -346,7 +376,7 @@ def record_index(
                 raise ApiError(409, "operation_held", "Индексация удержана до сверки")
             return False
         register(db, current)
-        return True
+        return not explicit
     key = f"{item.id}:{fingerprint}" + (f":{uuid4()}" if explicit else "")
     spec = queue.JobSpec(
         "index",
@@ -366,15 +396,30 @@ def record_index(
     return True
 
 
-def reindex(db: Session, p: Principal, request: Request, all_items: bool) -> dict[str, int]:
+class ReindexPage(TypedDict):
+    queued: int
+    next_after: NotRequired[str]
+
+
+def reindex(
+    db: Session, p: Principal, request: Request, all_items: bool, *, after: UUID | None = None
+) -> ReindexPage:
     p.require(Perm.KNOWLEDGE_MANAGE)
-    intent = request_intent(request, p, {"all": all_items})
+    intent = request_intent(
+        request,
+        p,
+        {"all": all_items, **({"after": str(after)} if after is not None else {})},
+        required=after is not None,
+    )
     if intent is None:
         name = f"e040-legacy-reindex:{all_items}"
         intent = queue.Intent(p.user.id, uuid5(NAMESPACE_URL, name), digest(name))
     stored = queue.lookup_intent(db, intent)
     if stored is not None and stored.response is not None:
-        return {"queued": int(stored.response["queued"])}
+        page: ReindexPage = {"queued": int(stored.response["queued"])}
+        if stored.response.get("next_after"):
+            page["next_after"] = str(stored.response["next_after"])
+        return page
     queue.require_admission(db)
     if not embeddings.embeddings_configured():
         raise ApiError(503, "embeddings_not_configured", "Смысловой поиск не подключён")
@@ -389,10 +434,24 @@ def reindex(db: Session, p: Principal, request: Request, all_items: bool) -> dic
                 KnowledgeItem.index_model.is_distinct_from(embeddings.model_name()),
             )
         )
-    items = list(db.scalars(stmt.order_by(KnowledgeItem.id).with_for_update(of=KnowledgeItem)))
+    if after is not None:
+        stmt = stmt.where(KnowledgeItem.id > after)
+    candidates = list(
+        db.scalars(stmt.with_only_columns(KnowledgeItem.id).order_by(KnowledgeItem.id).limit(101))
+    )
+    selected = candidates[:100]
+    items = list(
+        db.scalars(
+            stmt.where(KnowledgeItem.id.in_(selected))
+            .order_by(KnowledgeItem.id)
+            .with_for_update(of=KnowledgeItem)
+        )
+    )
     count = sum(record_index(db, item, p.user.id, explicit=True) for item in items)
-    response = {"queued": count}
-    queue.bind_intent(db, intent, None, response)
+    response: ReindexPage = {"queued": count}
+    if len(candidates) > len(selected):
+        response["next_after"] = str(selected[-1])
+    queue.bind_intent(db, intent, None, dict(response))
     audit.record(
         db,
         actor_id=p.user.id,
@@ -401,7 +460,7 @@ def reindex(db: Session, p: Principal, request: Request, all_items: bool) -> dic
         details={"queued": count},
         request=request,
     )
-    commit(db)
+    commit(db, deliver=False)
     return response
 
 
@@ -573,20 +632,29 @@ def operation_fields(
     }
 
 
-def project_run(run: Run, p: Principal | None = None) -> dict[str, Any]:
+def project_run(
+    run: Run,
+    p: Principal | None = None,
+    *,
+    operations: Mapping[UUID, BackgroundJob] | None = None,
+) -> dict[str, Any]:
     db = object_session(run)
     if db is None:
         return {}
-    job = latest_operation(
-        db,
-        {
-            ValidationRun: "validation",
-            LabRun: "lab",
-            TopicUnderstandingRun: "understanding",
-            MonitorRun: "monitor",
-            SkillRun: "skill_card",
-        }[type(run)],
-        run.id,
+    job = (
+        operations.get(run.id)
+        if operations is not None
+        else latest_operation(
+            db,
+            {
+                ValidationRun: "validation",
+                LabRun: "lab",
+                TopicUnderstandingRun: "understanding",
+                MonitorRun: "monitor",
+                SkillRun: "skill_card",
+            }[type(run)],
+            run.id,
+        )
     )
     fields: dict[str, Any] = {"operation": operation_fields(db, p, job)}
     if job is not None and fields["operation"]["state"] != "held":
@@ -671,6 +739,9 @@ def inputs_current(db: Session, job: BackgroundJob) -> bool:
 
 
 def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
+    if job.kind == "direct":
+        # Recovery of an interactive action requires its original request.
+        return False
     if job.kind == "skill_card":
         from app.services import skills
 
@@ -877,7 +948,7 @@ def authorize(
     acknowledged: bool,
 ) -> dict[str, Any]:
     job = db.get(BackgroundJob, parent_id)
-    if job is None:
+    if job is None or job.kind == "direct":
         raise not_found("Операция")
     _retry_access(db, p, job)
     intent = request_intent(
@@ -1086,8 +1157,12 @@ def _settle_transaction(execution: queue.Execution, reason: str, *, retry: bool 
         job = db.get(BackgroundJob, execution.id)
         if job is None or job.state != "running":
             return
-        _lock_owner(db, job)
-        queue.lock_domain(db, job)
+        if job.kind == "direct":
+            recoverable = retry or queue.has_confirmed_artifact(db, job.id)
+            retry = recoverable and not queue._nonretryable_receipt(db, job.id)
+        else:
+            _lock_owner(db, job)
+            queue.lock_domain(db, job)
         state: Literal["retry", "failed"] = (
             "retry" if retry and job.attempt < job.max_attempts else "failed"
         )
@@ -1097,8 +1172,131 @@ def _settle_transaction(execution: queue.Execution, reason: str, *, retry: bool 
         queue.finish(db, job.id, execution.token, state, reason)
 
 
+def _verified_tariff(provider: str, endpoint: str, model: str) -> VerifiedTariffSettings | None:
+    return next(
+        (
+            tariff
+            for tariff in get_settings().ai_verified_tariffs
+            if (tariff.provider, tariff.endpoint, tariff.model) == (provider, endpoint, model)
+        ),
+        None,
+    )
+
+
+def _paid_context(execution: queue.Execution, kind: str, actor_id: UUID | None) -> PaidStepContext:
+    # The adapter from 30 consumes the tariff resolver when that package is integrated.
+    options: dict[str, Any] = (
+        {"tariff_for": _verified_tariff} if hasattr(PaidStepContext, "tariff_for") else {}
+    )
+    return PaidStepContext(
+        execution.id,
+        execution.token,
+        kind,
+        "call" if kind == "direct" else "domain",
+        queue_store,
+        queue_store,
+        actor_id=actor_id,
+        **options,
+    )
+
+
+class DirectReplay(Exception):
+    """The domain response is already committed for this authorized intent."""
+
+    def __init__(self, response: dict[str, Any]) -> None:
+        super().__init__("The interactive action already completed")
+        self.response = response
+
+
+@contextmanager
+def direct_paid_context(
+    *,
+    actor_id: UUID,
+    scope_key: str,
+    input_digest: str,
+    intent_key: UUID,
+    action_key: str | None = None,
+) -> Iterator[PaidStepContext]:
+    """Claim an interactive action durably without handing it to Celery."""
+    scope = digest(scope_key)
+    domain_id = uuid5(NAMESPACE_URL, f"e040:direct:{scope}:{action_key or intent_key}")
+    intent = queue.Intent(actor_id, intent_key, digest(["direct", scope, input_digest]))
+    with session_factory().begin() as db:
+        replay = queue.lookup_intent(db, intent)
+        if replay is not None:
+            job = db.get(BackgroundJob, replay.operation_id)
+        else:
+            job = queue.enqueue(
+                db,
+                queue.JobSpec("direct", domain_id, scope, scope, input_digest, "manual", actor_id),
+                intent,
+            )
+        if job is None or job.kind != "direct":
+            raise ApiError(409, "idempotency_conflict", "Ключ связан с другой операцией")
+        if (
+            (replay is None and job.domain_id != domain_id)
+            or job.actor_id != actor_id
+            or job.input_digest != input_digest
+        ):
+            raise ApiError(409, "operation_changed", "Это действие уже выполняется или завершено")
+        operation_id = job.id
+        if replay is not None and job.state == "done" and job.direct_response is not None:
+            raise DirectReplay(job.direct_response)
+        if job.state == "unknown":
+            raise ApiError(409, "payment_confirmation_required", queue.UNKNOWN_MESSAGE)
+        if job.state in queue.TERMINAL:
+            raise ApiError(409, "operation_changed", "Результат действия уже зафиксирован")
+
+    with queue.claim(operation_id, direct=True) as execution:
+        if execution is None:
+            raise ApiError(
+                409,
+                "operation_changed",
+                "Это действие уже выполняется",
+                {"operation_id": str(operation_id)},
+            )
+        stop = threading.Event()
+        heartbeat = threading.Thread(target=_heartbeat, args=(execution, stop), daemon=True)
+        heartbeat.start()
+        retry_unreserved = False
+        try:
+            context = _paid_context(execution, "direct", actor_id)
+            with paid_step_scope(context):
+                yield context
+        except PaidStepStopped as exc:
+            retry_unreserved = exc.reason_code in {
+                "ai_budget_exhausted",
+                "ai_budget_uncertain",
+                "ai_budget_not_configured",
+                "ai_price_unavailable",
+            }
+            raise
+        finally:
+            stop.set()
+            heartbeat.join(timeout=2)
+            # If the caller rolled back before completing, recover only a verified artifact.
+            # Pending sends become unknown under the same E-040 rules as background work.
+            _settle(execution, "operation_failed", retry=retry_unreserved)
+
+
+def complete_direct_action(
+    db: Session, context: PaidStepContext, *, response: dict[str, Any]
+) -> None:
+    execution = queue.current_execution.get()
+    if (
+        execution is None
+        or execution.id != context.operation_id
+        or execution.token != context.token
+    ):
+        raise queue.LeaseLost
+    queue.finish(db, execution.id, execution.token, "done")
+    job = db.get(BackgroundJob, execution.id)
+    assert job is not None and job.kind == "direct"
+    job.direct_response = response
+
+
 def execute_job(operation_id: UUID) -> None:
-    with queue.claim(operation_id) as execution:
+    with queue.claim(operation_id, direct=False) as execution:
         if execution is None:
             return
         stop = threading.Event()
@@ -1111,15 +1309,7 @@ def execute_job(operation_id: UUID) -> None:
                 if not _eligible_actor(db, job) or not inputs_current(db, job):
                     _settle(execution, "input_changed")
                     return
-                context = PaidStepContext(
-                    job.id,
-                    execution.token,
-                    job.kind,
-                    "domain",
-                    queue_store,
-                    queue_store,
-                    actor_id=job.actor_id,
-                )
+                context = _paid_context(execution, job.kind, job.actor_id)
                 kind, domain_id, inputs, actor_id = (
                     job.kind,
                     job.domain_id,
@@ -1198,9 +1388,13 @@ def maintenance() -> dict[str, int]:
     deadline = perf_counter() + 5
     dispatched = 0
     for operation_id in queue.dispatchable_ids():
-        if perf_counter() >= deadline or not publish(operation_id):
+        if perf_counter() >= deadline:
             break
-        dispatched += 1
+        result = publish(operation_id)
+        if result is DeliveryResult.DEFERRED:
+            break
+        if result is DeliveryResult.SENT:
+            dispatched += 1
     with session_factory().begin() as db:
         db.execute(
             update(QueueControl)

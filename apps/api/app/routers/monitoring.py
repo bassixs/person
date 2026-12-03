@@ -12,7 +12,15 @@ from app import jobs
 from app.ai.client import llm_configured
 from app.deps import DB, CurrentUser
 from app.errors import not_found
-from app.models import MonitorFinding, MonitorRun, Notification, Source, Topic, TopicMonitorSettings
+from app.models import (
+    BackgroundJob,
+    MonitorFinding,
+    MonitorRun,
+    Notification,
+    Source,
+    Topic,
+    TopicMonitorSettings,
+)
 from app.rbac import Perm
 from app.schemas import OperationView, UserRef
 from app.services import monitoring as svc
@@ -153,9 +161,14 @@ def _settings_out(db: DB, topic_id: UUID) -> SettingsOut:
     )
 
 
-def _run_out(r: MonitorRun, p: CurrentUser) -> RunOut:
+def _run_out(
+    r: MonitorRun, p: CurrentUser, *, operations: dict[UUID, BackgroundJob] | None = None
+) -> RunOut:
     return RunOut.model_validate(
-        {**RunOut.model_validate(r, from_attributes=True).model_dump(), **jobs.project_run(r, p)}
+        {
+            **RunOut.model_validate(r, from_attributes=True).model_dump(),
+            **jobs.project_run(r, p, operations=operations),
+        }
     )
 
 
@@ -305,25 +318,36 @@ def reject(
 @router.get("/monitoring/overview", response_model=OverviewOut)
 def overview(db: DB, p: CurrentUser) -> OverviewOut:
     p.require(Perm.MONITOR_READ)
-    rows = db.scalars(
-        select(TopicMonitorSettings).where(TopicMonitorSettings.enabled.is_(True))
+    rows = db.execute(
+        select(TopicMonitorSettings, Topic)
+        .join(Topic, TopicMonitorSettings.topic_id == Topic.id)
+        .where(TopicMonitorSettings.enabled.is_(True))
     ).all()
-    out = []
-    for st in rows:
-        t = db.get(Topic, st.topic_id)
-        if t is None:
-            continue
-        last = db.scalar(
+    ids = [topic.id for _, topic in rows]
+    last_runs = {
+        run.topic_id: run
+        for run in db.scalars(
             select(MonitorRun)
-            .where(MonitorRun.topic_id == t.id)
-            .order_by(MonitorRun.created_at.desc())
+            .where(MonitorRun.topic_id.in_(ids))
+            .distinct(MonitorRun.topic_id)
+            .order_by(MonitorRun.topic_id, MonitorRun.created_at.desc(), MonitorRun.id.desc())
         )
-        pending = db.scalar(
-            select(func.count()).where(
-                MonitorFinding.topic_id == t.id, MonitorFinding.status == "pending"
-            )
+    }
+    operations = jobs.latest_operations(db, "monitor", [run.id for run in last_runs.values()])
+    pending_by_topic = {
+        topic_id: count
+        for topic_id, count in db.execute(
+            select(MonitorFinding.topic_id, func.count())
+            .where(MonitorFinding.topic_id.in_(ids), MonitorFinding.status == "pending")
+            .group_by(MonitorFinding.topic_id)
         )
-        usage = svc.budget_usage(db, t.id)
+    }
+    budgets = svc.budget_usages(db, ids)
+    out = []
+    for st, t in rows:
+        last = last_runs.get(t.id)
+        pending = pending_by_topic.get(t.id, 0)
+        usage = budgets[t.id]
         out.append(
             OverviewTopic(
                 topic_id=t.id,
@@ -331,7 +355,7 @@ def overview(db: DB, p: CurrentUser) -> OverviewOut:
                 status=t.status,
                 frequency=st.frequency,
                 next_run_at=st.next_run_at,
-                last_run=_run_out(last, p) if last else None,
+                last_run=_run_out(last, p, operations=operations) if last else None,
                 pending_findings=pending or 0,
                 month_spent_rub=round(float(usage.confirmed_rub), 2),
                 month_spend_uncertain=usage.uncertain,

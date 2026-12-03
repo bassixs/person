@@ -63,7 +63,16 @@ class TimestampMixin:
 
 
 # E-040. Queue state and the payment ledger are separate from domain reports.
-QUEUE_KINDS = ("validation", "lab", "understanding", "monitor", "index", "signal", "skill_card")
+QUEUE_KINDS = (
+    "validation",
+    "lab",
+    "understanding",
+    "monitor",
+    "index",
+    "signal",
+    "skill_card",
+    "direct",
+)
 QUEUE_ACTIVE = ("queued", "running", "retry")
 QUEUE_STATES = ("held", *QUEUE_ACTIVE, "unknown", "done", "failed")
 RUN_KINDS_SQL = "kind IN ('validation','lab','understanding','monitor','skill_card')"
@@ -122,6 +131,12 @@ class BackgroundJob(Base):
         ),
         Index("ix_jobs_due", "epoch_id", "state", "available_at"),
         Index("ix_jobs_lease", "state", "lease_until"),
+        Index(
+            "uq_jobs_direct_action",
+            "domain_id",
+            unique=True,
+            postgresql_where=text("kind = 'direct'"),
+        ),
         Index("ix_jobs_scope", "kind", "scope_key"),
         Index(
             "uq_jobs_active_key",
@@ -155,6 +170,7 @@ class BackgroundJob(Base):
     scope_key: Mapped[str] = mapped_column(String(256))
     input_digest: Mapped[str] = mapped_column(String(64))
     inputs: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    direct_response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     actor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     trigger: Mapped[str] = mapped_column(String(32))
     admission: Mapped[str] = mapped_column(String(32))
@@ -270,6 +286,12 @@ class PaidAttempt(Base):
             name="known_cost_valid",
         ),
         CheckConstraint(
+            "(budget_upper_rub IS NULL AND tariff_version IS NULL) OR "
+            "(budget_upper_rub IS NOT NULL AND budget_upper_rub >= 0 "
+            "AND tariff_version IS NOT NULL)",
+            name="budget_quote_valid",
+        ),
+        CheckConstraint(
             "state IN ('possibly_sent','unknown','confirmed_result','confirmed_error')",
             name="state_valid",
         ),
@@ -294,6 +316,8 @@ class PaidAttempt(Base):
     state: Mapped[str] = mapped_column(String(24))
     evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     amount: Mapped[Decimal | None] = mapped_column(Numeric(26, 12))
+    budget_upper_rub: Mapped[Decimal | None] = mapped_column(Numeric(26, 12))
+    tariff_version: Mapped[str | None] = mapped_column(String(128))
     currency: Mapped[str | None] = mapped_column(String(16))
     cost_kind: Mapped[str | None] = mapped_column(String(64))
     ai_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("ai_runs.id"), unique=True)
@@ -520,6 +544,12 @@ class InterviewSession(Base):
 
     __tablename__ = "persona_interview_sessions"
     __table_args__ = (
+        Index(
+            "uq_interview_active_persona",
+            "persona_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
         CheckConstraint("status IN ('active','completed')", name="interview_status_valid"),
     )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
@@ -1084,6 +1114,12 @@ class KnowledgeItem(Base):
             "extraction_status IN ('ok','partial','failed','unsupported')", name="extraction_valid"
         ),
         Index("ix_knowledge_items_search", "search_vector", postgresql_using="gin"),
+        Index(
+            "uq_knowledge_items_active_sha",
+            "sha256",
+            unique=True,
+            postgresql_where=text("archived_at IS NULL"),
+        ),
     )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
@@ -1461,6 +1497,13 @@ class SkillRun(Base):
             "started_by_id",
             text("created_at DESC"),
             text("id DESC"),
+        ),
+        Index(
+            "ix_ai_skill_runs_profile_history",
+            text("(profile_input ->> 'persona_id')"),
+            text("created_at DESC"),
+            text("id DESC"),
+            postgresql_where=text("slug = 'persona-profile'"),
         ),
     )
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)

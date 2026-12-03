@@ -40,6 +40,7 @@ from app.schemas import (
     VersionUpdate,
 )
 from app.services import personas as svc
+from app.services import profiles
 from app.services.validation import schedule_signal
 
 router = APIRouter(prefix="/personas", tags=["personas"])
@@ -265,13 +266,15 @@ def unarchive_persona(persona_id: UUID, db: DB, p: CurrentUser, request: Request
 def get_version(persona_id: UUID, version_id: UUID, db: DB, p: CurrentUser) -> VersionDetail:
     persona = svc.visible_persona(db, p, persona_id)
     v = svc.visible_version(db, p, persona, version_id)
+    passport = Passport.model_validate(v.passport)
     return VersionDetail(
         **_summary(v).model_dump(),
         persona_id=persona.id,
         schema_version=v.schema_version,
         passport=v.passport,
-        completeness=completeness(Passport.model_validate(v.passport)),
+        completeness=completeness(passport),
         updated_by=_ref(v.updated_by),
+        profile_provenance=profiles.provenance_for(db, p, v, passport),
     )
 
 
