@@ -98,6 +98,7 @@ export const patch = <T>(path: string, body?: unknown) => api<T>("PATCH", path, 
 interface PendingIntent<T> {
   key: string;
   body?: T;
+  paymentUncertain?: boolean;
 }
 
 function intentSlot(actor: string, path: string, scope: string, query?: Query) {
@@ -138,9 +139,12 @@ export async function postOperationIntent<T>(
     if (pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) sessionStorage.removeItem(slot);
     return result;
   } catch (error) {
-    if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408
-        && pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) {
-      sessionStorage.removeItem(slot);
+    if (error instanceof ApiError && pendingOperationIntent(actor, path, scope, opts.query)?.key === intent.key) {
+      if (["payment_outcome_unknown", "payment_confirmation_required"].includes(error.code)) {
+        sessionStorage.setItem(slot, JSON.stringify({ ...intent, paymentUncertain: true }));
+      } else if (error.status >= 400 && error.status < 500 && error.status !== 408) {
+        sessionStorage.removeItem(slot);
+      }
     }
     throw error;
   }
