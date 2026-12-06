@@ -1,0 +1,32 @@
+name: R5 isolated integration
+on:
+  push:
+    branches: [codex/r5-5-integration]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r5-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      QA_PROJECT: e040qa-r5-${{ github.run_id }}-${{ github.run_attempt }}
+      QA_CANDIDATE_SHA: ${{ github.sha }}
+      QA_PRODUCTION_SHAPE: '1'
+      QA_LONG_QUEUE: lichnosti-long
+      QA_SERVICE_QUEUE: lichnosti-service
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash infra/docker/r5-linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && env.R5_EVIDENCE != ''
+        with:
+          name: r5-linux-evidence
+          path: ${{ env.R5_EVIDENCE }}

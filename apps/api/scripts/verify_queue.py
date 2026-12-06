@@ -35,6 +35,38 @@ def rule(db, path):
     return json.loads(row[0]) if row else {"mode": "reply"}
 
 
+def r5_output(request):
+    content = request["messages"][1]["content"]
+    assert "ВЫМЫШЛЕННЫЙ ФАКТ" not in content
+    payload = json.loads(content) if content.startswith("{") else {}
+    if "analytical_lenses" in payload:
+        return "perspectives", {
+            "perspectives": [
+                {
+                    "persona": "P1",
+                    "attention": [
+                        {"focus": "access", "evidence": ["E1"], "gap": True},
+                    ],
+                }
+            ],
+        }
+    if "records_to_verify" in payload:
+        assert (
+            payload["records_to_verify"]["C1"]["sources"][0]["url"]
+            == "https://synthetic.invalid/bridge"
+        )
+        return "verify", {"judgements": [{"ref": "C1", "verdict": "supported"}]}
+    if "confirmed_records" in payload:
+        assert list(payload["confirmed_records"]) == ["C1"]
+        return "edit", {
+            "summary": ["M1"],
+            "question_focuses": ["timing"],
+            "gap_focuses": ["timing"],
+            "variants": [{"style": "brief", "claims": ["C1"]}],
+        }
+    return "card", {"summary": "Материал о ремонте моста"}
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log incoming content or Authorization.
@@ -66,6 +98,17 @@ class Provider(BaseHTTPRequestHandler):
             return
         req = json.loads(raw)
         body = plan.get("body")
+        if plan["mode"] in ("r5", "r5-drop-check"):
+            stage, output = r5_output(req)
+            if plan["mode"] == "r5-drop-check" and stage == "verify":
+                self.close_connection = True
+                return
+            body = {
+                "choices": [{"message": {"content": json.dumps(output)}}],
+                "model": req["model"],
+                "id": f"qa-{receipt}",
+                "usage": {"cost_rub": 0.5},
+            }
         if body is None:
             model = req.get("model", "qa-model")
             if self.path.endswith("/embeddings"):
@@ -136,7 +179,7 @@ def main():
     action.add_parser("events")
     config = action.add_parser("set")
     config.add_argument("path", choices=PATHS)
-    config.add_argument("mode", choices=["reply", "hold", "drop"])
+    config.add_argument("mode", choices=["reply", "hold", "drop", "r5", "r5-drop-check"])
     config.add_argument("--status", type=int, default=200)
     config.add_argument("--body", type=json.loads)
     sample = action.add_parser("measure")
