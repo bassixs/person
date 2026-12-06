@@ -29,6 +29,7 @@ from app.db import session_factory
 from app.deps import Principal
 from app.errors import ApiError, not_found
 from app.models import (
+    AnalysisTask,
     BackgroundJob,
     ConsistencySignal,
     KnowledgeItem,
@@ -55,7 +56,7 @@ LONG_QUEUE = "lichnosti-long"
 SERVICE_QUEUE = "lichnosti-service"
 CHUNK_VERSION = "1"
 SIGNAL_RULES_VERSION = "1"
-Run = ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun
+Run = ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun | AnalysisTask
 
 REASONS = {
     "legacy_held": "Историческая операция удержана до сверки.",
@@ -656,6 +657,7 @@ def project_run(
                 TopicUnderstandingRun: "understanding",
                 MonitorRun: "monitor",
                 SkillRun: "skill_card",
+                AnalysisTask: "task_context",
             }[type(run)],
             run.id,
         )
@@ -704,6 +706,8 @@ def _owner(db: Session, job: BackgroundJob) -> Persona | Topic | KnowledgeItem:
 def _retry_access(
     db: Session, p: Principal, job: BackgroundJob
 ) -> Persona | Topic | KnowledgeItem | SkillRun:
+    if job.kind == "task_context":
+        raise not_found("Операция")
     if job.kind == "skill_card":
         from app.ai.skill_registry import PROFILE_SLUG
         from app.services import profiles, skills
@@ -746,6 +750,9 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
     if job.kind == "direct":
         # Recovery of an interactive action requires its original request.
         return False
+    if job.kind == "task_context":
+        task = db.get(AnalysisTask, job.domain_id)
+        return task is not None and task.input_digest == expected
     if job.kind == "skill_card":
         from app.services import skills
 
@@ -792,6 +799,9 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
 
 
 def _lock_owner(db: Session, job: BackgroundJob) -> None:
+    if job.kind == "task_context":
+        queue.lock_domain(db, job)
+        return
     if job.kind == "skill_card":
         from app.services import skills
 
@@ -841,6 +851,8 @@ def _status_url(job: BackgroundJob) -> str:
             return f"/api/v1/personas/{data['persona_id']}/lab/runs/{rid}"
         case "understanding":
             return f"/api/v1/topics/{data['topic_id']}/understanding/{rid}"
+        case "task_context":
+            return f"/api/v1/tasks/{rid}"
         case "skill_card":
             if "persona_id" in data:
                 return f"/api/v1/personas/{data['persona_id']}/profile-runs/{rid}"
@@ -901,7 +913,7 @@ def _child_domain(db: Session, job: BackgroundJob, p: Principal) -> UUID:
             profile_input=old.profile_input,
             **common,
         )
-    else:
+    elif isinstance(old, MonitorRun):
         run = MonitorRun(
             topic_id=old.topic_id,
             version_id=old.version_id,
@@ -909,6 +921,8 @@ def _child_domain(db: Session, job: BackgroundJob, p: Principal) -> UUID:
             web_search=old.web_search,
             **common,
         )
+    else:
+        raise not_found("Операция")
     db.add(run)
     db.flush()
     return run.id
@@ -1029,6 +1043,10 @@ def _run_handler(
             understanding.execute(domain_id)
         case "skill_card":
             skills.execute(domain_id)
+        case "task_context":
+            from app.services import analysis_tasks
+
+            analysis_tasks.execute(domain_id)
         case "monitor":
             monitoring.execute(domain_id)
         case "index":
@@ -1048,6 +1066,8 @@ def _eligible_actor(db: Session, job: BackgroundJob) -> bool:
     if actor is None or not actor.is_active:
         return False
     permissions = permissions_for(actor.roles)
+    if job.kind == "task_context":
+        return bool({Perm.TOPIC_READ_ACTIVE, Perm.TOPIC_READ_ALL} & permissions)
     if job.kind == "skill_card":
         if "persona_id" in job.inputs:
             return {Perm.PERSONA_READ_ALL, Perm.PERSONA_EDIT} <= permissions
@@ -1407,6 +1427,7 @@ def _changed_domain_rows(db: Session) -> list[Run | KnowledgeItem | ConsistencyS
             | LabRun
             | TopicUnderstandingRun
             | SkillRun
+            | AnalysisTask
             | MonitorRun
             | KnowledgeItem
             | ConsistencySignal,

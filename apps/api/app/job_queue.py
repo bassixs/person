@@ -22,6 +22,7 @@ from app.model_identity import matches_requested_model
 from app.models import (
     QUEUE_ACTIVE,
     QUEUE_KINDS,
+    AnalysisTask,
     BackgroundJob,
     KnowledgeItem,
     LabRun,
@@ -41,13 +42,14 @@ from app.models import (
 )
 
 RUN_MODELS: dict[
-    str, type[ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun]
+    str, type[ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun | AnalysisTask]
 ] = {
     "validation": ValidationRun,
     "lab": LabRun,
     "understanding": TopicUnderstandingRun,
     "monitor": MonitorRun,
     "skill_card": SkillRun,
+    "task_context": AnalysisTask,
 }
 DUE = ("queued", "retry")
 TERMINAL = ("unknown", "done", "failed")

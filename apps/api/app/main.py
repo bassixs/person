@@ -18,6 +18,7 @@ from app.routers import (
     profiles,
     skills,
     system,
+    tasks,
     topics,
     understanding,
     users,
@@ -78,6 +79,7 @@ def create_app() -> FastAPI:
         knowledge.router,
         understanding.router,
         skills.router,
+        tasks.router,
         monitoring.router,
         system.router,
     ):

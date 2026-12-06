@@ -84,6 +84,8 @@ def _held(
 def _historical_job(db: Session, kind: str, run, cutoff: datetime) -> bool:
     if jobs.latest_operation(db, kind, run.id) is not None:
         return False
+    if kind == "task_context":
+        raise ValueError(f"Analysis task {run.id} is missing its E-040 operation")
     if kind in ("validation", "lab"):
         version = db.get(PersonaVersion, run.version_id)
         assert version is not None
