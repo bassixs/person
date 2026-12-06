@@ -50,9 +50,9 @@ def manifest():
         }
 
 
-def seed():
+def seed(revision="0013"):
     with session_factory().begin() as db:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0013"
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == revision
         passport = empty_passport()
         passport.sections["legend"].fields["full_name"] = PassportField(
             value="Синтетическая перспектива", certainty="defined", editor_approved=True
@@ -128,32 +128,37 @@ def wait(c, task_id, expected):
     raise AssertionError(f"Task did not reach {expected}")
 
 
+def create_topic(editor):
+    topic = (
+        editor.post("/api/v1/topics", json={"title": "Ремонт моста"})
+        .raise_for_status()
+        .json()
+    )
+    version = topic["draft_version"]
+    source = ClaimSource(url=SOURCE, quote=FACT, title="График работ")
+    claim = Claim(text=FACT, status="verified", sources=[source])
+    dossier = Dossier(summary=FACT, claims=[claim])
+    path = f"/api/v1/topics/{topic['id']}"
+    editor.put(
+        f"{path}/versions/{version['id']}",
+        json={
+            "dossier": dossier.model_dump(mode="json"),
+            "expected_revision": version["revision"],
+        },
+    ).raise_for_status()
+    editor.post(
+        f"{path}/activate", json={"version_id": version["id"]}
+    ).raise_for_status()
+    return topic, version
+
+
 def smoke(mode):
     with closing(client(EMAILS[0])) as editor, closing(client(EMAILS[1])) as operator:
         with session_factory()() as db:
             persona = db.scalars(select(Persona)).one()
             pid, vid = persona.id, persona.active_version_id
         if mode == "success":
-            topic = (
-                editor.post("/api/v1/topics", json={"title": "Ремонт моста"})
-                .raise_for_status()
-                .json()
-            )
-            version = topic["draft_version"]
-            source = ClaimSource(url=SOURCE, quote=FACT, title="График работ")
-            claim = Claim(text=FACT, status="verified", sources=[source])
-            dossier = Dossier(summary=FACT, claims=[claim])
-            path = f"/api/v1/topics/{topic['id']}"
-            editor.put(
-                f"{path}/versions/{version['id']}",
-                json={
-                    "dossier": dossier.model_dump(mode="json"),
-                    "expected_revision": version["revision"],
-                },
-            ).raise_for_status()
-            editor.post(
-                f"{path}/activate", json={"version_id": version["id"]}
-            ).raise_for_status()
+            topic, version = create_topic(editor)
             cards = (
                 editor.get("/api/v1/personas?include_archived=true")
                 .raise_for_status()
@@ -229,7 +234,9 @@ def smoke(mode):
                 assert Decimal(row["confirmed_cost_rub"]) == Decimal("1.5")
                 assert sum(item.state == "unknown" for item in attempts) == 1
         # A second physical Celery delivery of the same operation must be ignored.
-        app.send_task("jobs.execute", args=[op], task_id=f"r5-redelivery-{mode}", retry=False)
+        app.send_task(
+            "jobs.execute", args=[op], task_id=f"r5-redelivery-{mode}", retry=False
+        )
         assert operator.get(f"/api/v1/tasks/{task_id}").json() == row
         print(f"R5 {mode} passed, task {task_id}, operation {op}", flush=True)
 
@@ -237,6 +244,10 @@ def smoke(mode):
 command = sys.argv[1]
 if command == "seed":
     seed()
+elif command == "sandbox-seed":
+    seed("0016")
+    with closing(client(EMAILS[0])) as editor:
+        create_topic(editor)
 elif command == "manifest":
     print(json.dumps(manifest(), sort_keys=True))
 else:
