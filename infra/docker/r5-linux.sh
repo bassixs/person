@@ -38,15 +38,34 @@ export E040_OPEN_EPOCH=$epoch
 cutover() { dc run --rm --no-deps api python -m scripts.queue_cutover "$@" --actor "$actor" --evidence 'Synthetic R5 QA'; }
 cutover inventory
 cutover open --epoch "$epoch"
-dc -f infra/docker/queue-open.yml config --format json |
+cat > "$dir/worker-logging.yml" <<'YAML'
+services:
+  long:
+    command: celery -A app.celery_app worker -Q lichnosti-long --hostname=long@%h --concurrency=1 --prefetch-multiplier=1 --loglevel=INFO
+YAML
+opened() { dc -f infra/docker/queue-open.yml -f "$dir/worker-logging.yml" "$@"; }
+redelivery() {
+  local scenario=$1
+  for _ in {1..20}; do
+    if dc logs --no-color long | grep -F "Task jobs.execute[r5-redelivery-$scenario] succeeded" > "$dir/redelivery-$scenario.txt"; then
+      cat "$dir/redelivery-$scenario.txt"
+      return
+    fi
+    sleep 1
+  done
+  return 1
+}
+opened config --format json |
   python3 -c 'import json,sys;c=json.load(sys.stdin);assert all(n.get("internal") for n in c["networks"].values());assert not any(s.get("ports") for s in c["services"].values())'
-dc -f infra/docker/queue-open.yml up -d --wait api long service beat web caddy
+opened up -d --wait api long service beat web caddy
 q ready open "$epoch"
 q inject /v1/chat/completions r5
 probe success | tee "$dir/success.txt"
+redelivery success
 q events | tee "$dir/provider-success.json" |
   python3 -c 'import json,sys;a=json.load(sys.stdin);assert len(a)==4 and len({x["request_id"] for x in a})==4,a'
 q inject /v1/chat/completions r5-drop-check
 probe lost | tee "$dir/lost.txt"
+redelivery lost
 q events | tee "$dir/provider-final.json" |
   python3 -c 'import json,sys;a=json.load(sys.stdin);assert len(a)==8 and len({x["request_id"] for x in a})==8,a'

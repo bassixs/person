@@ -4,6 +4,7 @@ import hashlib
 import json
 import sys
 import time
+from contextlib import closing
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -128,7 +129,7 @@ def wait(c, task_id, expected):
 
 
 def smoke(mode):
-    with client(EMAILS[0]) as editor, client(EMAILS[1]) as operator:
+    with closing(client(EMAILS[0])) as editor, closing(client(EMAILS[1])) as operator:
         with session_factory()() as db:
             persona = db.scalars(select(Persona)).one()
             pid, vid = persona.id, persona.active_version_id
@@ -220,7 +221,7 @@ def smoke(mode):
                 assert db.scalar(
                     select(AuditEvent.id).where(
                         AuditEvent.action == "task.context_prepared",
-                        AuditEvent.entity_id == task_id,
+                        AuditEvent.entity_id == str(task_id),
                     )
                 )
             else:
@@ -228,8 +229,7 @@ def smoke(mode):
                 assert Decimal(row["confirmed_cost_rub"]) == Decimal("1.5")
                 assert sum(item.state == "unknown" for item in attempts) == 1
         # A second physical Celery delivery of the same operation must be ignored.
-        app.send_task("jobs.execute", args=[op], retry=False)
-        time.sleep(5)
+        app.send_task("jobs.execute", args=[op], task_id=f"r5-redelivery-{mode}", retry=False)
         assert operator.get(f"/api/v1/tasks/{task_id}").json() == row
         print(f"R5 {mode} passed, task {task_id}, operation {op}", flush=True)
 
