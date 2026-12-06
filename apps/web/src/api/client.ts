@@ -151,9 +151,10 @@ export async function postOperationIntent<T>(
 }
 
 /** Загрузка файла (multipart). Демо-сборка файлы не принимает. */
-export async function upload<T>(path: string, form: FormData): Promise<T> {
+export async function upload<T>(path: string, form: FormData, options: { idempotencyKey?: string } = {}): Promise<T> {
   if (IS_DEMO) throw new ApiError(503, "demo_unavailable", "Загрузка файлов работает на рабочем сервере.");
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
   const t = csrfToken ?? readCsrfCookie();
   if (t) headers["X-CSRF-Token"] = t;
   let res: Response;

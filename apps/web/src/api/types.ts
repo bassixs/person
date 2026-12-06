@@ -189,7 +189,7 @@ export interface PassportSchema {
   sections: { key: string; title: string; description: string; fields: SchemaField[] }[];
 }
 
-export type OperationKind = "validation" | "lab" | "understanding" | "monitor" | "index" | "signal" | "skill_card";
+export type OperationKind = "validation" | "lab" | "understanding" | "monitor" | "index" | "signal" | "skill_card" | "task_context";
 export type OperationState = "held" | "queued" | "running" | "retry" | "unknown" | "done" | "failed";
 
 export interface OperationView {

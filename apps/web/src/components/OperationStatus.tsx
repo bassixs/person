@@ -76,6 +76,7 @@ const statusPaths: Record<OperationKind, RegExp> = {
   monitor: /^\/api\/v1\/monitoring\/runs\/[\w-]+$/,
   index: /^\/api\/v1\/knowledge\/[\w-]+$/,
   signal: /^\/api\/v1\/personas\/[\w-]+\/consistency$/,
+  task_context: /^\/api\/v1\/tasks\/[\w-]+$/,
   skill_card: /^\/api\/v1\/(?:skills\/[\w-]+\/runs|personas\/[\w-]+\/profile-runs)\/[\w-]+$/,
 };
 
@@ -138,7 +139,7 @@ function OperationStatusBody({
   const age = seconds !== null && Number.isFinite(seconds) ? seconds : null;
   const child = useQuery({
     queryKey: ["operation-child", target?.id, target?.path],
-    enabled: !!target,
+    enabled: !!target && operation.kind !== "task_context",
     queryFn: () => get<OperationRecord>(target!.path),
     refetchInterval: (q) => pollOperations(operationBusy(q.state.data), q.state.error),
   });
@@ -173,7 +174,7 @@ function OperationStatusBody({
   const available = !!actor && allowRetry && !readError && !authorized && changedRevision !== operation.revision && operation.state === "unknown" && operation.can_authorize_retry;
   const refreshStatus = () => {
     refresh();
-    if (target) void child.refetch();
+    if (target && operation.kind !== "task_context") void child.refetch();
   };
 
   return (
@@ -190,7 +191,7 @@ function OperationStatusBody({
         {(operation.message || operation.reason_code) && <p className="text-fg-soft">{operation.message ?? operation.reason_code}</p>}
         {operation.state === "unknown" && <p className="text-warning">Предыдущий запрос мог быть оплачен.</p>}
         {notice && (authorized || changedRevision === operation.revision) && <p>{notice}</p>}
-        {target && (
+        {target && operation.kind !== "task_context" && (
           <div className="space-y-1">
             <p className="text-muted">Повторный запуск</p>
             {childOperation && <OperationLabel operation={childOperation} />}
