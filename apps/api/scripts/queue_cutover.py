@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import audit, jobs
+from app import audit, jobs, queue_store
 from app import job_queue as queue
 from app.config import get_settings
 from app.db import session_factory
@@ -19,6 +19,7 @@ from app.models import (
     ConsistencySignal,
     KnowledgeItem,
     PaidAttempt,
+    PaidStep,
     PersonaVersion,
     QueueControl,
     QueueEpoch,
@@ -298,20 +299,53 @@ def change_mode(db: Session, actor_id: UUID, mode: str, reason: str) -> None:
 
 
 def resolve_unknown(db: Session, actor_id: UUID, operation_id: UUID, evidence: str) -> None:
-    """Release the scope of an obsolete operation after an explicit audited reconciliation."""
+    """Release an obsolete operation or a financially reconciled task with no result."""
     _require_offline()
     identity = db.get(BackgroundJob, operation_id)
     if identity is None:
         raise ValueError("Operation not found")
-    if jobs.inputs_current(db, identity):
+    reconciled_task = identity.kind == "task_context"
+    if not reconciled_task and jobs.inputs_current(db, identity):
         raise ValueError("An operation with current input requires explicit retry authorization")
+    if reconciled_task:
+        queue.lock_domain(db, identity)
     gate = lock_control(db)
     if gate.mode != "closed":
         raise ValueError("Close the queue before releasing an obsolete scope")
     scope = queue.lock_scope(db, identity.kind, identity.scope_key)
     job = queue.lock_job(db, identity.id)
+    if (
+        reconciled_task
+        and job is not None
+        and job.reason_code == "task_result_unrecoverable"
+        and scope.blocked_operation_id != job.id
+    ):
+        return
     if job is None or job.state != "unknown" or scope.blocked_operation_id != job.id:
         raise ValueError("Operation has no current unknown block")
+    if reconciled_task:
+        attempts = db.execute(
+            select(PaidAttempt, queue_store.attempt_not_sent())
+            .join(PaidStep)
+            .where(PaidStep.operation_id == job.id)
+        ).all()
+        disputed = [
+            attempt
+            for attempt, not_sent in attempts
+            if not not_sent and (attempt.send_consumed_at is not None or attempt.state == "unknown")
+        ]
+        if (
+            not disputed
+            or any(attempt.reconcile_required for attempt, _ in attempts)
+            or any(
+                attempt.amount is None
+                or attempt.currency != "RUB"
+                or attempt.state == "possibly_sent"
+                for attempt in disputed
+            )
+        ):
+            raise ValueError("Reconcile all disputed task attempts before releasing the scope")
+        job.reason_code = "task_result_unrecoverable"
     scope.blocked_operation_id = None
     job.revision += 1
     audit.record(
@@ -320,7 +354,10 @@ def resolve_unknown(db: Session, actor_id: UUID, operation_id: UUID, evidence: s
         action="queue.release_obsolete",
         entity_type="background_job",
         entity_id=job.id,
-        details={"reason": evidence},
+        details={
+            "reason": evidence,
+            **({"outcome": job.reason_code} if reconciled_task else {}),
+        },
     )
 
 

@@ -59,6 +59,7 @@ SIGNAL_RULES_VERSION = "1"
 Run = ValidationRun | LabRun | TopicUnderstandingRun | MonitorRun | SkillRun | AnalysisTask
 
 REASONS = {
+    "task_result_unrecoverable": "Расходы сверены, результат задания восстановить невозможно.",
     "legacy_held": "Историческая операция удержана до сверки.",
     "payment_outcome_unknown": queue.UNKNOWN_MESSAGE,
     "retry_exhausted": "Исчерпаны попытки выполнения.",

@@ -3,7 +3,7 @@
 import json
 from datetime import datetime
 from threading import BoundedSemaphore
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Header, UploadFile
@@ -54,6 +54,7 @@ class TaskView(BaseModel):
     analysis_status: str | None = None
     analysis: RunResult | None = None
     context: task_context.ContextSnapshot | None = None
+    context_freshness: Literal["current", "stale"] | None = None
     passports: list[task_perspectives.PassportReference] = []
     perspective_status: str | None = None
     perspectives: persona_analyst.Result | None = None
@@ -146,17 +147,22 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
         }
     )
     if view.context is not None:
-        original = view.context.model_copy(deep=True)
-        view.context = task_context.visible_snapshot(db, p, view.context)
-        if view.output is not None:
-            try:
-                task_context.require_current_snapshot(db, p, original)
-            except PaidStepStopped:
+        try:
+            task_context.require_current_snapshot(db, p, view.context)
+        except PaidStepStopped:
+            view.context_freshness = "stale"
+            view.context = task_context.visible_snapshot(db, p, view.context)
+            view.context.confirmed = []
+            if view.context.status == "ready":
+                view.context.status = "insufficient_evidence"
+            if view.output is not None:
                 view.output = None
                 view.output_status = "context_no_longer_current"
-        if view.perspectives is not None and view.context != original:
-            view.perspectives = None
-            view.perspective_status = "context_no_longer_visible"
+            if view.perspectives is not None:
+                view.perspectives = None
+                view.perspective_status = "context_no_longer_current"
+        else:
+            view.context_freshness = "current"
     if task.perspective_plan:
         plan = task_perspectives.Plan.model_validate(task.perspective_plan)
         try:

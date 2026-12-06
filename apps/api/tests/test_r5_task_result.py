@@ -188,6 +188,7 @@ def test_checked_result_versions_authorship_cost_and_replay(
     )
     assert response["cost_uncertain"] is (mode == "unknown_cost")
     output = response["output"]
+    assert response["context_freshness"] == "current"
     assert response["context"]["topic"]["version_id"] == str(version)
     assert response["perspectives"]["skill"] == persona_analyst.SLUG
     assert output["short_understanding"][0]["text"] == ORIGINAL
@@ -234,9 +235,15 @@ def test_checked_result_versions_authorship_cost_and_replay(
         )
     current = operator.get(path).json()
     assert current["output"] is None and current["output_status"] == "context_no_longer_current"
+    assert current["context"]["confirmed"] == []
+    assert current["context_freshness"] == "stale"
+    assert current["perspectives"] is None
+    assert current["perspective_status"] == "context_no_longer_current"
     with session_factory()() as db:
         row = db.get(AnalysisTask, UUID(response["id"]))
         assert row.result["output"] == output
+        assert row.result["context"]["confirmed"] == response["context"]["confirmed"]
+        assert row.result["perspectives"] == response["perspectives"]
     assert len(calls) == 4
 
 
@@ -312,3 +319,129 @@ def test_task_result_skills_are_in_existing_catalog(client_for):
         detail = editor.get(f"/api/v1/skills/{item['slug']}").json()
         assert detail["active"] == "1.0"
         assert detail["published"][0]["definition_digest"]
+
+
+def test_financial_receipt_allows_audited_release_without_replay(
+    client_for, dispatched, monkeypatch, make_user
+):
+    from app import queue_store
+    from app.models import BackgroundJob, QueueControl, QueueScope
+    from scripts import queue_cutover
+
+    editor = client_for("editor@example.invalid", ["editor"])
+    topic, _, _ = _topic(editor)
+    calls = _transport(monkeypatch, "lost")
+    key = uuid4()
+    path = _start(editor, topic, key=key)
+    operation = dispatched[0]
+    jobs.execute_job(operation)
+    auditor = make_user("auditor@example.invalid", ["admin"]).id
+    with session_factory().begin() as db:
+        gate = db.get(QueueControl, 1)
+        gate.mode = "closed"
+        attempt_id = db.scalar(
+            select(PaidAttempt.id)
+            .join(PaidStep)
+            .where(PaidStep.operation_id == operation, PaidAttempt.state == "unknown")
+        )
+        assert attempt_id
+    monkeypatch.setattr(get_settings(), "queue_execution_enabled", False)
+    with pytest.raises(ValueError):
+        with session_factory().begin() as db:
+            queue_cutover.resolve_unknown(db, auditor, operation, "synthetic invoice")
+    assert (
+        queue_store.record_receipt(
+            attempt_id,
+            "financial_only",
+            {
+                "amount": "0.2",
+                "currency": "RUB",
+                "cost_kind": "manual_invoice",
+            },
+        )
+        == "recorded"
+    )
+    fields = {
+        "title": (None, "Ремонт моста"),
+        "publication": (None, ORIGINAL),
+        "topic_id": (None, str(topic)),
+        "prepare_result": (None, "true"),
+    }
+    with session_factory().begin() as db:
+        db.get(QueueControl, 1).mode = "open"
+    monkeypatch.setattr(get_settings(), "queue_execution_enabled", True)
+    assert _start(editor, topic, key=key) == path
+    pending = editor.c.post(
+        "/api/v1/tasks",
+        files=fields,
+        headers={**editor._h(), "Idempotency-Key": str(uuid4())},
+    )
+    assert pending.status_code == 409
+    assert pending.json()["error"]["code"] == "payment_confirmation_required"
+    with session_factory().begin() as db:
+        db.get(QueueControl, 1).mode = "closed"
+    monkeypatch.setattr(get_settings(), "queue_execution_enabled", False)
+    with session_factory().begin() as db:
+        queue_cutover.resolve_unknown(db, auditor, operation, "synthetic invoice")
+        row = db.get(BackgroundJob, operation)
+        assert db.get(QueueScope, (row.kind, row.scope_key)).blocked_operation_id is None
+        revision = row.revision
+    with session_factory().begin() as db:
+        assert db.scalar(
+            select(AuditEvent.id).where(
+                AuditEvent.entity_id == str(operation),
+                AuditEvent.action == "queue.release_obsolete",
+            )
+        )
+        queue_cutover.resolve_unknown(db, auditor, operation, "synthetic invoice")
+        assert db.get(BackgroundJob, operation).revision == revision
+    with session_factory().begin() as db:
+        db.get(QueueControl, 1).mode = "open"
+    monkeypatch.setattr(get_settings(), "queue_execution_enabled", True)
+    jobs.execute_job(operation)
+    assert _start(editor, topic, key=key) == path
+    result = editor.get(path).json()
+    assert result["operation"]["reason_code"] == "task_result_unrecoverable"
+    assert result["operation"]["state"] == "unknown" and not result["cost_uncertain"]
+    assert Decimal(result["confirmed_cost_rub"]) > 0
+    assert len(calls) == 3 and dispatched == [operation]
+
+
+def test_archived_topic_does_not_leak_historical_claims(client_for, dispatched):
+    editor = client_for("editor@example.invalid", ["editor"])
+    operator = client_for("operator@example.invalid", ["operator"])
+    topic, _, _ = _topic(editor)
+    path = _start(operator, topic, prepare=False)
+    jobs.execute_job(dispatched[0])
+    before = operator.get(path).json()
+    assert before["context_freshness"] == "current"
+    assert before["context"]["confirmed"]
+    assert editor.post(f"/api/v1/topics/{topic}/archive").status_code == 200
+    after = operator.get(path).json()
+    assert after["context_freshness"] == "stale"
+    assert after["context"]["topic"] is None
+    assert after["context"]["confirmed"] == []
+    assert after["context"]["hypotheses"] == after["context"]["contradictions"] == []
+    with session_factory()() as db:
+        assert db.get(AnalysisTask, UUID(before["id"])).result["context"] == before["context"]
+
+
+def test_role_change_hides_knowledge_in_historical_snapshot(client_for, dispatched):
+    owner = client_for("editor@example.invalid", ["editor"])
+    admin = client_for("admin@example.invalid", ["admin"])
+    topic, _, _ = _topic(owner)
+    knowledge = owner.post(
+        "/api/v1/knowledge/texts", json={"title": "Проезд по мосту", "text": ORIGINAL}
+    )
+    assert knowledge.status_code == 201
+    path = _start(owner, topic, prepare=False)
+    jobs.execute_job(dispatched[-1])
+    before = owner.get(path).json()
+    assert before["context_freshness"] == "current" and before["context"]["knowledge"]
+    owner_id = owner.get("/api/v1/auth/me").json()["id"]
+    assert admin.patch(f"/api/v1/users/{owner_id}", json={"roles": ["operator"]}).status_code == 200
+    after = owner.get(path).json()
+    assert after["context_freshness"] == "stale"
+    assert after["context"]["knowledge"] == after["context"]["confirmed"] == []
+    with session_factory()() as db:
+        assert db.get(AnalysisTask, UUID(before["id"])).result["context"] == before["context"]
