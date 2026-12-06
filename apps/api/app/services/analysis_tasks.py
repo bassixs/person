@@ -1,5 +1,6 @@
 """Task intake, E-040 admission and durable internal context preparation."""
 
+import json
 from dataclasses import asdict
 from hashlib import sha256
 from typing import cast
@@ -18,7 +19,7 @@ from app.deps import Principal
 from app.errors import ApiError, not_found
 from app.models import AnalysisTask, AnalysisTaskMaterial, BackgroundJob, Topic, User, UserSession
 from app.rbac import Perm, permissions_for
-from app.services import skills, task_context, task_materials, task_perspectives
+from app.services import skills, task_context, task_materials, task_perspectives, task_results
 
 KIND = "task_context"
 
@@ -42,6 +43,7 @@ def start(
     topic_id: UUID | None,
     attachments: tuple[task_materials.Attachment, ...],
     persona_ids: list[UUID] | None = None,
+    prepare_result: bool = False,
 ) -> AnalysisTask:
     task_context.require_access(p)
     title = title.strip()
@@ -63,6 +65,8 @@ def start(
     ]
     if persona_ids:
         fingerprint_fields.append([str(persona_id) for persona_id in persona_ids])
+    if prepare_result:
+        fingerprint_fields.append("prepare_result")
     fingerprint = jobs.digest(fingerprint_fields)
     intent = queue.Intent(p.user.id, intent_key, fingerprint)
     if previous := queue.lookup_intent(db, intent):
@@ -112,6 +116,12 @@ def start(
             except ApiError as exc:
                 if exc.code != "llm_not_configured":
                     raise
+        output_plan = task_results.snapshot(db) if prepare_result and readable else None
+        if output_plan is not None:
+            try:
+                task_results.preview_input(title, inputs, output_plan)
+            except ValueError as exc:
+                raise ApiError(422, "skill_input_invalid", str(exc)) from exc
         db.add(
             AnalysisTask(
                 id=task_id,
@@ -121,6 +131,9 @@ def start(
                 input_digest=fingerprint,
                 skill_snapshot=snapshot.model_dump(mode="json") if snapshot else None,
                 perspective_plan=plan.model_dump(mode="json") if plan else None,
+                result_plan={"skills": output_plan.model_dump(mode="json") if output_plan else None}
+                if prepare_result
+                else None,
             )
         )
         db.flush()
@@ -212,6 +225,9 @@ def execute(task_id: UUID) -> None:
             if task.skill_snapshot
             else None
         )
+        result_requested = task.result_plan is not None
+        raw_result_plan = task.result_plan["skills"] if task.result_plan else None
+        output_plan = task_results.Plan.model_validate(raw_result_plan) if raw_result_plan else None
         constraints = snapshot.definition.input_schema if snapshot else None
         preview = task_materials.preview_input(task.title, inputs, constraints)
         actor_id = task.started_by_id
@@ -236,8 +252,8 @@ def execute(task_id: UUID) -> None:
                 content=content,
                 today=queue.db_now(db).date(),
                 selected_topic=selected,
-                # Use lexical retrieval for comparisons. It adds no extra paid embedding step.
-                use_semantic=plan is None,
+                # Use lexical retrieval for the extended pipeline, without an extra embedding step.
+                use_semantic=plan is None and not result_requested,
             )
         checkpoint = {
             "analysis_status": "done"
@@ -246,7 +262,7 @@ def execute(task_id: UUID) -> None:
             "analysis": analysis.model_dump(mode="json") if analysis is not None else None,
             "context": context.model_dump(mode="json"),
         }
-        if plan:
+        if plan or result_requested:
             with session_factory()() as db:
                 jobs.fence(db, execution)
                 row = db.get(AnalysisTask, task_id)
@@ -288,6 +304,32 @@ def execute(task_id: UUID) -> None:
             )
             perspective_status = "done"
 
+    if result_requested:
+        assert actor_id is not None
+        _require_output_inputs(actor_id, context, plan)
+        analysis = (
+            registry.RunResult.model_validate_json(json.dumps(checkpoint["analysis"]))
+            if checkpoint["analysis"] is not None
+            else None
+        )
+        try:
+            output_status, output = task_results.build(
+                output_plan,
+                task_id,
+                actor_id,
+                task_results.preview_input(task.title, inputs, output_plan),
+                context,
+                analysis,
+                perspective_result,
+                {item.id: len(item.text) for item in inputs},
+            )
+        except queue.LeaseLost:
+            # The paid fence can reject stale inputs as well as a lost lease.
+            _require_output_inputs(actor_id, context, plan)
+            raise
+        checkpoint["output_status"] = output_status
+        checkpoint["output"] = output.model_dump(mode="json")
+
     with session_factory()() as db:
         jobs.fence(db, execution)
         task = db.get(AnalysisTask, task_id)
@@ -309,7 +351,9 @@ def execute(task_id: UUID) -> None:
                 raise PaidStepStopped("input_changed")
         if plan:
             _require_current_passports(db, current, plan, lock=True)
+        if plan or result_requested:
             task_context.require_current_snapshot(db, current, context, lock=True)
+        if plan:
             checkpoint["perspective_status"] = perspective_status
             checkpoint["perspectives"] = (
                 perspective_result.model_dump(mode="json") if perspective_result else None
@@ -322,10 +366,23 @@ def execute(task_id: UUID) -> None:
             action="task.context_prepared",
             entity_type="analysis_task",
             entity_id=task_id,
-            details={"status": context.status},
+            details={
+                "status": context.status,
+                **({"output_status": checkpoint["output_status"]} if result_requested else {}),
+            },
         )
         queue.finish(db, operation.id, execution.token, "done")
         db.commit()
+
+
+def _require_output_inputs(
+    actor_id: UUID, context: task_context.ContextSnapshot, plan: task_perspectives.Plan | None
+) -> None:
+    with session_factory()() as db:
+        p = _worker_principal(db, actor_id)
+        if plan:
+            _require_current_passports(db, p, plan)
+        task_context.require_current_snapshot(db, p, context)
 
 
 def _require_current_passports(
@@ -345,16 +402,24 @@ def _require_current_passports(
 
 def perspective_inputs_current(db: Session, task: AnalysisTask) -> bool:
     paid = current_paid_step()
-    if paid is None or paid.stage != "task-perspectives" or task.perspective_plan is None:
+    if paid is None or paid.stage not in {"task-perspectives", "task-result"}:
         return True
-    plan = task_perspectives.Plan.model_validate(task.perspective_plan)
+    if task.result is None or (
+        paid.stage == "task-result"
+        and not task.result_plan
+        or paid.stage == "task-perspectives"
+        and not task.perspective_plan
+    ):
+        return False
     try:
         p = _worker_principal(db, task.started_by_id)
-        _require_current_passports(db, p, plan)
-        if task.result is not None:
-            task_context.require_current_snapshot(
-                db, p, task_context.ContextSnapshot.model_validate(task.result["context"])
+        if task.perspective_plan:
+            _require_current_passports(
+                db, p, task_perspectives.Plan.model_validate(task.perspective_plan)
             )
+        task_context.require_current_snapshot(
+            db, p, task_context.ContextSnapshot.model_validate(task.result["context"])
+        )
     except PaidStepStopped:
         return False
     return True

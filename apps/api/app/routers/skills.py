@@ -10,7 +10,7 @@ from fastapi import APIRouter, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import jobs
-from app.ai import persona_analyst
+from app.ai import persona_analyst, task_editor
 from app.ai import persona_profile as profile
 from app.ai import skill_registry as registry
 from app.deps import DB, CurrentUser
@@ -131,6 +131,23 @@ def _definition(slug: str, value: registry.SkillDefinition) -> DefinitionOut:
             },
         }
         output_schema = persona_analyst.Response.model_json_schema(mode="validation")
+    elif slug in {task_editor.EDITOR, task_editor.CHECKER}:
+        is_editor = slug == task_editor.EDITOR
+        records = "confirmed_records" if is_editor else "records_to_verify"
+        properties: dict[str, Any] = {
+            "original_excerpts": {
+                "type": "object",
+                "maxProperties": value.input_schema.max_materials,
+                "additionalProperties": {"type": "string", "maxLength": 900},
+            },
+            records: {"type": "object", "maxProperties": 8},
+        }
+        if not is_editor:
+            properties["context_caveats"] = {"type": "array", "items": {"type": "string"}}
+            properties["truncated_excerpts"] = {"type": "array", "items": {"type": "string"}}
+        input_schema = {"type": "object", "required": list(properties), "properties": properties}
+        schema = task_editor.Selection if is_editor else task_editor.Review
+        output_schema = schema.model_json_schema(mode="validation")
     else:
         input_schema = value.input_schema.json_schema()
         output_schema = value.output_schema.json_schema()
@@ -193,7 +210,9 @@ def _run_out(run: SkillRun, p: CurrentUser, spend: tuple[Decimal, bool]) -> RunO
 @router.get("", response_model=list[registry.CatalogEntry])
 def catalog(
     p: CurrentUser,
-    input_kind: Literal["materials", "persona_profile", "task_perspectives", "all"] = "materials",
+    input_kind: Literal[
+        "materials", "persona_profile", "task_perspectives", "task_result", "all"
+    ] = "materials",
 ) -> tuple[registry.CatalogEntry, ...]:
     p.require(Perm.TOPIC_READ_ALL)
     return tuple(

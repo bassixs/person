@@ -32,7 +32,9 @@ class CatalogEntry(_Immutable):
     title: str
     description: str
     model_role: str
-    input_kind: Literal["materials", "persona_profile", "task_perspectives"] = "materials"
+    input_kind: Literal["materials", "persona_profile", "task_perspectives", "task_result"] = (
+        "materials"
+    )
 
 
 PROFILE_SLUG = "persona-profile"
@@ -58,6 +60,20 @@ CATALOG = (
         description="Внутренние вопросы и пробелы по материалу в разрезе утверждённых паспортов.",
         model_role="check",
         input_kind="task_perspectives",
+    ),
+    CatalogEntry(
+        slug="plain-language-editor",
+        title="Подготовка проекта разъяснения",
+        description="Отрывки, вопросы и варианты разъяснения по подтверждённым сведениям.",
+        model_role="check",
+        input_kind="task_result",
+    ),
+    CatalogEntry(
+        slug="quality-controller",
+        title="Проверка проекта разъяснения",
+        description="Проверка связи с исходным материалом и утверждённым контекстом.",
+        model_role="check",
+        input_kind="task_result",
     ),
 )
 

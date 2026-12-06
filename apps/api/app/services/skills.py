@@ -306,7 +306,9 @@ def visible_run(db: Session, p: Principal, slug: str, run_id: UUID) -> SkillRun:
     return run
 
 
-def run_spend(db: Session, run_ids: list[UUID]) -> dict[UUID, tuple[Decimal, bool]]:
+def run_spend(
+    db: Session, run_ids: list[UUID], *, operation_kind: str = KIND
+) -> dict[UUID, tuple[Decimal, bool]]:
     """Read each actual attempt once. Reused artifacts have no new attempt."""
     spend = dict.fromkeys(run_ids, (Decimal(0), False))
     if not spend:
@@ -329,7 +331,7 @@ def run_spend(db: Session, run_ids: list[UUID]) -> dict[UUID, tuple[Decimal, boo
         .select_from(BackgroundJob)
         .join(PaidStep, PaidStep.operation_id == BackgroundJob.id)
         .join(PaidAttempt, PaidAttempt.step_id == PaidStep.id)
-        .where(BackgroundJob.kind == KIND, BackgroundJob.domain_id.in_(run_ids))
+        .where(BackgroundJob.kind == operation_kind, BackgroundJob.domain_id.in_(run_ids))
         .group_by(BackgroundJob.domain_id)
     )
     for run_id, amount, count in rows:

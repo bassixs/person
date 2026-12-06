@@ -11,12 +11,20 @@ from pydantic import BaseModel
 
 from app import jobs
 from app.ai import persona_analyst
+from app.ai.paid_steps import PaidStepStopped
 from app.ai.skill_registry import RunResult
 from app.deps import DB, CurrentUser
 from app.errors import ApiError
 from app.knowledge.storage import MAX_FILE_BYTES
 from app.schemas import OperationView
-from app.services import analysis_tasks, task_context, task_materials, task_perspectives
+from app.services import (
+    analysis_tasks,
+    skills,
+    task_context,
+    task_materials,
+    task_perspectives,
+    task_results,
+)
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 _intake_slots = BoundedSemaphore(2)
@@ -49,6 +57,10 @@ class TaskView(BaseModel):
     passports: list[task_perspectives.PassportReference] = []
     perspective_status: str | None = None
     perspectives: persona_analyst.Result | None = None
+    output_status: task_results.OutputStatus | None = None
+    output: task_results.Output | None = None
+    confirmed_cost_rub: str = "0"
+    cost_uncertain: bool = False
 
 
 @router.post("", response_model=TaskAccepted, status_code=202)
@@ -62,6 +74,7 @@ def create(
     topic_id: Annotated[UUID | None, Form()] = None,
     persona_ids: Annotated[list[UUID] | None, Form()] = None,
     attachments: Annotated[list[UploadFile] | None, File()] = None,
+    prepare_result: Annotated[bool, Form()] = False,
 ) -> TaskAccepted:
     task_context.require_access(p)
     files = attachments or []
@@ -88,6 +101,7 @@ def create(
             topic_id=topic_id,
             attachments=tuple(inputs),
             persona_ids=persona_ids,
+            prepare_result=prepare_result,
         )
         return TaskAccepted(id=task.id)
     finally:
@@ -106,6 +120,7 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
     result = dict(task.result or {}) if task.status == "done" else {}
     if result.get("analysis") is not None:
         result["analysis"] = RunResult.model_validate_json(json.dumps(result["analysis"]))
+    amount, uncertain = skills.run_spend(db, [task_id], operation_kind=analysis_tasks.KIND)[task_id]
     view = TaskView.model_validate(
         {
             "id": task.id,
@@ -113,6 +128,8 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
             "created_at": task.created_at,
             "finished_at": task.finished_at,
             "operation": operation,
+            "confirmed_cost_rub": format(amount, "f"),
+            "cost_uncertain": uncertain,
             "materials": [
                 {
                     "id": entry.id,
@@ -131,6 +148,12 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
     if view.context is not None:
         original = view.context.model_copy(deep=True)
         view.context = task_context.visible_snapshot(db, p, view.context)
+        if view.output is not None:
+            try:
+                task_context.require_current_snapshot(db, p, original)
+            except PaidStepStopped:
+                view.output = None
+                view.output_status = "context_no_longer_current"
         if view.perspectives is not None and view.context != original:
             view.perspectives = None
             view.perspective_status = "context_no_longer_visible"
@@ -148,4 +171,7 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
         else:
             view.perspectives = None
             view.perspective_status = "passports_no_longer_current"
+            if view.output is not None:
+                view.output = None
+                view.output_status = "context_no_longer_current"
     return view
