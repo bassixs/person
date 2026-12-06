@@ -225,6 +225,7 @@ def hybrid_search(
     layer: str | None = None,
     limit: int = 20,
     semantic: bool = True,
+    semantic_query: str | None = None,
 ) -> tuple[list[HybridHit], bool]:
     """Возвращает (результаты, использовался ли смысловой поиск)."""
     text_hits = ksvc.search(db, q, topic_id=topic_id, layer=layer, limit=40)
@@ -233,7 +234,7 @@ def hybrid_search(
     if use_sem:
         try:
             floor = get_settings().semantic_min_similarity
-            for ch in semantic_chunks(db, q, topic_id=topic_id, layer=layer):
+            for ch in semantic_chunks(db, semantic_query or q, topic_id=topic_id, layer=layer):
                 if ch.similarity < floor:
                     break  # дальше только менее похожие
                 if ch.item_id not in sem:  # лучший кусок материала

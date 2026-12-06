@@ -10,12 +10,13 @@ from fastapi import APIRouter, File, Form, Header, UploadFile
 from pydantic import BaseModel
 
 from app import jobs
+from app.ai import persona_analyst
 from app.ai.skill_registry import RunResult
 from app.deps import DB, CurrentUser
 from app.errors import ApiError
 from app.knowledge.storage import MAX_FILE_BYTES
 from app.schemas import OperationView
-from app.services import analysis_tasks, task_context, task_materials
+from app.services import analysis_tasks, task_context, task_materials, task_perspectives
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 _intake_slots = BoundedSemaphore(2)
@@ -45,6 +46,9 @@ class TaskView(BaseModel):
     analysis_status: str | None = None
     analysis: RunResult | None = None
     context: task_context.ContextSnapshot | None = None
+    passports: list[task_perspectives.PassportReference] = []
+    perspective_status: str | None = None
+    perspectives: persona_analyst.Result | None = None
 
 
 @router.post("", response_model=TaskAccepted, status_code=202)
@@ -56,6 +60,7 @@ def create(
     comment: Annotated[str, Form(max_length=40000)] = "",
     publication: Annotated[str, Form(max_length=40000)] = "",
     topic_id: Annotated[UUID | None, Form()] = None,
+    persona_ids: Annotated[list[UUID] | None, Form()] = None,
     attachments: Annotated[list[UploadFile] | None, File()] = None,
 ) -> TaskAccepted:
     task_context.require_access(p)
@@ -82,6 +87,7 @@ def create(
             publication=publication,
             topic_id=topic_id,
             attachments=tuple(inputs),
+            persona_ids=persona_ids,
         )
         return TaskAccepted(id=task.id)
     finally:
@@ -97,7 +103,7 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
         jobs.latest_operation(db, analysis_tasks.KIND, task_id),
     )
     assert operation is not None
-    result = dict(task.result or {})
+    result = dict(task.result or {}) if task.status == "done" else {}
     if result.get("analysis") is not None:
         result["analysis"] = RunResult.model_validate_json(json.dumps(result["analysis"]))
     view = TaskView.model_validate(
@@ -123,5 +129,23 @@ def read(task_id: UUID, db: DB, p: CurrentUser) -> TaskView:
         }
     )
     if view.context is not None:
+        original = view.context.model_copy(deep=True)
         view.context = task_context.visible_snapshot(db, p, view.context)
+        if view.perspectives is not None and view.context != original:
+            view.perspectives = None
+            view.perspective_status = "context_no_longer_visible"
+    if task.perspective_plan:
+        plan = task_perspectives.Plan.model_validate(task.perspective_plan)
+        try:
+            task_perspectives.require_access(p)
+            active, _ = task_perspectives.read_passports(
+                db, [ref.persona_id for ref in plan.passports]
+            )
+        except ApiError:
+            active = []
+        if active == plan.passports:
+            view.passports = plan.passports
+        else:
+            view.perspectives = None
+            view.perspective_status = "passports_no_longer_current"
     return view

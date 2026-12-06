@@ -11,12 +11,20 @@ from pydantic import BaseModel
 from sqlalchemy import Text, column, func, literal_column, select, values
 from sqlalchemy.orm import Session
 
+from app.ai.paid_steps import PaidStepStopped
 from app.deps import Principal
 from app.errors import not_found
 from app.models import KnowledgeItem, Topic, TopicVersion
 from app.rbac import Perm
 from app.services import semantic, topics
 from app.topic_dossier import ClaimSource, safe_to_use
+
+_STOP = frozenset(
+    (
+        "or это этот эта быть было были который которая которые также какой какая "
+        "когда почему после очень можно нужно такой"
+    ).split()
+)
 
 ContextStatus = Literal["ready", "no_topic", "topic_selection_required", "insufficient_evidence"]
 
@@ -64,7 +72,7 @@ class ContextSnapshot(BaseModel):
 def search_terms(value: str) -> str:
     """Bound the query and pass only words, never input-provided search operators."""
     words = re.findall(r"[^\W\d_]{4,40}", value[:12_000].casefold())
-    counts = Counter(word for word in words if word != "or")
+    counts = Counter(word for word in words if word not in _STOP)
     return " OR ".join(f'"{word}"' for word, _ in counts.most_common(12))
 
 
@@ -147,6 +155,23 @@ def build(
         dossier = topics.dossier_of(version)
         flags = topics.current_flags(db, topic.id)
         claims = topics.effective_claims(dossier, flags, today)
+        source_ids = {
+            source.knowledge_item_id
+            for claim, _, _ in claims
+            for source in claim.sources
+            if source.knowledge_item_id is not None
+        }
+        available_sources = (
+            set(
+                db.scalars(
+                    select(KnowledgeItem.id).where(
+                        KnowledgeItem.id.in_(source_ids), KnowledgeItem.archived_at.is_(None)
+                    )
+                )
+            )
+            if source_ids and p.has(Perm.KNOWLEDGE_READ)
+            else set()
+        )
         # Compare lexemes with PostgreSQL's configured morphology in a single query.
         passages = [(str(claim.id), claim.text) for claim, _, _ in claims]
         passages += [(f"unknown:{i}", text) for i, text in enumerate(dossier.unknowns)]
@@ -178,9 +203,14 @@ def build(
                 text=claim.text,
                 effective_status=status,
                 flag_id=flag.id if flag else None,
-                sources=claim.sources,
+                sources=[
+                    source
+                    for source in claim.sources
+                    if source.knowledge_item_id is None
+                    or source.knowledge_item_id in available_sources
+                ],
             )
-            if safe_to_use(status) and any(source.is_concrete for source in claim.sources):
+            if safe_to_use(status) and any(source.is_concrete for source in entry.sources):
                 confirmed.append(entry)
             elif status in {"disputed", "refuted"}:
                 contradictions.append(entry)
@@ -195,10 +225,20 @@ def build(
             state = "insufficient_evidence"
 
     if query_text and p.has(Perm.KNOWLEDGE_READ):
-        # The semantic endpoint receives natural text, while the text branch understands OR.
-        # Passing the same bounded input keeps all candidate snippets tied to the task.
+        linked = (
+            semantic.hybrid_search(
+                db, query_text, topic_id=topic_ref.topic_id, layer="topic", limit=4, semantic=False
+            )[0]
+            if topic_ref is not None
+            else []
+        )
         hits, used_semantic = semantic.hybrid_search(
-            db, query_text, layer="global", limit=8, semantic=use_semantic
+            db,
+            query_text,
+            layer="global",
+            limit=8,
+            semantic=use_semantic,
+            semantic_query=content[:3000],
         )
         evidence = [
             KnowledgeEvidence(
@@ -210,7 +250,7 @@ def build(
                 page=hit.page,
                 match=hit.match,
             )
-            for hit in hits
+            for hit in (*linked, *hits[: 8 - len(linked)])
             if hit.excerpt.strip()
         ]
     return ContextSnapshot(
@@ -297,3 +337,51 @@ def visible_snapshot(db: Session, p: Principal, snapshot: ContextSnapshot) -> Co
     if snapshot.status == "topic_selection_required" and not snapshot.candidates:
         snapshot.status = "no_topic"
     return snapshot
+
+
+def require_current_snapshot(
+    db: Session, p: Principal, snapshot: ContextSnapshot, *, lock: bool = False
+) -> None:
+    """A previously staged context may be reused only while its evidence is still current."""
+    if visible_snapshot(db, p, snapshot.model_copy(deep=True)) != snapshot:
+        raise PaidStepStopped("input_changed")
+    if snapshot.topic is not None:
+        stmt = approved_topics().where(Topic.id == snapshot.topic.topic_id)
+        if lock:
+            stmt = stmt.with_for_update(read=True, of=Topic)
+        row = db.execute(stmt).one_or_none()
+        if row is None:
+            raise PaidStepStopped("input_changed")
+        topic, version = row
+        if _reference(topic, version) != snapshot.topic:
+            raise PaidStepStopped("input_changed")
+        from app.job_queue import db_now
+
+        current = {
+            claim.id: (state, flag.id if flag else None)
+            for claim, state, flag in topics.effective_claims(
+                topics.dossier_of(version), topics.current_flags(db, topic.id), db_now(db).date()
+            )
+        }
+        for item in (
+            *snapshot.confirmed,
+            *snapshot.hypotheses,
+            *snapshot.contradictions,
+            *snapshot.unavailable_claims,
+        ):
+            if current.get(item.claim_id) != (item.effective_status, item.flag_id):
+                raise PaidStepStopped("input_changed")
+
+    expected = {item.item_id: item.content_hash for item in snapshot.knowledge}
+    if expected:
+        stmt = (
+            select(KnowledgeItem.id, KnowledgeItem.text)
+            .where(KnowledgeItem.id.in_(expected), KnowledgeItem.archived_at.is_(None))
+            .order_by(KnowledgeItem.id)
+        )
+        if lock:
+            stmt = stmt.with_for_update(read=True, of=KnowledgeItem)
+        if {
+            item_id: sha256(text.encode()).hexdigest() for item_id, text in db.execute(stmt)
+        } != expected:
+            raise PaidStepStopped("input_changed")

@@ -47,7 +47,7 @@ def entry(slug: str) -> registry.CatalogEntry:
 
 def require_material_skill(slug: str) -> None:
     if entry(slug).input_kind != "materials":
-        raise ApiError(409, "persona_context_required", "Подготовка профиля запускается из студии")
+        raise ApiError(409, "persona_context_required", "Запустите навык в его рабочем сценарии")
 
 
 def require_run_access(p: Principal, slug: str) -> None:

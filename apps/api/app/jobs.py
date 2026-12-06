@@ -751,8 +751,14 @@ def inputs_match(db: Session, job: BackgroundJob, *, expected: str) -> bool:
         # Recovery of an interactive action requires its original request.
         return False
     if job.kind == "task_context":
+        from app.services import analysis_tasks
+
         task = db.get(AnalysisTask, job.domain_id)
-        return task is not None and task.input_digest == expected
+        return (
+            task is not None
+            and task.input_digest == expected
+            and analysis_tasks.perspective_inputs_current(db, task)
+        )
     if job.kind == "skill_card":
         from app.services import skills
 

@@ -689,6 +689,7 @@ class AnalysisTask(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     input_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     skill_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    perspective_plan: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(

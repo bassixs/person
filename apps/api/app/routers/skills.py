@@ -10,6 +10,7 @@ from fastapi import APIRouter, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import jobs
+from app.ai import persona_analyst
 from app.ai import persona_profile as profile
 from app.ai import skill_registry as registry
 from app.deps import DB, CurrentUser
@@ -120,6 +121,16 @@ def _definition(slug: str, value: registry.SkillDefinition) -> DefinitionOut:
             },
         }
         output_schema = profile.ModelProfile.model_json_schema(mode="validation")
+    elif slug == persona_analyst.SLUG:
+        input_schema = {
+            "type": "object",
+            "required": ["event_evidence", "analytical_lenses"],
+            "properties": {
+                "event_evidence": {"type": "array"},
+                "analytical_lenses": {"type": "array", "minItems": 1, "maxItems": 3},
+            },
+        }
+        output_schema = persona_analyst.Response.model_json_schema(mode="validation")
     else:
         input_schema = value.input_schema.json_schema()
         output_schema = value.output_schema.json_schema()
@@ -181,7 +192,8 @@ def _run_out(run: SkillRun, p: CurrentUser, spend: tuple[Decimal, bool]) -> RunO
 
 @router.get("", response_model=list[registry.CatalogEntry])
 def catalog(
-    p: CurrentUser, input_kind: Literal["materials", "persona_profile", "all"] = "materials"
+    p: CurrentUser,
+    input_kind: Literal["materials", "persona_profile", "task_perspectives", "all"] = "materials",
 ) -> tuple[registry.CatalogEntry, ...]:
     p.require(Perm.TOPIC_READ_ALL)
     return tuple(
