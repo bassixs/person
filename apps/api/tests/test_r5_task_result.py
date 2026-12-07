@@ -11,6 +11,7 @@ from sqlalchemy import delete, select
 
 from app import jobs
 from app.ai import persona_analyst, task_editor
+from app.ai.client import OpenAICompatibleProvider
 from app.config import get_settings
 from app.db import session_factory
 from app.models import AnalysisTask, AuditEvent, PaidAttempt, PaidStep, TopicClaimFlag
@@ -67,6 +68,7 @@ def _start(api, topic, *, personas=(), key=None, prepare=True):
 
 def _transport(monkeypatch, mode, *, after_selection=None):
     settings = get_settings()
+    monkeypatch.setattr(settings, "llm_json_mode", True)
     monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid/v1")
     monkeypatch.setattr(settings, "llm_model", "fixture")
     monkeypatch.setattr(settings, "llm_model_check", "fixture")
@@ -77,6 +79,9 @@ def _transport(monkeypatch, mode, *, after_selection=None):
         assert request.url.host == "synthetic.invalid"
         data = json.loads(request.content)
         assert data["model"] == "fixture"
+        assert data["response_format"] == {"type": "json_object"}
+        assert data["messages"][0]["role"] == "system"
+        assert "Верни ответ одним JSON-объектом" in data["messages"][0]["content"]
         with session_factory()() as db:
             attempt = db.scalar(
                 select(PaidAttempt).where(
@@ -157,6 +162,27 @@ def _transport(monkeypatch, mode, *, after_selection=None):
 
     monkeypatch.setattr(httpx, "HTTPTransport", transport)
     return sent
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("system", [True, False])
+def test_json_mode_contract_preserves_caller_messages(monkeypatch, enabled, system):
+    _transport(monkeypatch, "success")
+    monkeypatch.setattr(get_settings(), "llm_json_mode", enabled)
+    user = {"role": "user", "content": "Входные данные"}
+    messages = [{"role": "system", "content": "Инструкция навыка"}, user] if system else [user]
+    original = [message.copy() for message in messages]
+    request = OpenAICompatibleProvider().request_body(messages)
+    assert messages == original
+    assert request["messages"][-1] == user
+    if enabled:
+        assert request["response_format"] == {"type": "json_object"}
+        assert "Верни ответ одним JSON-объектом" in request["messages"][0]["content"]
+        if system:
+            assert request["messages"][0]["content"].startswith("Инструкция навыка")
+    else:
+        assert "response_format" not in request
+        assert request["messages"] == original
 
 
 @pytest.mark.parametrize("mode", ["success", "connect_once", "unknown_cost"])

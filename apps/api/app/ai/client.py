@@ -55,6 +55,15 @@ class OpenAICompatibleProvider:
         self.max_tokens = s.llm_max_tokens
 
     def request_body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+        if self.json_mode:
+            instruction = "Верни ответ одним JSON-объектом без Markdown и текста вне объекта."
+            if messages and messages[0]["role"] == "system":
+                messages = [
+                    {**messages[0], "content": f"{messages[0]['content']}\n\n{instruction}"},
+                    *messages[1:],
+                ]
+            else:
+                messages = [{"role": "system", "content": instruction}, *messages]
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
