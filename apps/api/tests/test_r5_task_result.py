@@ -109,6 +109,10 @@ def _transport(monkeypatch, mode, *, after_selection=None, captured_editor=None)
             stage, cost = "verify", 0.3
             assert payload["original_excerpts"] == {"M1": ORIGINAL}
             assert payload["truncated_excerpts"] == []
+            assert payload["approved_topic"] == {
+                "title": "Светофор у моста",
+                "selected_explicitly": True,
+            }
             assert payload["allowed_source_ids"] == {"judgements[].ref": ["C1"]}
             schema = payload["response_schema"]
             assert schema["$defs"]["Judgement"]["properties"]["ref"]["enum"] == ["C1"]

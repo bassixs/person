@@ -322,6 +322,7 @@ def execute(task_id: UUID) -> None:
                 analysis,
                 perspective_result,
                 {item.id: len(item.text) for item in inputs},
+                topic_selected_explicitly=selected is not None,
             )
         except queue.LeaseLost:
             # The paid fence can reject stale inputs as well as a lost lease.

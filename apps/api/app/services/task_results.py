@@ -158,6 +158,8 @@ def build(
     analysis: RunResult | None,
     perspectives: persona_analyst.Result | None,
     material_lengths: dict[UUID, int],
+    *,
+    topic_selected_explicitly: bool,
 ) -> tuple[OutputStatus, Output]:
     from app.jobs import digest
 
@@ -168,6 +170,11 @@ def build(
         f"C{index}": VerifiedRecord(ref=f"C{index}", evidence=item)
         for index, item in enumerate(context.confirmed[:8], 1)
     }
+    approved_topic: dict[str, str | bool] | None = (
+        {"title": context.topic.title, "selected_explicitly": topic_selected_explicitly}
+        if context.topic is not None
+        else None
+    )
     # Preserve complete citations in the result, while bounding the provider's context.
     records = {ref: item.evidence.text for ref, item in confirmed.items()}
     review_payload = {}
@@ -229,7 +236,13 @@ def build(
         gaps.extend(selection.gap_focuses)
         if review_payload:
             judgement, checker = task_editor.verify(
-                plan.checker, task_id, originals, review_payload, caveats, truncated
+                plan.checker,
+                task_id,
+                originals,
+                review_payload,
+                caveats,
+                truncated,
+                approved_topic=approved_topic,
             )
             trace.append(checker)
             review = judgement.judgements
@@ -277,6 +290,7 @@ def build(
             {
                 "original_excerpts": [item.model_dump(mode="json") for item in excerpts.values()],
                 "confirmed_records": review_payload,
+                "approved_topic": approved_topic,
                 "context_caveats": caveats,
                 "perspective_digest": digest(perspectives.model_dump(mode="json"))
                 if perspectives
