@@ -1,0 +1,84 @@
+{
+  "1": {
+    "summary": [
+      "C1",
+      "M2",
+      "M3",
+      "M1"
+    ],
+    "question_focuses": [
+      "access",
+      "impact",
+      "ambiguity"
+    ],
+    "gap_focuses": [
+      "access",
+      "procedure",
+      "scope"
+    ],
+    "variants": [
+      {
+        "style": "brief",
+        "claims": [
+          "C1",
+          "M1"
+        ]
+      },
+      {
+        "style": "detailed",
+        "claims": [
+          "C1",
+          "M2",
+          "M3",
+          "M1"
+        ]
+      }
+    ]
+  },
+  "3": {
+    "summary": [
+      "M1",
+      "C1"
+    ],
+    "question_focuses": [
+      "timing",
+      "impact"
+    ],
+    "gap_focuses": [
+      "timing",
+      "impact",
+      "scope"
+    ],
+    "variants": [
+      {
+        "style": "brief",
+        "claims": [
+          "M1",
+          "C1"
+        ]
+      }
+    ]
+  },
+  "4": {
+    "summary": [
+      "M1"
+    ],
+    "question_focuses": [
+      "evidence",
+      "timing"
+    ],
+    "gap_focuses": [
+      "evidence",
+      "timing",
+      "ambiguity"
+    ],
+    "variants": [
+      {
+        "style": "brief",
+        "claims": [
+          "M1"
+        ]
+      }
+    ]
+  }
+}

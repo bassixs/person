@@ -2,6 +2,7 @@
 
 import json
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
@@ -66,7 +67,7 @@ def _start(api, topic, *, personas=(), key=None, prepare=True):
     return f"/api/v1/tasks/{response.json()['id']}"
 
 
-def _transport(monkeypatch, mode, *, after_selection=None):
+def _transport(monkeypatch, mode, *, after_selection=None, captured_editor=None):
     settings = get_settings()
     monkeypatch.setattr(settings, "llm_json_mode", True)
     monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid/v1")
@@ -108,6 +109,11 @@ def _transport(monkeypatch, mode, *, after_selection=None):
             stage, cost = "verify", 0.3
             assert payload["original_excerpts"] == {"M1": ORIGINAL}
             assert payload["truncated_excerpts"] == []
+            assert payload["allowed_source_ids"] == {"judgements[].ref": ["C1"]}
+            schema = payload["response_schema"]
+            assert schema["$defs"]["Judgement"]["properties"]["ref"]["enum"] == ["C1"]
+            assert schema["properties"]["judgements"]["minItems"] == 1
+            assert schema["properties"]["judgements"]["maxItems"] == 1
             assert payload["records_to_verify"]["C1"]["text"] == FACT
             assert payload["records_to_verify"]["C1"]["sources"][0]["url"] == SOURCE
             assert any(DISPUTED in caveat for caveat in payload["context_caveats"])
@@ -122,12 +128,22 @@ def _transport(monkeypatch, mode, *, after_selection=None):
             }
             if mode == "incomplete":
                 output = {"judgements": []}
+            if mode == "wrong_ref":
+                output["judgements"][0]["ref"] = "M1"
+            if mode == "duplicate_ref":
+                output["judgements"] *= 2
         elif "confirmed_records" in payload:
             stage, cost = "edit", 0.2
             assert DISPUTED not in content and HYPOTHESIS not in content
             assert "analytical_lenses" not in payload
             refs = list(payload["confirmed_records"])
-            assert refs in (["C1"], [])
+            assert refs == ["C1"]
+            assert payload["allowed_source_ids"] == {"summary": ["M1"], "variants[].claims": refs}
+            schema = payload["response_schema"]
+            assert schema["properties"]["summary"]["items"]["enum"] == ["M1"]
+            assert (
+                schema["$defs"]["VariantSelection"]["properties"]["claims"]["items"]["enum"] == refs
+            )
             output = {
                 "summary": ["M1"],
                 "question_focuses": ["timing"],
@@ -136,6 +152,8 @@ def _transport(monkeypatch, mode, *, after_selection=None):
                 if refs
                 else [],
             }
+            if captured_editor is not None:
+                output = captured_editor
             if mode == "invented":
                 output["variants"][0]["claims"] = ["C9"]
             if after_selection is not None:
@@ -281,7 +299,9 @@ def test_checked_result_versions_authorship_cost_and_replay(
         ("mismatch", "failed", 3),
         ("lost", "unknown", 3),
         ("conflict", "done", 3),
-        ("no_evidence", "done", 2),
+        ("wrong_ref", "failed", 3),
+        ("duplicate_ref", "failed", 3),
+        ("no_evidence", "done", 1),
         ("legacy", "done", 1),
     ],
 )
@@ -307,6 +327,30 @@ def test_unverified_records_never_make_an_explanation(
         assert result["cost_uncertain"]
     jobs.execute_job(operation)
     assert len(calls) == count
+
+
+@pytest.mark.parametrize(("scenario", "has_confirmed"), [("1", True), ("3", True), ("4", False)])
+def test_captured_editor_responses_never_create_unverified_drafts(
+    client_for, dispatched, monkeypatch, scenario, has_confirmed
+):
+    source = Path(__file__).with_name("fixtures") / "r63_editor_responses.json"
+    captured = json.loads(source.read_text(encoding="utf-8"))[scenario]
+    editor = client_for("editor@example.invalid", ["editor"])
+    topic, _, _ = _topic(editor, confirmed=has_confirmed)
+    calls = _transport(monkeypatch, "captured", captured_editor=captured)
+    path = _start(editor, topic)
+    jobs.execute_job(dispatched[0])
+    task = editor.get(path).json()
+    if has_confirmed:
+        assert calls == ["card", "edit"]
+        assert task["operation"]["reason_code"] == "invalid_result"
+        assert task["output"] is None
+    else:
+        assert calls == ["card"]
+        assert task["operation"]["state"] == "done"
+        assert task["output_status"] == "insufficient_evidence"
+        assert task["output"]["confirmed"] == task["output"]["variants"] == []
+        assert persona_analyst.QUESTIONS["responsibility"] in task["output"]["questions"]
 
 
 def test_changed_claim_blocks_checker_before_transport(client_for, dispatched, monkeypatch):

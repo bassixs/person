@@ -215,6 +215,9 @@ def build(
     elif context.status == "topic_selection_required":
         status = "topic_selection_required"
         warnings.append(Warning(code="ambiguous_topic"))
+    elif not confirmed:
+        status = "insufficient_evidence"
+        questions.extend(("timing", "responsibility"))
     elif plan is None:
         status = "model_unavailable"
         warnings.append(Warning(code="model_unavailable"))
