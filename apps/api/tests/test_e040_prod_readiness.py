@@ -6,8 +6,11 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from redis import Redis
 
+from app.celery_app import app as celery_app
 from app.celery_app import service_probe
+from app.jobs import LONG_QUEUE, SERVICE_QUEUE
 from scripts import queue_ready as check
 
 
@@ -28,7 +31,7 @@ def test_check_closed_and_restore_mismatch(monkeypatch):
 
 def test_service_probe_only_acknowledges_the_uuid(monkeypatch):
     redis = Mock()
-    monkeypatch.setattr(check.Redis, "from_url", redis)
+    monkeypatch.setattr(Redis, "from_url", redis)
     nonce = str(uuid4())
     service_probe.push_request(hostname="service@service")
     try:
@@ -48,7 +51,7 @@ def test_service_probe_only_acknowledges_the_uuid(monkeypatch):
 )
 def test_transport_probe_requires_all_evidence(monkeypatch, fault):
     broker = Mock()
-    monkeypatch.setattr(check.Redis, "from_url", lambda *a, **kw: broker)
+    monkeypatch.setattr(Redis, "from_url", lambda *a, **kw: broker)
     broker.ping.return_value = fault != "redis"
     config = {
         "appendonly": "yes",
@@ -68,15 +71,15 @@ def test_transport_probe_requires_all_evidence(monkeypatch, fault):
         return None if fault == "no_ack" else "service@service"
 
     broker.get.side_effect = receipt
-    monkeypatch.setattr(check.app, "send_task", send)
+    monkeypatch.setattr(celery_app, "send_task", send)
     inspector = Mock()
-    monkeypatch.setattr(check.app.control, "inspect", lambda **kw: inspector)
-    nodes = {"long@long": check.LONG_QUEUE, "service@service": check.SERVICE_QUEUE}
+    monkeypatch.setattr(celery_app.control, "inspect", lambda **kw: inspector)
+    nodes = {"long@long": LONG_QUEUE, "service@service": SERVICE_QUEUE}
     inspector.ping.return_value = {n: {"ok": "pong"} for n in nodes}
     if fault == "missing_worker":
         del inspector.ping.return_value["service@service"]
     if fault == "wrong_queue":
-        nodes["service@service"] = check.LONG_QUEUE
+        nodes["service@service"] = LONG_QUEUE
     inspector.active_queues.return_value = {n: [{"name": q}] for n, q in nodes.items()}
     start = datetime.now(UTC)
     seconds = count()
