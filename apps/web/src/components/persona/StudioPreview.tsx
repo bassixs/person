@@ -28,7 +28,7 @@ const sourceLabel = (kind?: "source" | "hypothesis" | "unknown") => kind ? { sou
 
 function getChanges(result: StudioResult, version: VersionDetail | undefined, mode: ProfileMode, protectedPaths: string[], schema: PassportSchema) {
   const passport = version?.passport;
-  const portrait = result.portrait_fragments?.map((fragment) => fragment.text).join("\n");
+  const portrait = result.portrait_fragments?.map((fragment) => fragment.text).join("");
   const mark = (path: string) => mode === "complete" && protectedPaths.includes(path);
   const items: Change[] = [];
   if (portrait) items.push({ path: "portrait", before: passport?.portrait?.text ?? "", after: portrait, protected: mark("portrait") });
