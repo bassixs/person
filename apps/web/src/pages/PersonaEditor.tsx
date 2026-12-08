@@ -17,7 +17,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { AccessDenied } from "../components/AccessDenied";
 import { canReadPersonas } from "../lib/permissions";
 import { useAuth } from "../lib/auth";
@@ -25,7 +25,7 @@ import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoad
 import { blocksOperationStart, OPERATION_LABEL, operationBusy } from "../components/OperationStatus";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { useUnsavedChanges } from "../lib/useUnsavedChanges";
-import { ApiError, get, post, put } from "../api/client";
+import { ApiError, get, IS_DEMO, post, put } from "../api/client";
 import type {
   ActivationCheck,
   AuditEvent,
@@ -38,18 +38,21 @@ import type {
 } from "../api/types";
 import { useAmbient } from "../components/Ambient";
 import { FieldEditor } from "../components/passport/FieldEditor";
+import { StudioPortrait } from "../components/persona/StudioPortrait";
+import { StudioChecks } from "../components/persona/StudioChecks";
 import { ProfileTab } from "../components/persona/Profile";
 import { InterviewTab, ProposalsTab } from "../components/persona/AiWork";
 import { LabStatusBlock, LabTab, useLab } from "../components/persona/Lab";
 import { FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
 import { Modal, PersonaAvatar, StatusBadge } from "../components/ui";
-import { sectionStats } from "../lib/passport";
+import { sectionStats, TRAITS, traitKeys } from "../lib/passport";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
 
-type Tab = "profile" | "passport" | "interview" | "proposals" | "tests" | "versions";
+type Tab = "studio" | "profile" | "passport" | "interview" | "proposals" | "tests" | "versions";
 const TABS: { key: Tab; label: string }[] = [
-  { key: "passport", label: "Паспорт" },
-  { key: "profile", label: "Черновик ИИ" },
+  { key: "studio", label: "Цельный профиль" },
+  { key: "passport", label: "Расширенный паспорт" },
+  { key: "profile", label: "Формирование ИИ" },
   { key: "interview", label: "Интервью" },
   { key: "proposals", label: "Предложения" },
   { key: "tests", label: "Тесты" },
@@ -167,7 +170,7 @@ function ActivationDialog({ persona, version, open, onOpenChange }: { persona: P
           ) : (
             <p className="text-sm text-success">Блокирующих условий нет.</p>
           )}
-          <FinalCheckBlock persona={persona} canRun={persona.capabilities.can_edit && version.state === "draft"} />
+          <FinalCheckBlock persona={persona} canRun={IS_DEMO && persona.capabilities.can_edit && version.state === "draft"} />
           <LabStatusBlock persona={persona} />
           <p className="text-xs text-muted">
             После активации версия станет неизменной; следующий цикл правок пойдёт в новый черновик.
@@ -198,7 +201,12 @@ function PersonaEditor({ id }: { id: string }) {
   const { can } = useAuth();
   const readAll = can("persona.read_all");
   const qc = useQueryClient();
-  const [tab, setTab] = useState<Tab>("passport");
+  const [params] = useSearchParams();
+  const initialRun = params.get("profileRun") ?? undefined;
+  const initialFailure = params.get("prepare") === "failed";
+  const [tab, setTab] = useState<Tab>(() => params.get("view") === "passport" || IS_DEMO
+    ? "passport" : readAll && (initialRun || initialFailure) ? "profile" : "studio");
+  const [finding, setFinding] = useState<string | null>(null);
   const [section, setSection] = useState("legend");
   const [versionId, setVersionId] = useState<string | null>(null);
   const [pendingVersion, setPendingVersion] = useState<string | null>(null);
@@ -230,7 +238,7 @@ function PersonaEditor({ id }: { id: string }) {
   const currentEdit = edit?.versionId === vid ? edit : null;
   const dirty = !!currentEdit;
   const local = v ? currentEdit?.passport ?? v.passport : null;
-  const readOnly = fieldApplying || !schema.data?.sections.length || editorDataUnavailable(schema.error)
+  const readOnly = fieldApplying || p?.status === "archived" || p?.status === "suspended" || !schema.data?.sections.length || editorDataUnavailable(schema.error)
     || !p?.capabilities.can_edit || v?.state !== "draft";
 
   const save = useMutation({
@@ -262,12 +270,13 @@ function PersonaEditor({ id }: { id: string }) {
   const newVersion = useMutation({
     mutationFn: () => post<VersionDetail>(`/personas/${id}/versions`),
     onSuccess: (d) => {
+      qc.setQueryData(["persona-version", d.id], d);
       qc.invalidateQueries({ queryKey: ["persona", id] });
       setVersionId(d.id);
     },
   });
 
-  const validations = useValidations(id, readAll);
+  const validations = useValidations(id, readAll, tab !== "studio");
   const submit = useMutation({
     mutationFn: () => post<PersonaDetail>(`/personas/${id}/submit`, { version_id: v!.id }),
     onSuccess: () => {
@@ -353,6 +362,18 @@ function PersonaEditor({ id }: { id: string }) {
       onSave={() => save.mutate(undefined, { onSuccess: () => { if (pendingVersion) { setVersionId(pendingVersion); setPendingVersion(null); } else blocker.proceed?.(); } })}
     />
   );
+  useEffect(() => {
+    if (!finding) return;
+    const target = document.getElementById(finding === "portrait" ? "studio-portrait"
+      : finding.startsWith("traits.") ? "studio-trait-" + finding.split(".")[1]
+      : "passport-field-" + finding) ?? document.getElementById("sec-title");
+    target?.scrollIntoView?.({ block: "nearest" });
+    if (target instanceof HTMLElement) {
+      if (!target.matches("textarea, input, button")) target.tabIndex = -1;
+      target.focus();
+    }
+    setFinding(null);
+  }, [finding, tab, section]);
   const sch = editorDataUnavailable(schema.error) ? undefined : schema.data;
   const personaState = <EditorLoadState resource="карточку личности" query={persona} empty={p ? undefined : "Карточка личности недоступна"} />;
   const schemaState = <EditorLoadState resource="схему паспорта" query={schema} empty={sch?.sections.length ? undefined : "Схема паспорта отсутствует"} />;
@@ -369,6 +390,22 @@ function PersonaEditor({ id }: { id: string }) {
 
   const sec = sch.sections.find((s) => s.key === section) ?? sch.sections[0];
   const legend = p.source_materials.find((m) => m.kind === "original_legend")?.content;
+
+  const updatePassport = (passport: Passport) => {
+    if (!v || readOnly) return;
+    setEdit({ versionId: v.id, revision: currentEdit?.revision ?? v.revision, passport });
+  };
+  const openFinding = (path: string) => {
+    const key = path.split(".")[0];
+    if (key === "portrait" || key === "traits") setTab("studio");
+    else if (sch.sections.some((section) => section.key === key)) {
+      setSection(key);
+      setTab("passport");
+    } else {
+      setTab("passport");
+    }
+    setFinding(path);
+  };
 
   const updateField = (fkey: string, f: PassportField) => {
     if (!local || !v) return;
@@ -480,7 +517,7 @@ function PersonaEditor({ id }: { id: string }) {
               <GitBranchPlus className="h-4 w-4" /> Новая версия
             </button>
           )}
-          {p.capabilities.can_edit && <button
+          {tab === "passport" && p.capabilities.can_edit && <button
             className="btn-secondary"
             disabled={!p.ai_configured || readOnly || dirty || !validations.isSuccess || startCheck.isPending || checkBusy || checkBlocked}
             aria-describedby={heldReason ? "passport-check-hold-reason" : undefined}
@@ -489,7 +526,7 @@ function PersonaEditor({ id }: { id: string }) {
           >
             <ShieldCheck className="h-4 w-4" /> {checkLabel}
           </button>}
-          {heldReason && (
+          {tab === "passport" && heldReason && (
             <p id="passport-check-hold-reason" className="col-span-full basis-full text-xs text-warning" role="status">
               {!p.capabilities.can_edit && <>{OPERATION_LABEL.held}. </>}
               {heldReason}
@@ -546,7 +583,7 @@ function PersonaEditor({ id }: { id: string }) {
           </button>
           {currentEdit && <button className="btn-secondary btn-sm" onClick={() => void navigator.clipboard.writeText(JSON.stringify(currentEdit.passport, null, 2))}>Скопировать мои правки</button>}
           {currentEdit && <button className="btn-secondary btn-sm" disabled={!conflictLoaded} onClick={() => { if (window.confirm("Заменить ваши несохранённые правки актуальной версией?")) { setEdit(null); setConflict(null); } }}>Отбросить мои правки</button>}
-          {conflictLoaded && v && <details className="basis-full text-sm"><summary className="disclosure font-semibold">Посмотреть актуальную версию</summary>{sch.sections.map((section) => <div key={section.key} className="mt-3"><h3 className="font-medium">{section.title}</h3>{section.fields.map((field) => { const value = v.passport.sections[section.key]?.fields[field.key]?.value; return <p key={field.key}>{field.label}: {Array.isArray(value) ? value.join(", ") : value || "Не заполнено"}</p>; })}{v.passport.sections[section.key]?.narrative && <p>Описание: {v.passport.sections[section.key].narrative}</p>}</div>)}</details>}
+          {conflictLoaded && v && <details className="basis-full text-sm"><summary className="disclosure font-semibold">Посмотреть актуальную версию</summary>{v.passport.portrait && <p className="mt-2 whitespace-pre-wrap break-words">{v.passport.portrait.text}</p>}{v.passport.traits && <ul className="mt-2">{traitKeys.map((key) => <li key={key}>{TRAITS[key].label}: {v.passport.traits?.[key]?.value ?? "Не определено"}</li>)}</ul>}{sch.sections.map((section) => <div key={section.key} className="mt-3"><h3 className="font-medium">{section.title}</h3>{section.fields.map((field) => { const value = v.passport.sections[section.key]?.fields[field.key]?.value; return <p key={field.key}>{field.label}: {Array.isArray(value) ? value.join(", ") : value || "Не заполнено"}</p>; })}{v.passport.sections[section.key]?.narrative && <p>Описание: {v.passport.sections[section.key].narrative}</p>}</div>)}</details>}
         </div>
       )}
       {submit.error && (
@@ -571,7 +608,7 @@ function PersonaEditor({ id }: { id: string }) {
         const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
         event.preventDefault(); tabs[next]?.focus(); tabs[next]?.click();
       }}>
-        {TABS.filter((t) => readAll || t.key === "passport").map((t) => (
+        {TABS.filter((t) => (readAll || t.key === "passport" || t.key === "studio") && (!IS_DEMO || t.key !== "studio")).map((t) => (
           <button
             key={t.key}
             role="tab"
@@ -592,6 +629,23 @@ function PersonaEditor({ id }: { id: string }) {
       </div>
 
       <div role="tabpanel" id={`persona-panel-${tab}`} aria-labelledby={`persona-tab-${tab}`}>
+      {tab === "studio" && <div className="space-y-5">
+        <EditorLoadState resource="версию паспорта" query={version} empty={local ? undefined : "Версия паспорта отсутствует"} />
+        {v && local && <>
+          {readAll && <div className="flex flex-wrap gap-2">
+            {p.capabilities.can_edit && <button className="btn-secondary" onClick={() => setTab("profile")}>Сформировать профиль с ИИ</button>}
+            <a className="btn-ghost" href="#studio-checks">К проверкам</a>
+          </div>}
+          <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+            <StudioPortrait passport={local} saved={v.passport} legend={legend} readOnly={readOnly} onChange={updatePassport} />
+            {readAll && <StudioChecks key={v.id} personaId={id} version={v} schema={sch}
+              validations={validations.error ? undefined : validations.data} dirty={dirty}
+              allowStart={!readOnly && p.ai_configured && !save.isPending}
+              allowReplay={p.capabilities.can_edit && !fieldApplying && !save.isPending}
+              onFinding={openFinding} onTests={() => setTab("tests")} />}
+          </div>
+        </>}
+      </div>}
       {tab === "passport" && (
         <div className="mb-4 flex gap-2 xl:hidden">
           <button className="btn-secondary h-auto min-h-10 min-w-0 flex-1 justify-start py-2 lg:hidden" onClick={() => setDrawer("nav")}>
@@ -625,8 +679,7 @@ function PersonaEditor({ id }: { id: string }) {
                   <p className="mt-1 text-sm text-muted">{sec.description}</p>
                 </div>
                 {sec.fields.map((f) => (
-                  <FieldEditor
-                    key={`${sec.key}.${f.key}`}
+                  <div key={f.key} id={"passport-field-" + sec.key + "." + f.key}><FieldEditor
                     sectionKey={sec.key}
                     meta={f}
                     schema={sch}
@@ -639,20 +692,20 @@ function PersonaEditor({ id }: { id: string }) {
                       dirty, configured: p.ai_configured, busy: fieldApplying || save.isPending,
                       onApply: applyFieldSuggestion,
                     } : undefined}
-                  />
+                  /></div>
                 ))}
                 <div className="rounded-ui border border-line bg-canvas/40 p-4">
                   <label htmlFor="narrative" className="text-sm font-semibold text-fg">
                     Развёрнутое описание раздела
                   </label>
                   <p className="mb-2 mt-0.5 text-xs text-muted">Нарратив дополняет структурированные поля. Не превращайте неизвестное в факт.</p>
-                  <textarea
+                  <div id={"passport-field-" + sec.key + ".narrative"}><textarea
                     id="narrative"
                     className="input min-h-[180px] resize-y leading-relaxed"
                     value={local.sections[sec.key].narrative}
                     onChange={(e) => updateNarrative(e.target.value)}
                     readOnly={readOnly}
-                  />
+                  /></div>
                 </div>
               </>
             )}
@@ -683,7 +736,8 @@ function PersonaEditor({ id }: { id: string }) {
         </div>
       )}
 
-      {readAll && tab === "profile" && <ProfileTab persona={p} schema={sch} version={v} dirty={dirty} busy={fieldApplying || save.isPending} setBusy={setFieldApplying} />}
+      {readAll && tab === "profile" && <ProfileTab persona={p} schema={sch} version={v} dirty={dirty} busy={fieldApplying || save.isPending} setBusy={setFieldApplying}
+        studio={IS_DEMO ? undefined : { initialRun, initialFailure, onApplied: setVersionId, onFinding: openFinding }} />}
       {readAll && tab === "interview" && <InterviewTab persona={p} sch={sch} onProposals={() => setTab("proposals")} />}
       {readAll && tab === "proposals" && (
         <>
@@ -691,7 +745,7 @@ function PersonaEditor({ id }: { id: string }) {
           <ProposalsTab persona={p} sch={sch} version={v} dirty={dirty} />
         </>
       )}
-      {readAll && tab === "tests" && <LabTab persona={p} dirty={dirty} />}
+      {readAll && tab === "tests" && <LabTab persona={p} dirty={dirty} allowStart={IS_DEMO} />}
       {readAll && tab === "versions" && (
         <div className="grid gap-5 lg:grid-cols-2">
           <section className="panel p-5">

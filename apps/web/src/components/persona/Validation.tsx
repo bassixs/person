@@ -15,12 +15,12 @@ import { fieldMeta } from "./AiWork";
 
 const busy = (r?: ValidationRun) => operationBusy(r, r?.status === "queued" || r?.status === "running");
 
-export function useValidations(personaId: string, enabled = true) {
+export function useValidations(personaId: string, enabled = true, poll = true) {
   return useQuery({
     queryKey: ["validations", personaId],
     enabled,
     queryFn: () => get<ValidationRun[]>(`/personas/${personaId}/validations`),
-    refetchInterval: (q) => pollOperations((q.state.data ?? []).some(busy), q.state.error),
+    refetchInterval: (q) => pollOperations(poll && (q.state.data ?? []).some(busy), q.state.error),
   });
 }
 

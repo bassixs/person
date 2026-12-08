@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { OperationState, ValidationRun } from "../api/types";
@@ -38,7 +38,7 @@ function run(status: ValidationRun["status"], state?: OperationState, extra: Par
   };
 }
 
-function setup(response: ValidationRun[] | Promise<ValidationRun[]>, canEdit = true) {
+function setup(response: ValidationRun[] | Promise<ValidationRun[]>, canEdit = true, initialPath = "/personas/persona-1?view=passport") {
   fetchMock.mockImplementation(async (url, options) => {
     if (options?.method === "POST") return json({ error: { code: "test_denied", message: "Fixture" } }, 403);
     switch (url) {
@@ -59,7 +59,7 @@ function setup(response: ValidationRun[] | Promise<ValidationRun[]>, canEdit = t
   const router = createMemoryRouter([
     { path: "/personas/:id", element: <PersonaEditorPage /> },
     { path: "/personas", element: <p>Каталог</p> },
-  ], { initialEntries: ["/personas/persona-1"] });
+  ], { initialEntries: [initialPath] });
   return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
 }
 
@@ -212,4 +212,68 @@ it("сохраняет поздний ввод при завершении от�
   await waitFor(() => expect(writes().filter(([, options]) => options?.method === "PUT")).toHaveLength(2));
   const second = writes().filter(([, options]) => options?.method === "PUT")[1][1];
   expect(JSON.parse(String(second?.body))).toMatchObject({ expected_revision: 3, passport: { sections: { legend: { narrative: "Более поздняя правка" } } } });
+});
+
+it("показывает цельный профиль v1, различает неизвестное и 3 и сохраняет общий черновик при 409", async () => {
+  setup([], true, "/personas/persona-1");
+  const original = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((url, options) => {
+    if (options?.method === "PUT") return Promise.resolve(json({ error: { code: "revision_conflict", message: "Черновик изменился" } }, 409));
+    if (url === path + "/lab") return Promise.resolve(json({ runs: [] }));
+    if (url === path + "/profile-runs?limit=20") return Promise.resolve(json([]));
+    return original(url, options);
+  });
+  const portrait = await screen.findByLabelText("Текст профиля");
+  const trait = screen.getByRole("group", { name: "Прямолинейность" });
+  expect(within(trait).getByRole("radio", { name: "Не определено" })).toBeChecked();
+  fireEvent.click(within(trait).getByRole("radio", { name: "3" }));
+  fireEvent.change(portrait, { target: { value: "Синтетическое цельное описание" } });
+  fireEvent.click(screen.getByRole("tab", { name: "Расширенный паспорт" }));
+  fireEvent.change(await screen.findByLabelText("Развёрнутое описание раздела"), { target: { value: "Ручной текст раздела" } });
+  fireEvent.click(screen.getByRole("tab", { name: "Цельный профиль" }));
+  expect(screen.getByLabelText("Текст профиля")).toHaveValue("Синтетическое цельное описание");
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(await screen.findByText("Черновик изменился")).toBeVisible();
+  expect(screen.getByLabelText("Текст профиля")).toHaveValue("Синтетическое цельное описание");
+  expect(within(screen.getByRole("group", { name: "Прямолинейность" })).getByRole("radio", { name: "3" })).toBeChecked();
+  const [[, options]] = writes();
+  expect(JSON.parse(String(options?.body))).toMatchObject({ expected_revision: 1, passport: {
+    schema_version: 2, portrait: { text: "Синтетическое цельное описание", blocks: [] },
+    sections: { legend: { narrative: "Ручной текст раздела" } },
+    traits: { directness: { value: 3 }, empathy: { value: null, certainty: "unknown" } },
+  } });
+});
+
+it("одним действием принимает пару проверок и показывает их отдельные состояния", async () => {
+  setup([], true, "/personas/persona-1");
+  const original = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((url, options) => {
+    if (url === path + "/passport-checks") return Promise.resolve(json({
+      version_id: version.id, content_hash: version.content_hash, final_run_id: "final", lab_run_id: "lab",
+    }, 202));
+    if (url === path + "/validations/final") return Promise.resolve(json(run("done", "done", { id: "final", kind: "final", summary: "Финальный отчёт готов" })));
+    if (url === path + "/lab/runs/lab") return Promise.resolve(json({ ...run("running", "running", { id: "lab" }), results: [] }));
+    if (url === path + "/lab") return Promise.resolve(json({ runs: [] }));
+    if (url === path + "/profile-runs?limit=20") return Promise.resolve(json([]));
+    if (String(url).startsWith(path + "/activation-check")) return Promise.resolve(json({
+      version_id: version.id, content_hash: version.content_hash, blockers: [{ code: "lab_missing", message: "Лабораторный отчёт ещё не получен" }],
+    }));
+    return original(url, options);
+  });
+  const check = await screen.findByRole("button", { name: "Проверить паспорт" });
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(check);
+  expect(await screen.findByText("Финальный отчёт готов")).toBeVisible();
+  expect(screen.getByText("Выполняется")).toBeVisible();
+  expect(await screen.findByText("Лабораторный отчёт ещё не получен")).toBeVisible();
+  const [[url, options]] = writes();
+  expect(url).toBe(path + "/passport-checks");
+  expect(JSON.parse(String(options?.body))).toEqual({ version_id: version.id, expected_revision: 1 });
+  expect(new Headers(options?.headers).get("Idempotency-Key")).toMatch(/^[a-f0-9-]{36}$/);
+  fireEvent.change(screen.getByLabelText("Текст профиля"), { target: { value: "Новая ручная правка" } });
+  expect(screen.getAllByText(/Отчёт неактуален/)).toHaveLength(2);
+  expect(check).toBeDisabled();
+  expect(writes()).toHaveLength(1);
 });

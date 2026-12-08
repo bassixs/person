@@ -75,7 +75,7 @@ function ResultRow({ r, baseline }: { r: LabResult; baseline?: LabResult }) {
   );
 }
 
-export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: boolean }) {
+export function LabTab({ persona, dirty, allowStart = true }: { persona: PersonaDetail; dirty: boolean; allowStart?: boolean }) {
   const q = useLab(persona.id);
   const start = useStartLab(persona.id);
   const [runId, setRunId] = useState<string | null>(null);
@@ -84,7 +84,7 @@ export function LabTab({ persona, dirty }: { persona: PersonaDetail; dirty: bool
   const data = q.data;
   const run = data.runs.find((item) => item.id === runId) ?? data.runs[0];
   const running = busy(data.runs[0]);
-  const canRun = persona.capabilities.can_edit && !!persona.draft_version && persona.ai_configured;
+  const canRun = allowStart && persona.capabilities.can_edit && !!persona.draft_version && persona.ai_configured;
   const base = data.baseline && data.baseline.id !== run?.id ? Object.fromEntries(data.baseline.results.map((r) => [r.case_key, r])) : {};
 
   return (

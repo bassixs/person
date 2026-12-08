@@ -150,9 +150,22 @@ export interface PassportSection {
   narrative: string;
 }
 
+export type TraitKey = "directness" | "emotionality" | "accommodation" | "sociability" | "humor" | "impulsivity" | "empathy" | "openness";
+export type TraitValue = 1 | 2 | 3 | 4 | 5;
+export interface PassportTrait extends Omit<PassportField, "value"> {
+  value: TraitValue | null;
+  rationale: string;
+}
+export interface PassportPortrait {
+  text: string;
+  blocks: { start: number; end: number; kind: "source" | "hypothesis" | "editor"; paths: string[] }[];
+}
+
 export interface Passport {
   schema_version: number;
   sections: Record<string, PassportSection>;
+  portrait?: PassportPortrait;
+  traits?: Record<TraitKey, PassportTrait>;
 }
 
 export interface SectionCompleteness {

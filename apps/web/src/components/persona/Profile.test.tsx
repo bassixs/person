@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -10,12 +11,12 @@ vi.mock("../../lib/auth", () => ({ useAuth: () => ({ me: { id: "editor" }, can: 
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), get: vi.fn(), post: vi.fn(), postOperationIntent: vi.fn(), pendingOperationIntent: vi.fn(() => null) }));
 const schema = fixtures.schema as PassportSchema;
 const version = { id: "version-1", revision: 1, state: "draft", passport: fixtures.seed[0].passport } as unknown as VersionDetail;
-const persona = { id: "persona-1", capabilities: { can_edit: true }, source_materials: [{ kind: "original_legend" }] } as PersonaDetail;
+const persona = { id: "persona-1", ai_configured: true, capabilities: { can_edit: true }, source_materials: [{ kind: "original_legend" }] } as PersonaDetail;
 const result = { id: "run-1", version_id: version.id, base_revision: 1, sections: ["legend", "family"], protected_paths: ["legend.occupation"], skill_draft_revision: null, status: "done", operation: null, created_at: "2026-01-01T12:00:00Z", review: null, result: { sections: { legend: { fields: { age_range: { kind: "source", value: "45 лет", quote: "45 лет" }, occupation: { kind: "hypothesis", value: "Учитель", quote: null } }, narrative_hypothesis: "Живёт в городе" }, family: { fields: { household: { kind: "unknown", value: null, quote: null } }, narrative_hypothesis: null } }, unknown_paths: ["family.household"], conflicts: [{ paths: ["legend.occupation"], text: "Разные сведения о работе" }], questions: [{ paths: ["family.household"], text: "Где живёт?" }] } };
 const clients: QueryClient[] = [];
-function setup(dirty = false, v = version) {
+function setup(dirty = false, v = version, studio?: ComponentProps<typeof ProfileTab>["studio"]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }); clients.push(client);
-  return render(<QueryClientProvider client={client}><ProfileTab persona={persona} schema={schema} version={v} dirty={dirty} busy={false} setBusy={vi.fn()} /></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><ProfileTab persona={persona} schema={schema} version={v} dirty={dirty} busy={false} setBusy={vi.fn()} studio={studio} /></QueryClientProvider>);
 }
 beforeEach(() => {
   vi.mocked(get).mockReset(); vi.mocked(post).mockReset(); vi.mocked(postOperationIntent).mockReset();
@@ -83,4 +84,56 @@ it("обновляет пустую историю без запроса нес�
   fireEvent.click(screen.getByText("Обновить данные"));
   await waitFor(() => expect(get).toHaveBeenCalledWith("/personas/persona-1/versions/version-1"));
   expect(get).not.toHaveBeenCalledWith("/personas/persona-1/profile-runs/undefined");
+});
+
+const studioRun = {
+  ...result, mode: "complete", result: { ...result.result,
+    portrait_fragments: [{ text: "Вариант цельного описания", kind: "source", paths: ["legend.age_range"] }],
+    traits: { directness: { value: 3, rationale: "Смешанные свидетельства", paths: ["legend.age_range"] } },
+  },
+};
+
+it("запрашивает оба режима с одной ревизией без выбора разделов", async () => {
+  vi.mocked(postOperationIntent).mockResolvedValue(studioRun);
+  setup(false, version, { onApplied: vi.fn(), onFinding: vi.fn() });
+  const complete = await screen.findByRole("button", { name: "Подготовить дополнение" });
+  await waitFor(() => expect(complete).toBeEnabled());
+  expect(postOperationIntent).not.toHaveBeenCalled();
+  fireEvent.click(complete);
+  await waitFor(() => expect(postOperationIntent).toHaveBeenLastCalledWith("editor", "/personas/persona-1/profile-runs", { body: { expected_revision: 1, version_id: "version-1", mode: "complete" } }));
+  fireEvent.click(screen.getByRole("button", { name: "Подготовить пересборку" }));
+  await waitFor(() => expect(postOperationIntent).toHaveBeenLastCalledWith("editor", "/personas/persona-1/profile-runs", { body: { expected_revision: 1, version_id: "version-1", mode: "rebuild" } }));
+});
+
+it("передаёт только выбранные пути и защищает ручное поле", async () => {
+  vi.mocked(get).mockImplementation(async (path) => path.endsWith("/profile-runs") ? [studioRun] : path.endsWith("/run-1") ? studioRun : version);
+  vi.mocked(post).mockResolvedValue({ revision: 2, applied_version_id: version.id, applied_revision: 2, applied_paths: ["portrait"], skipped_paths: {} });
+  const onApplied = vi.fn();
+  setup(false, version, { onApplied, onFinding: vi.fn() });
+  await screen.findByText("Вариант цельного описания");
+  fireEvent.click(screen.getByText(/Поля девяти разделов/));
+  expect(screen.getByRole("checkbox", { name: /Род занятий/ })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Снять выбор" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Цельное описание" }));
+  expect(screen.getAllByText(/Часть оснований не выбрана/)[0]).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Применить выбранное" }));
+  await waitFor(() => expect(onApplied).toHaveBeenCalledWith(version.id));
+  expect(post).toHaveBeenCalledWith("/personas/persona-1/profile-runs/run-1/apply", { expected_revision: 1, paths: ["portrait"] });
+});
+
+it("перед пересборкой сохраняет прежний паспорт до явного подтверждения", async () => {
+  const rebuild = { ...studioRun, mode: "rebuild" };
+  vi.mocked(get).mockImplementation(async (path) => path.endsWith("/profile-runs") ? [rebuild] : path.endsWith("/run-1") ? rebuild : { ...version, id: "replacement" });
+  vi.mocked(post).mockResolvedValue({ revision: 1, applied_version_id: "replacement", applied_revision: 1, applied_paths: ["portrait"], skipped_paths: {} });
+  const onApplied = vi.fn();
+  setup(false, version, { onApplied, onFinding: vi.fn() });
+  fireEvent.click(await screen.findByRole("button", { name: "Применить как новый черновик" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("Предыдущий паспорт целиком останется в истории");
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Применить как новый черновик" }));
+  fireEvent.click(screen.getByRole("button", { name: "Заменить черновик" }));
+  await waitFor(() => expect(onApplied).toHaveBeenCalledWith("replacement"));
+  expect(post).toHaveBeenCalledTimes(1);
 });
