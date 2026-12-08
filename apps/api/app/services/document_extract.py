@@ -22,6 +22,9 @@ def extract_upload(data: bytes, filename: str) -> Extracted:
         for key, value in os.environ.items()
         if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR"}
     }
+    creation_flags = 0
+    if sys.platform == "win32":
+        creation_flags = subprocess.CREATE_NO_WINDOW
     try:
         process = subprocess.run(
             [sys.executable, "-EB", "-m", "app.services.document_extract", filename],
@@ -32,7 +35,7 @@ def extract_upload(data: bytes, filename: str) -> Extracted:
             check=True,
             cwd=_API_ROOT,
             env=environment,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=creation_flags,
         )
         result = json.loads(process.stdout)
     except subprocess.TimeoutExpired as exc:
