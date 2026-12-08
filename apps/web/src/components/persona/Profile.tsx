@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, get, pendingOperationIntent, post, postOperationIntent } from "../../api/client";
 import type { OperationView, PassportSchema, PersonaDetail, VersionDetail } from "../../api/types";
 import { useAuth } from "../../lib/auth";
@@ -7,18 +7,21 @@ import { fmtDateTime } from "../../lib/format";
 import { EditorLoadState } from "../EditorLoadState";
 import { OperationLabel, OperationStatus, blocksOperationStart, operationBusy, operationError, pollOperations } from "../OperationStatus";
 import { fieldMeta } from "./AiWork";
+import { Modal } from "../ui";
+import { studioPathLabel } from "../../lib/passport";
+import { hasStudioSelection, StudioPreview, type ProfileMode, type ProfileReviewResult, type StudioResult } from "./StudioPreview";
 
-type Evidence = { kind: "source" | "hypothesis" | "unknown"; value: string | string[] | null; quote: string | null };
 type Finding = { paths: string[]; text: string };
-type Review = { revision: number; applied_paths: string[]; skipped_paths: Record<string, string> };
-type ProfileRun = {
+type Review = ProfileReviewResult;
+export type ProfileRun = {
+  mode?: ProfileMode | null;
   id: string; version_id: string; base_revision: number; sections: string[]; protected_paths: string[];
   skill_draft_revision: number | null; status: string; operation: OperationView | null; created_at: string;
   confirmed_cost_rub?: string; cost_uncertain?: boolean;
-  review: Review | null; result: { sections: Record<string, { fields: Record<string, Evidence>; narrative_hypothesis: string | null }>; unknown_paths: string[]; conflicts: Finding[]; questions: Finding[] } | null;
+  review: Review | null; result: StudioResult | null;
 };
-type StartBody = { version_id: string; expected_revision: number; sections?: string[] };
-const skipReason: Record<string, string> = { manual: "сохранена ручная правка", changed: "значение изменилось после запуска", source: "сохранено исходное сведение", unknown: "данных нет" };
+export type StartBody = { version_id: string; expected_revision: number; sections?: string[]; mode?: ProfileMode };
+const skipReason: Record<string, string> = { manual: "сохранена ручная правка", changed: "значение изменилось после запуска", source: "сохранено исходное сведение", unknown: "данных нет", unverified_source: "источник не подтвердил предложение" };
 const valueText = (value: string | string[] | null | undefined) => Array.isArray(value) ? value.join(", ") : value || "Не заполнено";
 function explain(error: unknown) {
   if (error instanceof ApiError) {
@@ -32,13 +35,24 @@ function explain(error: unknown) {
   return operationError(error, true);
 }
 
-export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
-  persona: PersonaDetail; schema: PassportSchema; version?: VersionDetail; dirty: boolean; busy: boolean; setBusy: (value: boolean) => void;
+interface StudioActions {
+  initialRun?: string;
+  initialFailure?: boolean;
+  onApplied: (versionId: string) => void;
+  onFinding: (path: string) => void;
+}
+
+export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, studio }: {
+  persona: PersonaDetail; schema: PassportSchema; version?: VersionDetail; dirty: boolean; busy: boolean; setBusy: (value: boolean) => void; studio?: StudioActions;
 }) {
   const { me } = useAuth();
   const qc = useQueryClient();
   const path = `/personas/${persona.id}/profile-runs`;
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(studio?.initialRun ?? null);
+  const [paths, setPaths] = useState<string[] | null>(null);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const applyLock = useRef(false);
+  const startLock = useRef(false);
   const [sections, setSections] = useState<string[]>([]);
   const [reviewUncertain, setReviewUncertain] = useState(false);
   const [notice, setNotice] = useState("");
@@ -50,10 +64,12 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
     if (!run) return;
     qc.setQueryData<ProfileRun[]>(["profile-runs", persona.id], (rows) => rows?.map((row) => row.id === run.id ? run : row));
   }, [run, qc, persona.id]);
-  const pending = me ? pendingOperationIntent<StartBody>(me.id, path)?.body : undefined;
-  const refreshVersion = async () => {
-    if (!version) return;
-    const updated = await get<VersionDetail>(`/personas/${persona.id}/versions/${version.id}`);
+  const intent = me ? pendingOperationIntent<StartBody>(me.id, path) : null;
+  const pending = intent?.body;
+  const matchingIntent = !!pending && pending.version_id === version?.id;
+  const refreshVersion = async (versionId = version?.id) => {
+    if (!versionId) return;
+    const updated = await get<VersionDetail>(`/personas/${persona.id}/versions/${versionId}`);
     qc.setQueryData(["persona-version", updated.id], updated);
     void qc.invalidateQueries({ queryKey: ["persona", persona.id] });
     void qc.invalidateQueries({ queryKey: ["persona-history", persona.id] });
@@ -61,25 +77,45 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
   };
   const start = useMutation({
     mutationFn: (body: StartBody) => postOperationIntent<ProfileRun>(me?.id ?? "", path, { body }),
-    onSuccess: (data) => { setSelectedId(data.id); setSections([]); setNotice("Подготовка поставлена в очередь. Можно продолжать работу."); qc.setQueryData(["profile-run", persona.id, data.id], data); void history.refetch(); },
+    retry: false,
+    onSettled: () => { startLock.current = false; },
+    onSuccess: (data) => { setSelectedId(data.id); setPaths(null); setSections([]); setNotice("Подготовка поставлена в очередь. Можно продолжать работу."); qc.setQueryData(["profile-run", persona.id, data.id], data); void history.refetch(); },
     onError: (error) => { if (error instanceof ApiError && error.code === "revision_conflict") void refreshVersion().catch(() => undefined); },
   });
   const apply = useMutation({
     mutationFn: async () => {
       if (!run || !version) throw new Error("Результат недоступен");
       setBusy(true);
-      return post<Review>(`${path}/${run.id}/apply`, { expected_revision: version.revision, sections });
+      return post<Review>(`${path}/${run.id}/apply`, {
+        expected_revision: version.revision,
+        ...(run.mode ? paths !== null ? { paths } : {} : { sections }),
+      });
     },
-    onSuccess: async () => {
+    retry: false,
+    onSettled: () => { applyLock.current = false; },
+    onSuccess: async (result) => {
       setReviewUncertain(true);
-      try { await refreshVersion(); await detail.refetch({ throwOnError: true }); setReviewUncertain(false); setNotice("Решение сохранено. Паспорт обновлён и остаётся черновиком."); void history.refetch(); }
-      catch { setNotice("Решение отправлено, но обновить данные не удалось. Повторите чтение результата и паспорта."); }
-      finally { setBusy(false); }
+      qc.setQueryData<ProfileRun>(["profile-run", persona.id, run?.id], (previous) => previous ? { ...previous, review: result } : previous);
+      if (result.applied_version_id) studio?.onApplied(result.applied_version_id);
+      try {
+        await refreshVersion(result.applied_version_id);
+        setReviewUncertain(false);
+        setNotice("Решение сохранено. Ревизия черновика: " + (result.applied_revision ?? result.revision) + ".");
+        void history.refetch();
+      } catch {
+        setNotice("Решение сохранено, но прочитать обновлённый паспорт не удалось. Нажмите «Обновить данные».");
+      } finally { setBusy(false); }
     },
     onError: async (error) => {
       if (error instanceof ApiError && (error.status === 0 || error.status === 408 || error.status >= 500 || error.code === "profile_already_applied")) {
         setReviewUncertain(true);
-        try { await detail.refetch({ throwOnError: true }); await refreshVersion(); setReviewUncertain(false); }
+        try {
+          const updated = await detail.refetch({ throwOnError: true });
+          const appliedVersion = updated.data?.review?.applied_version_id;
+          if (appliedVersion) studio?.onApplied(appliedVersion);
+          await refreshVersion(appliedVersion);
+          setReviewUncertain(false);
+        }
         catch { setNotice("Не удалось проверить результат применения. Повторите чтение перед новым решением."); }
       } else if (error instanceof ApiError && error.code === "revision_conflict") {
         try { await refreshVersion(); } catch { setNotice("Не удалось обновить паспорт. Повторите чтение."); setReviewUncertain(true); }
@@ -94,17 +130,60 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
   };
   const canEdit = persona.capabilities.can_edit && version?.state === "draft";
   const blocked = history.data?.some((r) => operationBusy(r, r.status === "queued" || r.status === "running") || blocksOperationStart(r));
-  const canStart = !!canEdit && !!version && !dirty && !busy && !start.isPending && !history.isLoading && !history.error && (!blocked || !!pending);
+  const canStart = !!canEdit && !!version && !dirty && !busy && !start.isPending && !history.isLoading && !history.error
+    && (!blocked || matchingIntent) && (!pending || matchingIntent) && !intent?.paymentUncertain
+    && (!studio || persona.ai_configured || matchingIntent);
   const legend = persona.source_materials.some((s) => s.kind === "original_legend");
-  const canApply = !!canEdit && !dirty && !busy && !detail.error && !reviewUncertain && !!run?.result && run.status === "done" && !run.review && run.skill_draft_revision == null && run.version_id === version?.id && sections.length > 0;
+  const applicable = !!canEdit && !dirty && !busy && !apply.isPending && !detail.error && !reviewUncertain
+    && !!run?.result && run.status === "done" && !run.review && run.skill_draft_revision == null && run.version_id === version?.id;
+  const canApply = applicable && (run?.mode
+    ? !!version && !!run.result && (paths?.length ?? Number(hasStudioSelection(run.result, version, run.mode, run.protected_paths, schema))) > 0
+    : sections.length > 0);
+  const doApply = () => {
+    if (!canApply || applyLock.current) return;
+    applyLock.current = true;
+    setConfirmRebuild(false);
+    apply.mutate();
+  };
+  const doStart = (body: StartBody) => {
+    if (!canStart || startLock.current) return;
+    startLock.current = true;
+    start.mutate(body);
+  };
   const startBody = (selected?: string[]): StartBody => pending ?? { version_id: version!.id, expected_revision: version!.revision, ...(selected ? { sections: selected } : {}) };
   return <div className="space-y-4">
-    <ProfileStartForm schema={schema} legend={legend} dirty={dirty} blocked={!!blocked} canEdit={!!canEdit}
-      canStart={canStart} pending={!!pending} onStart={(selected) => start.mutate(startBody(selected))} error={start.error} />
+    {studio ? <section className="panel space-y-3 p-4 sm:p-6">
+      <h2 className="text-lg font-semibold">Сформировать профиль</h2>
+      <p className="text-sm text-muted">Один запуск готовит цельное описание, характеристики и все девять разделов. Применение только после вашего просмотра. Запуск может быть платным.</p>
+      {studio.initialFailure && !history.data?.length && <p className="text-sm text-warning">Карточка создана. Не удалось подтвердить запуск формирования. Его можно повторить здесь.</p>}
+      {!legend && <p className="text-sm text-warning">Для формирования нужно исходное описание, сохранённое при создании личности.</p>}
+      {dirty && <p className="text-sm text-warning">Сначала сохраните ручные правки.</p>}
+      {blocked && !pending && <p className="text-sm text-warning">Предыдущая операция ещё выполняется или требует решения.</p>}
+      {intent?.paymentUncertain && <p className="text-sm text-warning">Исход предыдущего запуска неизвестен. Обновите результаты и проверьте его состояние.</p>}
+      {pending && !matchingIntent && <p className="text-sm text-warning">Для повторной отправки выберите версию предыдущего запуска.</p>}
+      {!persona.ai_configured && !pending && <p className="text-sm text-muted">Формирование сейчас недоступно.</p>}
+      {canEdit && (pending ? <button className="btn-secondary" disabled={!canStart} onClick={() => doStart(pending)}>Повторить отправку</button>
+        : <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-2 rounded-ui border border-line p-3">
+            <h3 className="text-sm font-semibold">Дополнить текущий паспорт</h3>
+            <p className="text-sm text-muted">Опирается на текущее содержание и защищает ручные правки.</p>
+            <button className="btn-primary btn-sm" disabled={!canStart || !legend}
+              onClick={() => doStart({ ...startBody(), mode: "complete" })}>Подготовить дополнение</button>
+          </div>
+          <div className="space-y-2 rounded-ui border border-line p-3">
+            <h3 className="text-sm font-semibold">Пересобрать из исходного описания</h3>
+            <p className="text-sm text-muted">Готовит новый вариант с нуля. Текущий паспорт сохранится до подтверждения замены.</p>
+            <button className="btn-secondary btn-sm" disabled={!canStart || !legend}
+              onClick={() => doStart({ ...startBody(), mode: "rebuild" })}>Подготовить пересборку</button>
+          </div>
+        </div>)}
+      {!!start.error && <p className="text-sm text-danger" role="alert">{explain(start.error)}</p>}
+    </section> : <ProfileStartForm schema={schema} legend={legend} dirty={dirty} blocked={!!blocked} canEdit={!!canEdit}
+      canStart={canStart} pending={!!pending} onStart={(selected) => doStart(startBody(selected))} error={start.error} />}
     <section className="panel space-y-3 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Предложения и история</h2><button className="btn-secondary btn-sm" disabled={busy} onClick={() => void refresh()}>Обновить данные</button></div>
       <EditorLoadState resource="историю подготовки" query={history} empty={history.data && !history.data.length ? "Подготовка ещё не запускалась" : undefined} />
-      {history.data && history.data.length > 0 && <label className="block text-sm">Результат<select className="input mt-1" value={id ?? ""} onChange={(e) => { setSelectedId(e.target.value); setSections([]); setNotice(""); }} disabled={busy}>{history.data.map((r) => <option key={r.id} value={r.id}>{fmtDateTime(r.created_at)} · {r.review ? "решение сохранено" : r.operation ? ({ held: "приостановлено", queued: "в очереди", running: "выполняется", retry: "ожидание повтора", unknown: "исход неизвестен", done: "готово", failed: "ошибка" }[r.operation.state]) : r.status === "done" ? "готово" : r.status === "failed" ? "ошибка" : "выполняется"}</option>)}</select></label>}
+      {history.data && history.data.length > 0 && <label className="block text-sm">Результат<select className="input mt-1" value={id ?? ""} onChange={(e) => { setSelectedId(e.target.value); setPaths(null); setSections([]); setNotice(""); }} disabled={busy}>{history.data.map((r) => <option key={r.id} value={r.id}>{fmtDateTime(r.created_at)} · {r.review ? "решение сохранено" : r.operation ? ({ held: "приостановлено", queued: "в очереди", running: "выполняется", retry: "ожидание повтора", unknown: "исход неизвестен", done: "готово", failed: "ошибка" }[r.operation.state]) : r.status === "done" ? "готово" : r.status === "failed" ? "ошибка" : "выполняется"}</option>)}</select></label>}
       {id && <EditorLoadState resource="результат подготовки" query={detail} />}
       {notice && <p className="text-sm text-muted" role="status">{notice}</p>}
       {run?.operation && <p className="text-sm">Состояние: <OperationLabel operation={run.operation} /></p>}
@@ -112,9 +191,28 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy }: {
       {run?.operation && <OperationStatus operation={run.operation} refresh={() => { void detail.refetch(); void history.refetch(); }} readError={detail.error} allowRetry={!dirty && !busy} />}
       {run && !run.operation && run.status === "failed" && <p className="text-sm text-danger">Подготовить профиль не удалось. Попробуйте ещё раз.</p>}
       {run && !run.operation && ["queued", "running"].includes(run.status) && <p className="text-sm text-muted">Подготовка выполняется. Можно продолжать работу.</p>}
-      {run?.result && <ProfileReview run={run} result={run.result} schema={schema} version={version}
+      {run?.result && !detail.error && run.mode && <>
+        <p className="text-sm text-muted">{run.mode === "rebuild" ? "Предпросмотр пересборки" : "Предпросмотр дополнения"} · исходная ревизия {run.base_revision}{version && run.version_id === version.id && " · текущая ревизия " + version.revision}</p>
+        {run.review && <ReviewSummary review={run.review} schema={schema} />}
+        {!run.review && run.version_id !== version?.id && <p className="text-sm text-warning">Выберите в шапке версию, для которой создано предложение.</p>}
+        <StudioPreview result={run.result} version={run.version_id === version?.id ? version : undefined}
+          mode={run.mode} protectedPaths={run.protected_paths} schema={schema} selection={paths}
+          select={setPaths} editable={applicable} onFinding={studio?.onFinding} />
+        {canEdit && !run.review && <button className="btn-primary" disabled={!canApply} onClick={() => run.mode === "rebuild" ? setConfirmRebuild(true) : doApply()}>
+          {run.mode === "rebuild" ? "Применить как новый черновик" : "Применить выбранное"}
+        </button>}
+        {!!apply.error && !run.review && <p role="alert" className="text-sm text-danger">{explain(apply.error)}</p>}
+      </>}
+      {confirmRebuild && <Modal open onOpenChange={setConfirmRebuild} title="Заменить текущий черновик?"
+        description="Будет создан новый черновик из выбранных предложений. Предыдущий паспорт целиком останется в истории. Активная версия не изменится.">
+        <div className="flex flex-wrap justify-end gap-2">
+          <button className="btn-secondary" onClick={() => setConfirmRebuild(false)}>Отмена</button>
+          <button className="btn-primary" disabled={!canApply} onClick={doApply}>Заменить черновик</button>
+        </div>
+      </Modal>}
+      {run?.result && !detail.error && !run.mode && <ProfileReview run={run} result={run.result} schema={schema} version={version}
         canEdit={!!canEdit} canApply={canApply} busy={busy} sections={sections} setSections={setSections}
-        onApply={() => apply.mutate()} error={apply.error} />}
+        onApply={doApply} error={apply.error} />}
 
 
     </section>
@@ -184,5 +282,5 @@ function Findings({ title, items, schema }: { title: string; items: Finding[]; s
   return <div><h3 className="font-semibold">{title}</h3><ul className="list-disc space-y-2 pl-5 text-sm">{items.map((item, index) => <li key={index}>{item.text}{item.paths.length > 0 && <span className="text-muted"> · {item.paths.map((p) => `${fieldMeta(schema, p).section}: ${fieldMeta(schema, p).label}`).join(", ")}</span>}</li>)}</ul></div>;
 }
 function ReviewSummary({ review, schema }: { review: Review; schema: PassportSchema }) {
-  return <div className="rounded-ui border border-line bg-elevated p-3 text-sm"><p className="font-semibold">Решение сохранено</p><p>Обновлено полей: {review.applied_paths.length}.</p>{Object.entries(review.skipped_paths).length > 0 && <><p className="mt-2">Не изменено:</p><ul className="list-disc pl-5">{Object.entries(review.skipped_paths).map(([path, reason]) => <li key={path}>{fieldMeta(schema, path).section}: {fieldMeta(schema, path).label} — {skipReason[reason] ?? "изменение пропущено"}</li>)}</ul></>}</div>;
+  return <div className="rounded-ui border border-line bg-elevated p-3 text-sm"><p className="font-semibold">Решение сохранено</p><p>Обновлено полей: {review.applied_paths.length}.</p>{Object.entries(review.skipped_paths).length > 0 && <><p className="mt-2">Не изменено:</p><ul className="list-disc pl-5">{Object.entries(review.skipped_paths).map(([path, reason]) => <li key={path}>{studioPathLabel(schema, path)} — {skipReason[reason] ?? "изменение пропущено"}</li>)}</ul></>}</div>;
 }

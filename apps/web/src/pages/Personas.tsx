@@ -3,10 +3,11 @@ import { canReadPersonas } from "../lib/permissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, ArchiveRestore, LayoutGrid, List, Plus, Search, Sparkles, Users } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ApiError, get, post } from "../api/client";
+import { ApiError, get, IS_DEMO, post, postOperationIntent } from "../api/client";
 import type { Page, PersonaDetail, PersonaListItem, PersonaStatus } from "../api/types";
+import type { ProfileRun, StartBody } from "../components/persona/Profile";
 import { useAmbient } from "../components/Ambient";
 import { PersonaGameCard } from "../components/PersonaGameCard";
 import { EmptyState, ErrorState, Field, Modal, PageHeader, Pagination, PersonaAvatar, Spinner, StatusBadge } from "../components/ui";
@@ -89,91 +90,91 @@ function ArchiveButton({ p }: { p: PersonaListItem }) {
 function CreateDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const nav = useNavigate();
   const qc = useQueryClient();
-  const [mode, setMode] = useState<"manual" | "legend" | "ai_draft">("manual");
+  const { me } = useAuth();
+  const [mode, setMode] = useState<"manual" | "legend">(IS_DEMO ? "manual" : "legend");
   const [name, setName] = useState("");
   const [ctx, setCtx] = useState("");
   const [legend, setLegend] = useState("");
+  const lock = useRef(false);
+  const fromDescription = mode === "legend";
+  const prepare = fromDescription && !IS_DEMO;
   const m = useMutation({
-    mutationFn: () =>
-      post<PersonaDetail>("/personas", {
-        display_name: name,
-        short_context: ctx,
-        mode,
-        legend_text: mode !== "manual" ? legend : undefined,
-      }),
-    onSuccess: (p) => {
-      qc.invalidateQueries({ queryKey: ["personas"] });
-      qc.invalidateQueries({ queryKey: ["overview"] });
+    mutationFn: async () => {
+      const persona = await post<PersonaDetail>("/personas", {
+        display_name: name.trim(), short_context: ctx, mode,
+        legend_text: fromDescription ? legend : undefined,
+      });
+      if (!prepare) return { persona };
+      const draft = persona.draft_version;
+      if (!draft || !me?.id) return { persona, failed: true };
+      try {
+        const body: StartBody = { version_id: draft.id, expected_revision: draft.revision, mode: "complete" };
+        const run = await postOperationIntent<ProfileRun>(me.id, "/personas/" + persona.id + "/profile-runs", { body });
+        if (!run?.id) return { persona, failed: true };
+        qc.setQueryData(["profile-run", persona.id, run.id], run);
+        return { persona, run };
+      } catch {
+        return { persona, failed: true };
+      }
+    },
+    retry: false,
+    onSettled: () => { lock.current = false; },
+    onSuccess: ({ persona, run, failed }) => {
+      void qc.invalidateQueries({ queryKey: ["personas"] });
+      void qc.invalidateQueries({ queryKey: ["overview"] });
       onOpenChange(false);
-      nav(`/personas/${p.id}`);
+      nav("/personas/" + persona.id + (run ? "?profileRun=" + encodeURIComponent(run.id) : failed ? "?prepare=failed" : ""));
     },
   });
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
+  const ready = !!name.trim() && (!fromDescription || !!legend.trim());
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!ready || lock.current) return;
+    lock.current = true;
     m.mutate();
   };
-  const modes = [
-    { key: "manual" as const, title: "Вручную", text: "Пустой гибридный паспорт: всё неизвестно, пока вы не заполните." },
-    { key: "legend" as const, title: "Из легенды", text: "Краткая легенда сохраняется неизменяемым исходным материалом." },
-    {
-      key: "ai_draft" as const,
-      title: "ИИ-черновик",
-      text: "Сначала сохраните описание, затем отдельно запустите подготовку профиля.",
-      disabled: false,
-    },
-  ];
-  return (
-    <Modal open={open} onOpenChange={onOpenChange} title="Новая личность" description="Создаётся черновик версии 1.0. Активация — только после проверок." wide>
-      <form onSubmit={submit} className="space-y-5">
-        <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Способ создания">
-          {modes.map((md) => (
-            <button
-              key={md.key}
-              type="button"
-              role="radio"
-              aria-checked={mode === md.key}
-              disabled={md.disabled}
-              onClick={() => setMode(md.key)}
-              className={clsx(
-                "rounded-ui border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                mode === md.key ? "border-accent/70 bg-accent/10" : "border-line-strong hover:border-muted/60",
-              )}
-            >
-              <div className="flex items-center gap-1.5 text-sm font-semibold text-fg">
-                {md.key === "ai_draft" && <Sparkles className="h-3.5 w-3.5 text-accent" />}
-                {md.title}
-              </div>
-              <div className="mt-1 text-xs leading-snug text-muted">{md.text}</div>
-            </button>
-          ))}
-        </div>
+
+  return <Modal open={open} onOpenChange={(value) => { if (!lock.current) onOpenChange(value); }}
+    title="Новая личность" description="Создайте черновик вымышленной аналитической персоны." wide>
+    <form onSubmit={submit} className="space-y-4">
+      <fieldset disabled={m.isPending} className="min-w-0 space-y-4">
+        <fieldset className="flex flex-wrap gap-3">
+          <legend className="mb-2 text-sm font-medium">Способ создания</legend>
+          <label className="flex min-h-9 items-center gap-2 text-sm">
+            <input type="radio" name="creation-mode" checked={fromDescription} onChange={() => setMode("legend")} />
+            {IS_DEMO ? "Из легенды" : "Из свободного описания"}
+          </label>
+          <label className="flex min-h-9 items-center gap-2 text-sm">
+            <input type="radio" name="creation-mode" checked={!fromDescription} onChange={() => setMode("manual")} />
+            Вручную
+          </label>
+        </fieldset>
         <Field label="Имя вымышленной персоны" htmlFor="pn">
           <input id="pn" className="input" value={name} onChange={(e) => setName(e.target.value)} required maxLength={200} autoFocus />
         </Field>
-        <Field label="Краткий контекст" hint="Строка для каталога. Можно изменить позже." htmlFor="pc">
-          <input id="pc" className="input" value={ctx} onChange={(e) => setCtx(e.target.value)} maxLength={2000} />
-        </Field>
-        {mode !== "manual" && (
-          <Field label="Исходная легенда" hint="Будет сохранена как неизменяемый материал. Неизвестное не домысливается." htmlFor="pl">
-            <textarea id="pl" className="input min-h-[120px]" value={legend} onChange={(e) => setLegend(e.target.value)} required />
+        {fromDescription && <Field label={IS_DEMO ? "Исходная легенда" : "Свободное описание"} htmlFor="pl"
+          hint="Описание сохранится как исходный материал. Предложения можно просмотреть перед применением.">
+          <textarea id="pl" className="input min-h-36" value={legend} onChange={(e) => setLegend(e.target.value)} required maxLength={20000} />
+        </Field>}
+        <details>
+          <summary className="disclosure text-sm font-medium">Краткий контекст для каталога</summary>
+          <Field label="Краткий контекст" htmlFor="pc">
+            <input id="pc" className="input" value={ctx} onChange={(e) => setCtx(e.target.value)} maxLength={2000} />
           </Field>
-        )}
-        {m.error && (
-          <p className="text-sm text-danger" role="alert">
-            {(m.error as ApiError).message}
-          </p>
-        )}
-        <div className="flex justify-end gap-2">
-          <button type="button" className="btn-ghost" onClick={() => onOpenChange(false)}>
-            Отмена
-          </button>
-          <button type="submit" className="btn-primary" disabled={!name.trim() || m.isPending || (mode !== "manual" && !legend.trim())}>
-            {m.isPending ? "Создание…" : "Создать черновик"}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
+        </details>
+      </fieldset>
+      {prepare && <p className="text-sm text-muted">Формирование цельного профиля и девяти разделов может быть платным.</p>}
+      {m.error && <p className="text-sm text-danger" role="alert">{m.error instanceof ApiError && m.error.status < 500 && m.error.status > 0
+        ? m.error.message : "Не удалось подтвердить создание. Проверьте каталог перед повтором."}</p>}
+      <div className="flex flex-wrap justify-end gap-2">
+        <button type="button" className="btn-ghost" disabled={m.isPending} onClick={() => onOpenChange(false)}>Отмена</button>
+        <button type="submit" className="btn-primary whitespace-normal" disabled={!ready || m.isPending}>
+          {prepare && <Sparkles className="h-4 w-4 shrink-0" aria-hidden />}
+          {m.isPending ? "Сохраняем карточку…" : prepare ? "Создать и сформировать профиль" : "Создать черновик"}
+        </button>
+      </div>
+    </form>
+  </Modal>;
 }
 
 export function PersonasPage() {
