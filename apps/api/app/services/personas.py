@@ -175,6 +175,7 @@ def save_draft_content(
         return version
     new_hash = content_hash(merged)
     version.passport = merged.model_dump(mode="json")
+    version.schema_version = merged.schema_version
     version.content_hash = new_hash
     version.revision += 1
     version.updated_by_id = p.user.id
@@ -205,6 +206,48 @@ def save_draft_content(
         request=request,
     )
     return version
+
+
+def replace_profile_draft(
+    db: Session,
+    p: Principal,
+    persona: Persona,
+    old: PersonaVersion,
+    passport: Passport,
+    request: Request,
+) -> PersonaVersion:
+    """Preserve the old draft, including its content and audit links."""
+    old.state = "superseded"
+    db.flush()
+    replacement = PersonaVersion(
+        persona_id=persona.id,
+        version_major=old.version_major,
+        version_minor=max(
+            v.version_minor for v in persona.versions if v.version_major == old.version_major
+        )
+        + 1,
+        state="draft",
+        schema_version=passport.schema_version,
+        passport=passport.model_dump(mode="json"),
+        content_hash=content_hash(passport),
+        revision=1,
+        based_on_version_id=old.id,
+        created_by_id=p.user.id,
+        updated_by_id=p.user.id,
+    )
+    db.add(replacement)
+    db.flush()
+    audit.record(
+        db,
+        actor_id=p.user.id,
+        action="persona.profile_rebuild",
+        entity_type="persona_version",
+        entity_id=replacement.id,
+        entity_version=replacement.label,
+        request=request,
+        details={"superseded_version_id": str(old.id), "reason": "profile_rebuild"},
+    )
+    return replacement
 
 
 def new_draft_from_latest(

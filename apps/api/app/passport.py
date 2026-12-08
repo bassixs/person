@@ -16,7 +16,15 @@ import hashlib
 import json
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 SCHEMA_VERSION: Literal[1] = 1
 
@@ -199,12 +207,171 @@ class PassportSection(BaseModel):
         return v.strip()
 
 
+TRAIT_KEYS = (
+    "directness",
+    "emotionality",
+    "accommodation",
+    "sociability",
+    "humor",
+    "impulsivity",
+    "empathy",
+    "openness",
+)
+PROFILE_PATHS = (
+    ALL_FIELD_PATHS
+    | {"portrait"}
+    | {f"{s}.narrative" for s in FIELD_TYPES}
+    | {f"traits.{key}" for key in TRAIT_KEYS}
+)
+
+
+class Trait(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    value: int | None = Field(default=None, ge=1, le=5, strict=True)
+    rationale: str = Field(default="", max_length=4000)
+    source_kind: SourceKind = "editor"
+    certainty: Certainty = "unknown"
+    editor_approved: bool = False
+    dependencies: list[str] = Field(default_factory=list, max_length=40)
+
+    @field_validator("dependencies")
+    @classmethod
+    def known_paths(cls, paths: list[str]) -> list[str]:
+        if not set(paths) <= PROFILE_PATHS:
+            raise ValueError("Неизвестный путь основания")
+        return sorted(set(paths))
+
+    @model_validator(mode="after")
+    def normalize(self) -> Trait:
+        self.rationale = self.rationale.strip()
+        if self.value is None:
+            self.certainty, self.editor_approved = "unknown", False
+        return self
+
+
+def utf16_length(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+class PortraitBlock(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: int = Field(ge=0, strict=True)
+    end: int = Field(gt=0, strict=True)
+    kind: Literal["source", "hypothesis", "editor"]
+    paths: list[str] = Field(default_factory=list, max_length=40)
+
+    @field_validator("paths")
+    @classmethod
+    def known_paths(cls, paths: list[str]) -> list[str]:
+        return Trait.known_paths(paths)
+
+
+class Portrait(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(default="", max_length=40000)
+    blocks: list[PortraitBlock] = Field(default_factory=list, max_length=500)
+
+    @model_validator(mode="after")
+    def ranges(self) -> Portrait:
+        boundaries = {0}
+        offset = 0
+        for char in self.text:
+            offset += 2 if ord(char) > 0xFFFF else 1
+            boundaries.add(offset)
+        end = 0
+        for block in self.blocks:
+            if (
+                block.start < end
+                or block.start >= block.end
+                or block.start not in boundaries
+                or block.end not in boundaries
+            ):
+                raise ValueError("Некорректный диапазон портрета")
+            end = block.end
+        return self
+
+
+def editor_portrait(previous: Portrait, text: str) -> Portrait:
+    if text == previous.text:
+        return previous
+    encoded = previous.text.encode("utf-16-le")
+    retained = []
+    for block in previous.blocks:
+        if block.kind == "editor":
+            continue
+        fragment = encoded[2 * block.start : 2 * block.end].decode("utf-16-le")
+        position = text.find(fragment)
+        if position < 0 or text.find(fragment, position + 1) >= 0:
+            continue
+        old_start = encoded[: 2 * block.start].decode("utf-16-le")
+        if (
+            previous.text.find(fragment) != len(old_start)
+            or previous.text.find(fragment, len(old_start) + 1) >= 0
+        ):
+            continue
+        start = utf16_length(text[:position])
+        retained.append(
+            block.model_copy(update={"start": start, "end": start + utf16_length(fragment)})
+        )
+    blocks = []
+    end = 0
+    for block in sorted(retained, key=lambda block: block.start):
+        if block.start < end:
+            continue
+        if block.start > end:
+            blocks.append(PortraitBlock(start=end, end=block.start, kind="editor"))
+        blocks.append(block)
+        end = block.end
+    if end < (length := utf16_length(text)):
+        blocks.append(PortraitBlock(start=end, end=length, kind="editor"))
+    if len(blocks) > 500:
+        blocks = [PortraitBlock(start=0, end=utf16_length(text), kind="editor")]
+    return Portrait(text=text, blocks=blocks)
+
+
 class Passport(BaseModel):
-    schema_version: Literal[1] = SCHEMA_VERSION
+    schema_version: Literal[1, 2] = SCHEMA_VERSION
     sections: dict[str, PassportSection]
+    portrait: Portrait | None = None
+    traits: dict[str, Trait] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def strict_v2_keys(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or value.get("schema_version") != 2:
+            return value
+        if type(value["schema_version"]) is not int or set(value) - cls.model_fields.keys():
+            raise ValueError("Недопустимые поля паспорта v2")
+        sections = value.get("sections")
+        if isinstance(sections, dict):
+            for section in sections.values():
+                if not isinstance(section, dict):
+                    continue
+                if set(section) - PassportSection.model_fields.keys():
+                    raise ValueError("Недопустимые поля раздела паспорта v2")
+                fields = section.get("fields")
+                if isinstance(fields, dict) and any(
+                    isinstance(field, dict) and set(field) - PassportField.model_fields.keys()
+                    for field in fields.values()
+                ):
+                    raise ValueError("Недопустимые свойства поля паспорта v2")
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.schema_version == 1:
+            data.pop("portrait", None)
+            data.pop("traits", None)
+        return data
 
     @model_validator(mode="after")
     def _shape(self) -> Passport:
+        if self.schema_version == 1 and ({"portrait", "traits"} & self.model_fields_set):
+            raise ValueError("Портрет и характеристики требуют schema_version=2")
+        if self.schema_version == 2:
+            if self.portrait is None or self.traits is None or set(self.traits) != set(TRAIT_KEYS):
+                raise ValueError("Паспорт v2 должен содержать портрет и восемь характеристик")
         if set(self.sections) != set(FIELD_TYPES):
             raise ValueError("Паспорт должен содержать ровно 9 разделов схемы")
         for skey, section in self.sections.items():
@@ -267,6 +434,36 @@ def merge_editor_update(previous: Passport, incoming: Passport) -> tuple[Passpor
                     changed.append(f"{skey}.{fkey}")
             if fld.editor_approved != prev.editor_approved:
                 changed.append(f"{skey}.{fkey}")
+    if previous.schema_version == 2 and incoming.schema_version == 1:
+        result.schema_version = 2
+        result.portrait = previous.portrait
+        result.traits = previous.traits
+    elif incoming.schema_version == 2:
+        assert incoming.portrait is not None and incoming.traits is not None
+        result.portrait = editor_portrait(previous.portrait or Portrait(), incoming.portrait.text)
+        if result.portrait != previous.portrait:
+            changed.append("portrait")
+        result.traits = {}
+        for key, trait in incoming.traits.items():
+            prior = previous.traits[key] if previous.traits is not None else Trait()
+            if (trait.value, trait.rationale) == (prior.value, prior.rationale):
+                result.traits[key] = prior
+                continue
+            result.traits[key] = Trait(
+                value=trait.value,
+                rationale=trait.rationale,
+                certainty=(
+                    prior.certainty
+                    if trait.value == prior.value
+                    else "defined"
+                    if trait.value is not None
+                    else "unknown"
+                ),
+                editor_approved=trait.value is not None,
+            )
+            changed.append(f"traits.{key}")
+    if result.schema_version != previous.schema_version:
+        changed.append("schema_version")
     return result, sorted(set(changed))
 
 

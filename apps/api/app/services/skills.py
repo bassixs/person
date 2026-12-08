@@ -416,14 +416,33 @@ def execute(run_id: UUID) -> None:
         db.commit()
     result: profile.ProfileResult | registry.RunResult
     if material_input is None:
-        result = profile.run(
-            snapshot,
-            run_id=run_id,
-            source_id=profile_input.source_id,
-            source=source,
-            sections=profile_input.sections,
-            editor_context=profile_input.editor_context,
-        )
+        options = {
+            "run_id": run_id,
+            "source_id": profile_input.source_id,
+            "source": source,
+            "sections": profile_input.sections,
+        }
+        if profile_input.mode is None:
+            result = profile.run(
+                snapshot,
+                run_id=run_id,
+                source_id=profile_input.source_id,
+                source=source,
+                sections=profile_input.sections,
+                editor_context={
+                    key: value
+                    for key, value in profile_input.editor_context.items()
+                    if not isinstance(value, int)
+                },
+            )
+        else:
+            result = profiles.v2_adapter().run(
+                snapshot,
+                **options,
+                mode=profile_input.mode,
+                protected_paths=profile_input.protected_paths,
+                editor_context=profile_input.editor_context,
+            )
     else:
         result = registry.run_snapshot(snapshot, material_input, run_id=run_id)
     with session_factory()() as db:

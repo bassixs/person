@@ -35,7 +35,6 @@ from app.services import field_suggestions as fsvc
 from app.services import interviews as isvc
 from app.services import personas as psvc
 from app.services import proposals as prsvc
-from app.services.validation import schedule_signal
 
 router = APIRouter(prefix="/personas", tags=["persona-ai"])
 
@@ -314,10 +313,7 @@ def accept(
         else:
             db.rollback()
         raise
-    jobs.record_signal(db, version, p.user.id)
     jobs.commit(db)
-    if jobs.legacy_test_inline():
-        schedule_signal(version, p.user.id)
     db.refresh(pr)
     return DecisionOut(
         proposal=ProposalApiOut.model_validate(pr),

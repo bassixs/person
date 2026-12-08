@@ -221,6 +221,12 @@ def test_traffic_light_per_content_hash(client_for, ai):
     p = _persona(api)
     dec = ScriptedDecisions(severity="critical", p=0.95)
     ai(decisions=dec)
+    from app.services.validation import compute_signal
+
+    before = _draft(api, p["id"])
+    assert api.get(f"/api/v1/personas/{p['id']}/consistency").json()["status"] == "unavailable"
+    assert dec.calls == []
+    compute_signal(UUID(before["id"]), before["content_hash"], None)
     s = api.get(f"/api/v1/personas/{p['id']}/consistency").json()
     assert s["status"] == "ready" and s["level"] == "red" and s["model"] == "scripted-decider"
     assert s["content_hash"] == _draft(api, p["id"])["content_hash"]
@@ -244,6 +250,10 @@ def test_traffic_light_per_content_hash(client_for, ai):
         ).status_code
         == 200
     )
+    assert api.get(f"/api/v1/personas/{p['id']}/consistency").json()["status"] == "unavailable"
+    assert len(dec.calls) == 1
+    updated = _draft(api, p["id"])
+    compute_signal(UUID(updated["id"]), updated["content_hash"], None)
     s2 = api.get(f"/api/v1/personas/{p['id']}/consistency").json()
     assert s2["level"] == "green" and s2["content_hash"] != s["content_hash"]
     assert "legend.age_range" in dec.calls[-1]["persona_passport"]
@@ -316,6 +326,10 @@ def test_invalid_decisions_records_error_signal(client_for, ai, answers):
     api = client_for("ed@example.org", ["editor"])
     pid = _persona(api)["id"]
     ai(decisions=InvalidDecisions())
+    from app.services.validation import compute_signal
+
+    draft = _draft(api, pid)
+    compute_signal(UUID(draft["id"]), draft["content_hash"], None)
     signal = api.get(f"/api/v1/personas/{pid}/consistency").json()
     assert signal["level"] == "error"
     assert signal["severity"] is None and signal["p_conflict"] is None

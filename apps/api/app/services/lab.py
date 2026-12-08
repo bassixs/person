@@ -33,9 +33,14 @@ from app.deps import Principal
 from app.errors import ApiError
 from app.models import LabResult, LabRun, Persona, PersonaVersion
 from app.passport import Passport
-from app.services.validation import _context, _draft
+from app.services.validation import _context, _draft, studio_checks, validation_rules_version
 
 STUCK_AFTER = timedelta(minutes=15)
+
+
+def scoring_rules_version(version: PersonaVersion) -> str:
+    adapter = studio_checks(version)
+    return str(adapter.LAB_SCORING_V2) if adapter else report_rules.LAB_SCORING_VERSION
 
 
 def expire_stuck(db: Session, persona_id: UUID) -> None:
@@ -133,15 +138,21 @@ def execute(run_id: UUID) -> None:
                     409, "content_changed", "Набор кейсов изменился. Повторите лабораторию."
                 )
             ctx = _context(db, persona, version)
+            adapter = studio_checks(version)
+            scoring_rules = scoring_rules_version(version)
+            simulation_schema = run.suite_version
+            if adapter is not None:
+                ctx = adapter.extend_context(ctx, version.passport)
+                simulation_schema = f"{run.suite_version}.{scoring_rules}"
             # 1. Модель персоны отвечает на тест-кейсы
-            with paid_unit("lab", "simulation", schema_version=run.suite_version):
+            with paid_unit("lab", "simulation", schema_version=simulation_schema):
                 sim, _ = run_skill(
                     _call(
                         run,
                         persona,
                         skill.SIM_SKILL,
-                        skill.SIM_VERSION,
-                        skill.SIM_SYSTEM,
+                        adapter.SIM_VERSION if adapter else skill.SIM_VERSION,
+                        adapter.SIM_SYSTEM if adapter else skill.SIM_SYSTEM,
                         skill.sim_prompt(ctx),
                         "interview",
                     ),
@@ -157,13 +168,17 @@ def execute(run_id: UUID) -> None:
             if decisions_configured():
                 for case in skill.SUITE:
                     try:
-                        with paid_unit(
-                            "lab-verdict", case.key, schema_version=report_rules.LAB_SCORING_VERSION
-                        ):
+                        with paid_unit("lab-verdict", case.key, schema_version=scoring_rules):
                             answers, _ = decide(
                                 "persona-lab-verdict",
-                                skill.decision_state(filled, case, responses[case.key]),
-                                skill.decision_question(case),
+                                adapter.lab_decision_state(
+                                    filled, version.passport, case, responses[case.key]
+                                )
+                                if adapter
+                                else skill.decision_state(filled, case, responses[case.key]),
+                                adapter.lab_decision_question(case)
+                                if adapter
+                                else skill.decision_question(case),
                                 actor_id=run.started_by_id,
                                 entity_type="persona",
                                 entity_id=str(persona.id),
@@ -185,14 +200,14 @@ def execute(run_id: UUID) -> None:
             need = [r for r in rows if r["verdict"] != "pass"]
             notes: dict[str, skill.JudgeItem] = {}
             if need:
-                with paid_unit("lab", "judge", schema_version=report_rules.LAB_SCORING_VERSION):
+                with paid_unit("lab", "judge", schema_version=scoring_rules):
                     judged, _ = run_skill(
                         _call(
                             run,
                             persona,
                             skill.JUDGE_SKILL,
-                            skill.JUDGE_VERSION,
-                            skill.JUDGE_SYSTEM,
+                            adapter.JUDGE_VERSION if adapter else skill.JUDGE_VERSION,
+                            adapter.JUDGE_SYSTEM if adapter else skill.JUDGE_SYSTEM,
                             skill.judge_prompt(ctx, need),
                             "check",
                         ),
@@ -257,9 +272,9 @@ def execute(run_id: UUID) -> None:
                 "run_id": str(run.id),
                 "content_hash": run.content_hash,
                 "version_id": str(version.id),
-                "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+                "validation_rules_version": validation_rules_version(version),
                 "suite_version": run.suite_version,
-                "scoring_rules_version": report_rules.LAB_SCORING_VERSION,
+                "scoring_rules_version": scoring_rules,
                 "pass": run.pass_count,
                 "warning": run.warning_count,
                 "critical": run.critical_count,

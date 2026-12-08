@@ -77,7 +77,7 @@ def read_passports(
                 name=str(name),
             )
         )
-        fields = {}
+        fields: dict[str, Any] = {}
         for section in _LENS_SECTIONS:
             for key, field in passport.sections[section].fields.items():
                 if field.value and field.editor_approved:
@@ -87,6 +87,9 @@ def read_passports(
                         else field.value[:500]
                     )
                     fields[f"{section}.{key}"] = {"value": value, "certainty": field.certainty}
+        for key, trait in (passport.traits or {}).items():
+            if trait.value is not None and trait.editor_approved:
+                fields[f"traits.{key}"] = {"value": trait.value, "certainty": trait.certainty}
         lenses.append(
             {"ref": f"P{index}", "persona_id": str(persona_id), "characteristics": fields}
         )

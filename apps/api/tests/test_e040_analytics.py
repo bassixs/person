@@ -88,6 +88,13 @@ def start(api, kind, settings, monkeypatch, *, long=False, net=None):
         assert created.status_code == 201, created.text
         person = f"/api/v1/personas/{created.json()['id']}"
         if kind == "signal":
+            from app.models import PersonaVersion
+
+            version_id = UUID(created.json()["draft_version"]["id"])
+            actor_id = UUID(api.get("/api/v1/auth/me").json()["id"])
+            with session_factory()() as db:
+                jobs.record_signal(db, db.get(PersonaVersion, version_id), actor_id)
+                jobs.commit(db)
             path = f"{person}/consistency"
             op = api.get(path).json()["operation"]["id"]
             return UUID(op), path, 1
