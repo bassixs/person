@@ -10,6 +10,12 @@ dc() { q compose "$@"; }
 cleanup() {
   local status=$?
   if [[ -n ${proxy:-} ]]; then kill "$proxy" 2>/dev/null || true; fi
+  if (( status != 0 )); then
+    for name in api long service beat; do
+      printf '%s\n' "$name"
+      dc exec -T "$name" cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+    done > "$dir/container-memory-events.txt"
+  fi
   q events > "$dir/provider-events.json" 2>/dev/null || true
   dc logs --no-color > "$dir/compose.log" 2>&1 || true
   dc down --volumes > "$dir/cleanup.log" 2>&1 || true

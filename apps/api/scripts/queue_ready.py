@@ -7,15 +7,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
-from alembic.migration import MigrationContext
-from alembic.script import ScriptDirectory
-from redis import Redis
-from sqlalchemy import text
-
-from app.celery_app import app
 from app.config import get_settings
-from app.db import get_engine
-from app.jobs import LONG_QUEUE, SERVICE_QUEUE
 
 PROBE = "jobs.service_probe"
 
@@ -35,6 +27,8 @@ def runtime(mode: str, epoch: UUID | None) -> None:
 
 @cache
 def application_migration_head() -> str:
+    from alembic.script import ScriptDirectory
+
     directory = Path(__file__).resolve().parents[1] / "alembic"
     head = ScriptDirectory(str(directory)).get_current_head()
     if head is None:
@@ -43,6 +37,11 @@ def application_migration_head() -> str:
 
 
 def gate(mode: str, epoch: UUID | None):
+    from alembic.migration import MigrationContext
+    from sqlalchemy import text
+
+    from app.db import get_engine
+
     expected = application_migration_head()
     with get_engine().connect() as db:
         current = MigrationContext.configure(db).get_current_heads()
@@ -64,6 +63,11 @@ def gate(mode: str, epoch: UUID | None):
 
 
 def verify(mode: str, epoch: UUID | None) -> None:
+    from redis import Redis
+
+    from app.celery_app import app
+    from app.jobs import LONG_QUEUE, SERVICE_QUEUE
+
     started = gate(mode, epoch)[3]
     broker = Redis.from_url(
         get_settings().redis_url, socket_connect_timeout=3, socket_timeout=3, decode_responses=True
