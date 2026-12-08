@@ -1,7 +1,7 @@
 name: R6 isolated sandbox
 on:
   push:
-    branches: [codex/r6-3-integration]
+    branches: [codex/r6-3-integration, codex/r6-5-integration]
     paths-ignore: ['docs/**']
 
 permissions:
@@ -19,6 +19,7 @@ jobs:
       QA_PROJECT: e040qa-r6-${{ github.run_id }}-${{ github.run_attempt }}
       QA_CANDIDATE_SHA: ${{ github.sha }}
       QA_PRODUCTION_SHAPE: '1'
+      R65_SYNTHETIC_E2E: ${{ github.ref_name == 'codex/r6-5-integration' && '1' || '0' }}
       QA_LONG_QUEUE: lichnosti-long
       QA_SERVICE_QUEUE: lichnosti-service
     steps:

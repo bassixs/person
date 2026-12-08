@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, codex/r6-3-integration]
+    branches: [main, codex/r6-3-integration, codex/r6-5-integration]
   pull_request:
 
 jobs:
