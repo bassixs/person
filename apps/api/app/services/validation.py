@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
 from uuid import UUID
 
 from fastapi import Request
@@ -61,6 +64,20 @@ def _draft(db: Session, persona: Persona) -> PersonaVersion:
     if v is None:
         raise ApiError(409, "no_draft", "Проверяется черновик: создайте новую версию")
     return v
+
+
+def validation_rules_version(version: PersonaVersion) -> str:
+    adapter = studio_checks(version)
+    return str(adapter.VALIDATION_RULES_V2) if adapter else report_rules.VALIDATION_RULES_VERSION
+
+
+def studio_checks(version: PersonaVersion) -> ModuleType | None:
+    if version.schema_version == 1:
+        return None
+    module = "app.ai.profile_checks"
+    if find_spec(module) is None:
+        raise ApiError(503, "passport_v2_checks_unavailable", "Проверка паспорта v2 недоступна")
+    return import_module(module)
 
 
 def _context(db: Session, persona: Persona, version: PersonaVersion) -> str:
@@ -155,22 +172,25 @@ def execute(run_id: UUID) -> None:
             final = run.kind == "final"
             if final and (not run.model or run.model != model_for("final")):
                 raise ApiError(503, "llm_not_configured", "Настройка финальной модели изменилась.")
-            with paid_unit(
-                "validation", run.kind, schema_version=report_rules.VALIDATION_RULES_VERSION
-            ):
+            adapter = studio_checks(version)
+            rules = validation_rules_version(version)
+            context = _context(db, persona, version)
+            if adapter is not None:
+                context = adapter.extend_context(context, version.passport)
+            with paid_unit("validation", run.kind, schema_version=rules):
                 result, model = run_skill(
                     SkillCall(
                         skill=skill.SKILL,
-                        version=skill.VERSION,
-                        system=skill.SYSTEM,
-                        user=skill.prompt(_context(db, persona, version)),
+                        version=adapter.VALIDATION_VERSION if adapter else skill.VERSION,
+                        system=adapter.VALIDATION_SYSTEM if adapter else skill.SYSTEM,
+                        user=skill.prompt(context),
                         actor_id=run.started_by_id,
                         entity_type="persona",
                         entity_id=str(persona.id),
                         model=run.model,
                         require_model_match=final,
                     ),
-                    skill.ValidationOut,
+                    adapter.ValidationOutV2 if adapter else skill.ValidationOut,
                 )
         except ApiError as e:
             if execution is not None:
@@ -219,7 +239,7 @@ def execute(run_id: UUID) -> None:
                 "kind": run.kind,
                 "content_hash": run.content_hash,
                 "version_id": str(version.id),
-                "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+                "validation_rules_version": rules,
                 **(
                     {
                         "provider_id": provider,

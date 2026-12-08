@@ -1,13 +1,13 @@
 """Studio endpoints for preparing and explicitly applying a profile draft."""
 
-import json
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
-from pydantic import Field
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
 
 from app import jobs
 from app.ai import persona_profile as profile
@@ -21,6 +21,16 @@ from app.services import profiles, skills
 router = APIRouter(prefix="/personas", tags=["persona-profile"])
 
 
+if TYPE_CHECKING:
+    ProfileResultV2 = profile.ProfileResult
+else:
+    ProfileResultV2 = (
+        profiles.v2_adapter().ProfileResultV2
+        if find_spec("app.ai.persona_profile_v2") is not None
+        else profile.ProfileResult
+    )
+
+
 class ReviewIn(Body):
     expected_revision: int = Field(ge=1, strict=True)
     sections: list[str] | None = Field(default=None, min_length=1, max_length=9)
@@ -29,6 +39,11 @@ class ReviewIn(Body):
 class StartIn(ReviewIn):
     version_id: UUID
     skill_draft_revision: int | None = Field(default=None, ge=1, strict=True)
+    mode: profiles.Mode | None = None
+
+
+class ApplyIn(ReviewIn):
+    paths: list[str] | None = Field(default=None, min_length=1, max_length=200)
 
 
 class ProfileRunOut(Body):
@@ -44,7 +59,8 @@ class ProfileRunOut(Body):
     input_digest: str
     requested_model: str
     model: str | None
-    result: profile.ProfileResult | None
+    result: ProfileResultV2 | profile.ProfileResult | None
+    mode: profiles.Mode | None = None
     review: profiles.Review | None
     operation: OperationView | None
     status: str
@@ -53,6 +69,13 @@ class ProfileRunOut(Body):
     finished_at: datetime | None
     confirmed_cost_rub: str
     cost_uncertain: bool
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.mode is None:
+            data.pop("mode", None)
+        return data
 
 
 def _out(
@@ -80,9 +103,8 @@ def _out(
             "input_digest": run.input_digest,
             "requested_model": snapshot.model,
             "model": run.model,
-            "result": profile.ProfileResult.model_validate_json(json.dumps(run.result))
-            if run.result
-            else None,
+            "result": profiles.parse_result(run),
+            "mode": data.mode,
             "review": run.profile_review,
             "operation": None,
             "status": run.status,
@@ -114,6 +136,7 @@ def start(
         body.expected_revision,
         body.sections,
         body.skill_draft_revision,
+        body.mode,
     )
     return _out(db, run, p)
 
@@ -142,9 +165,18 @@ def detail(persona_id: UUID, run_id: UUID, db: DB, p: CurrentUser) -> ProfileRun
 def apply(
     persona_id: UUID,
     run_id: UUID,
-    body: ReviewIn,
+    body: ApplyIn,
     db: DB,
     p: CurrentUser,
     request: Request,
 ) -> profiles.Review:
-    return profiles.apply(db, p, request, persona_id, run_id, body.expected_revision, body.sections)
+    return profiles.apply(
+        db,
+        p,
+        request,
+        persona_id,
+        run_id,
+        body.expected_revision,
+        body.sections,
+        body.paths,
+    )

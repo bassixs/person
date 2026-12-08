@@ -20,12 +20,15 @@ from app.models import (
 )
 from app.passport import Passport, completeness, schema_document
 from app.rbac import Perm
+from app.routers.skills import IntentKey
 from app.routers.system import audit_out
 from app.schemas import (
     ActivateIn,
     AuditOut,
     CompletenessOut,
     Page,
+    PassportChecksIn,
+    PassportChecksOut,
     PersonaCapabilities,
     PersonaCreate,
     PersonaDetail,
@@ -41,7 +44,6 @@ from app.schemas import (
 )
 from app.services import personas as svc
 from app.services import profiles
-from app.services.validation import schedule_signal
 
 router = APIRouter(prefix="/personas", tags=["personas"])
 
@@ -205,9 +207,6 @@ def create_persona(body: PersonaCreate, db: DB, p: CurrentUser, request: Request
         legend_text=body.legend_text,
         request=request,
     )
-    version = svc.current_draft(db, persona.id)
-    if version is not None:
-        jobs.record_signal(db, version, p.user.id)
     jobs.commit(db)
     db.refresh(persona)
     return _detail(db, persona, p)
@@ -291,13 +290,8 @@ def update_version(
     persona = svc.visible_persona(db, p, persona_id)
     v = svc.visible_version(db, p, persona, version_id)
     jobs.lock_persona(db, persona)
-    previous_hash = v.content_hash
     svc.update_draft(db, p, persona, v, body.passport, body.expected_revision, request)
-    if v.content_hash != previous_hash:
-        jobs.record_signal(db, v, p.user.id)
     jobs.commit(db)
-    if jobs.legacy_test_inline():
-        schedule_signal(v, p.user.id)
     return get_version(persona_id, version_id, db, p)
 
 
@@ -307,9 +301,23 @@ def create_version(persona_id: UUID, db: DB, p: CurrentUser, request: Request) -
     persona = svc.visible_persona(db, p, persona_id)
     jobs.lock_persona(db, persona)
     draft = svc.new_draft_from_latest(db, p, persona, request)
-    jobs.record_signal(db, draft, p.user.id)
     jobs.commit(db)
     return get_version(persona_id, draft.id, db, p)
+
+
+@router.post("/{persona_id}/passport-checks", response_model=PassportChecksOut, status_code=202)
+def passport_checks(
+    persona_id: UUID,
+    body: PassportChecksIn,
+    db: DB,
+    p: CurrentUser,
+    request: Request,
+    _intent_key: IntentKey,
+) -> PassportChecksOut:
+    persona = svc.visible_persona(db, p, persona_id)
+    return PassportChecksOut.model_validate(
+        jobs.passport_checks(db, p, request, persona, body.version_id, body.expected_revision)
+    )
 
 
 @router.get("/{persona_id}/activation-check")

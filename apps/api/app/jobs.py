@@ -249,17 +249,21 @@ def persona_inputs(kind: str, version: PersonaVersion, variant: str = "") -> dic
         "provider": report_rules.provider_id(),
     }
     if kind == "validation":
+        from app.services.validation import validation_rules_version
+
         data.update(
             kind=variant,
             model=model_for(variant),
             skill_version=validator.VERSION,
-            rules_version=report_rules.VALIDATION_RULES_VERSION,
+            rules_version=validation_rules_version(version),
         )
     elif kind == "lab":
+        from app.services.lab import scoring_rules_version
+
         s = get_settings()
         data.update(
             suite_version=lab_skill.SUITE_VERSION,
-            rules_version=report_rules.LAB_SCORING_VERSION,
+            rules_version=scoring_rules_version(version),
             models={
                 "simulator": model_for("interview"),
                 "judge": s.decisions_model
@@ -496,6 +500,8 @@ def start(
     kind: str,
     owner: Persona | Topic,
     variant: str = "",
+    *,
+    staged: bool = False,
 ) -> Run:
     """Called after the route verifies visibility and the existing write permission."""
     from app.services import lab, monitoring, understanding, validation
@@ -513,7 +519,7 @@ def start(
             return monitoring.start_manual(db, p, owner, request, budget=budget)
         raise ValueError("Unsupported domain start")
 
-    if legacy_test_inline():
+    if not staged and legacy_test_inline():
         run = factory()
         db.commit()
         if run.status == "queued":
@@ -521,7 +527,11 @@ def start(
         db.refresh(run)
         return run
 
-    intent = request_intent(request, p, {"kind": variant} if kind == "validation" else None)
+    intent = (
+        None
+        if staged
+        else request_intent(request, p, {"kind": variant} if kind == "validation" else None)
+    )
     if intent is not None:
         saved = queue.lookup_intent(db, intent)
         if saved is not None:
@@ -593,12 +603,104 @@ def start(
         queue.JobSpec(kind, uuid4(), key, scope_key, fingerprint, "manual", p.user.id, inputs),
         intent,
         create_domain=create_domain,
-        require_intent_after_terminal=True,
+        require_intent_after_terminal=not staged,
     )
     run = _load_run(db, kind, job.domain_id)
-    commit(db)
-    db.refresh(run)
+    if not staged:
+        commit(db)
+        db.refresh(run)
     return run
+
+
+def passport_checks(
+    db: Session,
+    p: Principal,
+    request: Request,
+    persona: Persona,
+    version_id: UUID,
+    expected_revision: int,
+) -> dict[str, Any]:
+    from app.activation import _confirmed
+    from app.services.lab import scoring_rules_version
+
+    p.require(Perm.PERSONA_EDIT)
+    p.require(Perm.PERSONA_READ_ALL)
+    intent = request_intent(
+        request,
+        p,
+        {"version_id": str(version_id), "expected_revision": expected_revision},
+        required=True,
+    )
+    assert intent is not None
+    if saved := queue.lookup_intent(db, intent):
+        if saved.operation_id is not None or not saved.response:
+            raise ApiError(409, "idempotency_conflict", "Ключ связан с другой операцией")
+        return saved.response
+    version = persona_draft(db, persona)
+    if version.id != version_id or version.revision != expected_revision:
+        raise ApiError(409, "revision_conflict", "Черновик изменился")
+
+    final = db.scalar(
+        select(ValidationRun)
+        .where(
+            ValidationRun.version_id == version.id,
+            ValidationRun.kind == "final",
+        )
+        .order_by(ValidationRun.created_at.desc(), ValidationRun.id.desc())
+        .limit(1)
+    )
+    model, provider = model_for("final"), report_rules.provider_id()
+    if not (
+        final is not None
+        and final.status == "done"
+        and final.content_hash == version.content_hash
+        and model
+        and provider
+        and final.model == model
+        and _confirmed(
+            db,
+            version,
+            final,
+            "persona.validation_done",
+            kind="final",
+            provider_id=provider,
+            requested_model=model,
+            actual_model=model,
+        )
+    ):
+        final = cast(
+            ValidationRun, start(db, p, request, "validation", persona, "final", staged=True)
+        )
+    lab = db.scalar(
+        select(LabRun)
+        .where(LabRun.version_id == version.id)
+        .order_by(LabRun.created_at.desc(), LabRun.id.desc())
+        .limit(1)
+    )
+    if not (
+        lab is not None
+        and lab.status == "done"
+        and lab.content_hash == version.content_hash
+        and lab.suite_version == lab_skill.SUITE_VERSION
+        and _confirmed(
+            db,
+            version,
+            lab,
+            "persona.lab_done",
+            suite_version=lab_skill.SUITE_VERSION,
+            scoring_rules_version=scoring_rules_version(version),
+        )
+    ):
+        lab = cast(LabRun, start(db, p, request, "lab", persona, staged=True))
+    response = {
+        "version_id": str(version.id),
+        "content_hash": version.content_hash,
+        "final_run_id": str(final.id),
+        "lab_run_id": str(lab.id),
+    }
+    queue.bind_intent(db, intent, None, response)
+    commit(db)
+    return response
 
 
 def operation_fields(

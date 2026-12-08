@@ -108,7 +108,7 @@ def propose_fix(
 
 @router.get("/{persona_id}/consistency", response_model=SignalOut)
 def consistency(persona_id: UUID, db: DB, p: CurrentUser) -> SignalOut:
-    """«Светофор» для текущего черновика; если ещё не посчитан — ставит расчёт в очередь."""
+    """«Светофор» для текущего черновика; читает сохранённый результат."""
     persona = _persona(db, p, persona_id)
     version = db.scalar(
         select(PersonaVersion).where(
@@ -118,9 +118,6 @@ def consistency(persona_id: UUID, db: DB, p: CurrentUser) -> SignalOut:
     if version is None:
         return SignalOut(status="unavailable")
     sig = vsvc.current_signal(db, version)
-    if sig is None and jobs.legacy_test_inline():
-        vsvc.schedule_signal(version, p.user.id)
-        sig = vsvc.current_signal(db, version)
     job = jobs.signal_operation(db, version)
     operation_fields = jobs.operation_fields(db, p, job)
     operation = OperationView.model_validate(operation_fields) if operation_fields else None

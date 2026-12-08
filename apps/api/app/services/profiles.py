@@ -1,10 +1,14 @@
 """Studio integration for the managed persona-profile skill."""
 
 import json
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,10 +29,42 @@ from app.models import (
     PersonaVersion,
     SkillRun,
 )
-from app.passport import ALL_FIELD_PATHS, FIELD_TYPES, Passport, PassportField
+from app.passport import (
+    ALL_FIELD_PATHS,
+    FIELD_TYPES,
+    TRAIT_KEYS,
+    Passport,
+    PassportField,
+    Portrait,
+    PortraitBlock,
+    Trait,
+    empty_passport,
+    utf16_length,
+)
 from app.rbac import Perm
 from app.schemas import ProfileProvenance
 from app.services import personas
+
+Mode = Literal["complete", "rebuild"]
+EXTRA_PATHS = {"portrait", *(f"traits.{key}" for key in TRAIT_KEYS)}
+
+
+def v2_adapter() -> ModuleType:
+    name = "app.ai.persona_profile_v2"
+    if find_spec(name) is None:
+        raise ApiError(503, "profile_v2_unavailable", "Навык формирования v2 недоступен")
+    return import_module(name)
+
+
+def rules_version_for(mode: Mode | None) -> str:
+    return str(v2_adapter().RULES_VERSION) if mode else profile.RULES_VERSION
+
+
+def parse_result(run: SkillRun) -> profile.ProfileResult | None:
+    if not run.result:
+        return None
+    model = v2_adapter().ProfileResultV2 if context(run).mode else profile.ProfileResult
+    return model.model_validate_json(json.dumps(run.result))
 
 
 class ProfileInput(BaseModel):
@@ -40,8 +76,9 @@ class ProfileInput(BaseModel):
     sections: tuple[str, ...]
     baseline: dict[str, str]
     protected_paths: tuple[str, ...]
-    editor_context: dict[str, str | list[str]]
+    editor_context: dict[str, str | list[str] | int]
     rules_version: str = Field(min_length=1)
+    mode: Mode | None = None
 
 
 class Review(BaseModel):
@@ -49,6 +86,16 @@ class Review(BaseModel):
     content_hash: str
     applied_paths: list[str]
     skipped_paths: dict[str, str]
+    applied_version_id: UUID | None = None
+    applied_revision: int | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.applied_version_id is None:
+            data.pop("applied_version_id", None)
+            data.pop("applied_revision", None)
+        return data
 
 
 def context(run: SkillRun) -> ProfileInput:
@@ -86,12 +133,20 @@ def history(db: Session, p: Principal, persona_id: UUID, limit: int, offset: int
 
 def _fingerprint(snapshot: registry.RunSnapshot, data: ProfileInput) -> str:
     return jobs.digest(
-        [snapshot.model_dump(mode="json"), data.model_dump(mode="json"), provider_id()]
+        [
+            snapshot.model_dump(mode="json"),
+            data.model_dump(mode="json", exclude={"mode"} if data.mode is None else None),
+            provider_id(),
+        ]
     )
 
 
-def _path_value(passport: Passport, path: str) -> PassportField | str:
+def _path_value(passport: Passport, path: str) -> PassportField | Trait | str:
+    if path == "portrait":
+        return passport.portrait.text if passport.portrait else ""
     section, key = path.split(".", 1)
+    if section == "traits":
+        return (passport.traits or {}).get(key, Trait())
     item = passport.sections[section]
     return item.narrative if key == "narrative" else item.fields[key]
 
@@ -108,6 +163,19 @@ def _version_lineage(db: Session, version: PersonaVersion) -> list[str]:
     versions = [str(version.id)]
     parent = version.based_on_version_id
     while parent is not None and str(parent) not in versions:
+        if (
+            db.scalar(
+                select(AuditEvent.id)
+                .where(
+                    AuditEvent.entity_id == versions[-1],
+                    AuditEvent.entity_type == "persona_version",
+                    AuditEvent.action == "persona.profile_rebuild",
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            break
         ancestor = db.get(PersonaVersion, parent)
         if ancestor is None or ancestor.persona_id != version.persona_id:
             break
@@ -211,15 +279,17 @@ def _protected(
     return paths & changed_manually
 
 
-def _editor_context(passport: Passport, paths: set[str]) -> dict[str, str | list[str]]:
-    result: dict[str, str | list[str]] = {}
+def _editor_context(passport: Passport, paths: set[str]) -> dict[str, str | list[str] | int]:
+    result: dict[str, str | list[str] | int] = {}
     remaining = 8000
     for path in sorted(paths | {"legend.full_name"}):
         value = _path_value(passport, path)
         raw = value if isinstance(value, str) else value.value
         if not raw or remaining <= 0:
             continue
-        if isinstance(raw, str):
+        if isinstance(raw, int):
+            result[path] = raw
+        elif isinstance(raw, str):
             clipped_text = raw[: min(650, remaining)]
             result[path] = clipped_text
             remaining -= len(clipped_text)
@@ -262,11 +332,14 @@ def start(
     expected_revision: int,
     sections: list[str] | None,
     skill_draft_revision: int | None,
+    mode: Mode | None = None,
 ) -> SkillRun:
     from app.services import skills
 
     p.require(Perm.PERSONA_EDIT)
     persona = visible_persona(db, p, persona_id)
+    if mode is not None and sections is not None and set(sections) != set(FIELD_TYPES):
+        raise ApiError(422, "profile_sections_invalid", "Для режима v2 нужны все разделы")
     chosen = set(FIELD_TYPES if sections is None else sections)
     if (
         not chosen
@@ -283,6 +356,7 @@ def start(
             "expected_revision": expected_revision,
             "sections": selected,
             "skill_draft_revision": skill_draft_revision,
+            **({"mode": mode} if mode else {}),
         },
         required=True,
     )
@@ -315,8 +389,17 @@ def start(
         raise ApiError(422, "skill_input_invalid", "Легенда превышает ограничения навыка") from exc
 
     passport = Passport.model_validate(version.passport)
-    paths = profile.section_paths(selected)
-    protected = _protected(db, version, passport, profile.section_paths(tuple(FIELD_TYPES)))
+    paths = profile.section_paths(selected) | (EXTRA_PATHS if mode else set())
+    protected = (
+        _protected(
+            db,
+            version,
+            passport,
+            profile.section_paths(tuple(FIELD_TYPES)) | (EXTRA_PATHS if mode else set()),
+        )
+        if mode != "rebuild"
+        else set()
+    )
     data = ProfileInput(
         persona_id=persona.id,
         version_id=version.id,
@@ -326,8 +409,9 @@ def start(
         sections=selected,
         baseline={path: _path_digest(passport, path) for path in sorted(paths)},
         protected_paths=tuple(sorted(paths & protected)),
-        editor_context=_editor_context(passport, protected),
-        rules_version=profile.RULES_VERSION,
+        editor_context=_editor_context(passport, protected) if mode != "rebuild" else {},
+        rules_version=rules_version_for(mode),
+        mode=mode,
     )
     fingerprint, run_id = _fingerprint(snapshot, data), uuid4()
 
@@ -339,7 +423,9 @@ def start(
                 title=persona.display_name,
                 material_ids=[],
                 snapshot=snapshot.model_dump(mode="json"),
-                profile_input=data.model_dump(mode="json"),
+                profile_input=data.model_dump(
+                    mode="json", exclude={"mode"} if mode is None else None
+                ),
                 input_digest=fingerprint,
                 started_by_id=p.user.id,
             )
@@ -406,7 +492,7 @@ def checked_input(db: Session, run: SkillRun) -> tuple[registry.RunSnapshot, Pro
         or legend.persona_id != persona.id
         or legend.kind != "original_legend"
         or profile.source_hash(legend.content) != data.source_hash
-        or data.rules_version != profile.RULES_VERSION
+        or data.rules_version != rules_version_for(data.mode)
         or not llm_configured()
         or snapshot.model != model_for(profile.ROLE)
         or _fingerprint(snapshot, data) != run.input_digest
@@ -434,6 +520,7 @@ def apply(
     run_id: UUID,
     expected_revision: int,
     sections: list[str] | None,
+    selected_paths: list[str] | None = None,
 ) -> Review:
     p.require(Perm.PERSONA_EDIT)
     persona = visible_persona(db, p, persona_id)
@@ -446,6 +533,10 @@ def apply(
     if run.status != "done" or not run.result or snapshot.draft_revision is not None:
         raise ApiError(409, "profile_not_applicable", "Дождитесь результата опубликованного навыка")
     version = _target(db, persona, data.version_id, expected_revision)
+    if data.mode is not None and sections is not None:
+        raise ApiError(422, "profile_paths_invalid", "Для режима v2 передайте paths")
+    if data.mode is None and selected_paths is not None:
+        raise ApiError(422, "profile_paths_invalid", "Выбор путей доступен для режима v2")
     selected = data.sections if sections is None else tuple(sections)
     if (
         not selected
@@ -453,18 +544,69 @@ def apply(
         or not set(selected) <= set(data.sections)
     ):
         raise ApiError(422, "profile_sections_invalid", "Выберите разделы из результата запуска")
-    result = profile.ProfileResult.model_validate_json(json.dumps(run.result))
-    passport = Passport.model_validate(version.passport)
-    paths = profile.section_paths(selected)
-    protected = _protected(db, version, passport, paths) | set(data.protected_paths)
+    result = parse_result(run)
+    assert result is not None
+    legend = db.get(PersonaSourceMaterial, data.source_id)
+    if (
+        legend is None
+        or legend.persona_id != persona.id
+        or legend.kind != "original_legend"
+        or profile.source_hash(legend.content) != data.source_hash
+        or result.source_id != data.source_id
+        or result.source_hash != data.source_hash
+        or result.rules_version != data.rules_version
+    ):
+        raise ApiError(409, "profile_source_changed", "Основание результата не подтверждено")
+    confirmed_paths = v2_adapter().verified_source_paths if data.mode else None
+    verified = (
+        confirmed_paths(result, source_id=legend.id, source=legend.content)
+        if confirmed_paths
+        else {
+            path
+            for section, part in result.sections.items()
+            for path, suggestion in _candidates(section, part).items()
+            if isinstance(suggestion, profile.Evidence)
+            and suggestion.kind == "source"
+            and profile._qualify_source(
+                suggestion,
+                profile._CLAUSE_END.split(legend.content.casefold()),
+                legend.content,
+            ).kind
+            == "source"
+        }
+    )
+    previous = Passport.model_validate(version.passport)
+    passport = previous.model_copy(deep=True)
+    rebuild = data.mode == "rebuild"
+    if rebuild:
+        passport = empty_passport()
+        passport.sections["legend"].fields["full_name"] = previous.sections["legend"].fields[
+            "full_name"
+        ]
+    paths = profile.section_paths(selected) | (EXTRA_PATHS if data.mode else set())
+    chosen = set(selected_paths) if selected_paths is not None else paths
+    if (
+        not chosen
+        or not chosen <= paths
+        or (selected_paths is not None and len(chosen) != len(selected_paths))
+    ):
+        raise ApiError(422, "profile_paths_invalid", "Выберите уникальные пути из результата")
+    protected = (
+        _protected(db, version, previous, paths) | set(data.protected_paths)
+        if not rebuild
+        else set()
+    )
     applied, skipped = [], {}
     provenance: dict[str, dict[str, str]] = {}
+    portrait_provenance: list[dict[str, object]] = []
     for section in selected:
         for path, suggestion in _candidates(section, result.sections[section]).items():
-            if path not in paths or path in protected:
+            if path not in chosen:
+                continue
+            if path in protected:
                 skipped[path] = "manual"
                 continue
-            if _path_digest(passport, path) != data.baseline[path]:
+            if not rebuild and _path_digest(previous, path) != data.baseline[path]:
                 skipped[path] = "changed"
                 continue
             field = path.split(".", 1)[1]
@@ -474,6 +616,9 @@ def apply(
                     continue
                 passport.sections[section].narrative = narrative
             else:
+                if suggestion.kind == "source" and path not in verified:
+                    skipped[path] = "unverified_source"
+                    continue
                 if suggestion.kind == "unknown":
                     skipped[path] = "unknown"
                     continue
@@ -506,22 +651,142 @@ def apply(
                     }
             applied.append(path)
 
+    if data.mode is not None:
+        if passport.schema_version == 1:
+            passport.schema_version = 2
+            passport.portrait = Portrait()
+            passport.traits = {key: Trait() for key in TRAIT_KEYS}
+
+        assert passport.traits is not None and passport.portrait is not None
+        actual = set()
+        for path in verified & profile.section_paths(selected):
+            section, key = path.split(".", 1)
+            evidence = result.sections[section].fields.get(key)
+            saved_field = passport.sections[section].fields.get(key)
+            if (
+                evidence is not None
+                and saved_field is not None
+                and saved_field.value == evidence.value
+                and saved_field.certainty == "defined"
+            ):
+                actual.add(path)
+        # Re-evaluate dependencies against values this operation actually retained or applied.
+        retained = actual | set(applied)
+        for path in protected:
+            value = _path_value(passport, path)
+            retained_value = value if isinstance(value, str) else value.value
+            if retained_value is not None and retained_value != "":
+                retained.add(path)
+        adapter = v2_adapter()
+        extended = adapter.ProfileResultV2.model_validate(result)
+        extras = extended.model_dump()
+        for key in TRAIT_KEYS:
+            path = f"traits.{key}"
+            if path not in chosen:
+                continue
+            if path in protected or (
+                not rebuild and _path_digest(previous, path) != data.baseline[path]
+            ):
+                skipped[path] = "manual" if path in protected else "changed"
+                continue
+            item = extras["traits"][key]
+            if item["value"] is None:
+                skipped[path] = "unknown"
+                continue
+            proposed_trait = Trait(
+                value=item["value"],
+                rationale=item["rationale"],
+                certainty="hypothesis",
+                editor_approved=True,
+                source_kind="ai_suggestion",
+                dependencies=[dep for dep in item["paths"] if dep in retained and dep != path],
+            )
+            if passport.traits[key] != proposed_trait:
+                passport.traits[key] = proposed_trait
+                applied.append(path)
+        if "portrait" in chosen:
+            if "portrait" in protected or (
+                not rebuild and _path_digest(previous, "portrait") != data.baseline["portrait"]
+            ):
+                skipped["portrait"] = "manual" if "portrait" in protected else "changed"
+            else:
+                fragments = extended.portrait_fragments
+                text_parts: list[str] = []
+                blocks: list[PortraitBlock] = []
+                end = 0
+                for fragment in fragments:
+                    text = fragment.text
+                    if not text:
+                        continue
+                    if text_parts:
+                        text_parts.append("\n")
+                        end += 1
+                    start, end = end, end + utf16_length(text)
+                    trusted = fragment.kind == "source" and adapter.source_fragment_is_verified(
+                        fragment,
+                        source_id=legend.id,
+                        source=legend.content,
+                        result=result,
+                        confirmed_paths=actual,
+                    )
+                    text_parts.append(text)
+                    if trusted:
+                        portrait_provenance.append(
+                            {
+                                "start": start,
+                                "end": end,
+                                "paths": fragment.paths,
+                                "run_id": str(run_id),
+                                "source_id": str(data.source_id),
+                                "source_hash": data.source_hash,
+                                "quote": text,
+                            }
+                        )
+                    blocks.append(
+                        PortraitBlock(
+                            start=start,
+                            end=end,
+                            kind="source" if trusted else "hypothesis",
+                            paths=[
+                                path
+                                for path in fragment.paths
+                                if path != "portrait" and path in retained
+                            ],
+                        )
+                    )
+                portrait = Portrait(text="".join(text_parts), blocks=blocks)
+                if portrait != passport.portrait:
+                    passport.portrait = portrait
+                    applied.append("portrait")
+        passport = Passport.model_validate(passport.model_dump(mode="json"))
+        if rebuild:
+            version = personas.replace_profile_draft(db, p, persona, version, passport, request)
+    write_paths = sorted(
+        set(applied)
+        | ({"schema_version"} if previous.schema_version != passport.schema_version else set())
+    )
     personas.save_draft_content(
         db,
         p,
         persona,
         version,
         passport,
-        sorted(applied),
+        write_paths,
         request=request,
         audit_action="persona.profile_apply",
-        audit_details={"profile_run_id": str(run_id), "provenance": provenance},
+        audit_details={
+            "profile_run_id": str(run_id),
+            "provenance": provenance,
+            **({"portrait_provenance": portrait_provenance} if "portrait" in applied else {}),
+        },
     )
     review = Review(
         revision=version.revision,
         content_hash=version.content_hash,
         applied_paths=sorted(applied),
         skipped_paths=skipped,
+        applied_version_id=version.id if data.mode else None,
+        applied_revision=version.revision if data.mode else None,
     )
     run.profile_review = review.model_dump(mode="json")
     audit.record(
@@ -533,7 +798,5 @@ def apply(
         request=request,
         details=run.profile_review,
     )
-    if applied:
-        jobs.record_signal(db, version, p.user.id)
     jobs.commit(db)
     return review

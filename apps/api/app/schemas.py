@@ -193,6 +193,19 @@ class VersionUpdate(BaseModel):
     expected_revision: int = Field(ge=1)
 
 
+class PassportChecksIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_id: UUID
+    expected_revision: int = Field(ge=1, strict=True)
+
+
+class PassportChecksOut(BaseModel):
+    version_id: UUID
+    content_hash: str
+    final_run_id: UUID
+    lab_run_id: UUID
+
+
 class ActivateIn(BaseModel):
     version_id: UUID
 

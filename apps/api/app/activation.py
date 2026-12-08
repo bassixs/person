@@ -45,16 +45,20 @@ def _confirmed(
     ).all()
     if len(events) != 1 or events[0].entity_version != version.label:
         return False
+    from app.services.validation import validation_rules_version
+
     expected = {
         "version_id": str(version.id),
         "content_hash": version.content_hash,
-        "validation_rules_version": report_rules.VALIDATION_RULES_VERSION,
+        "validation_rules_version": validation_rules_version(version),
         **rules,
     }
     return all(events[0].details.get(key) == value for key, value in expected.items())
 
 
 def activation_blockers(db: Session, persona: Persona, version: PersonaVersion) -> list[Blocker]:
+    from app.services.lab import scoring_rules_version
+
     if persona.status == "archived":
         return [Blocker("persona_archived", "Личность в архиве: сначала верните её из архива")]
     blockers: list[Blocker] = []
@@ -145,7 +149,7 @@ def activation_blockers(db: Session, persona: Persona, version: PersonaVersion) 
         lab,
         "persona.lab_done",
         suite_version=lab_skill.SUITE_VERSION,
-        scoring_rules_version=report_rules.LAB_SCORING_VERSION,
+        scoring_rules_version=scoring_rules_version(version),
     ):
         blockers.append(
             Blocker(
