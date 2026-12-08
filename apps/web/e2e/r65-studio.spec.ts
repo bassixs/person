@@ -34,7 +34,7 @@ test("студия сохраняет ручной текст, происхож�
 
   await expect(apply).toBeEnabled({ timeout: 20_000 });
   await page.getByText(/^Поля девяти разделов/).click();
-  await page.getByRole("checkbox", { name: "Род занятий", exact: true }).uncheck();
+  await page.getByRole("checkbox", { name: "Легенда и биография · Род занятий", exact: true }).uncheck();
   await apply.click();
   await expect.poll(async () => (await version(draft)).passport.schema_version).toBe(2);
 
