@@ -25,6 +25,7 @@ from app.ai.paid_steps import (
     PaidStepStopped,
     execute_paid_step,
     paid_step_scope,
+    validate_profile_issues,
 )
 from app.ai.validator import ValidationOut
 from app.config import get_settings
@@ -297,6 +298,138 @@ def test_malformed_choices_have_no_finish_reason(choices):
     from app.ai.paid_steps import _finish_reason
 
     assert _finish_reason({"choices": choices}) is None
+
+
+PROFILE_ISSUES = [
+    {"kind": "structure", "code": "integer_expected", "path": "traits.empathy.value"},
+    {"kind": "domain", "code": "path_duplicate", "path": "questions[].paths"},
+    {"kind": "domain", "code": "field_locked", "path": "sections.legend.fields.full_name"},
+    {"kind": "structure", "code": "extra", "path": "portrait_fragments[]"},
+    {"kind": "domain", "code": "section_extra", "path": "sections"},
+]
+
+
+def test_profile_issues_are_closed_and_detached():
+    clean = validate_profile_issues(PROFILE_ISSUES)
+    assert clean == PROFILE_ISSUES and clean[0] is not PROFILE_ISSUES[0]
+    assert len(json.dumps(clean).encode()) <= 1536
+    for path in (
+        "$",
+        "sections.family",
+        "sections.family.fields",
+        "traits",
+        "traits.humor.paths[]",
+        "sections.family.fields.close_people.value[]",
+        "conflicts[].text",
+        "sections.experience.narrative_hypothesis",
+        "portrait_fragments[].kind",
+    ):
+        block = [dict(clean[0], path=path)]
+        assert validate_profile_issues(block) == block
+    for path in (
+        "sections.family.fields.full_name",
+        "traits.household",
+        "questions[].kind",
+        "sections.legend.fields.household.value",
+        "traits.empathy.paths[0]",
+        "portrait_fragments[0].text",
+        "traits.empathy.value[]",
+        "questions[].paths.secret",
+        "sections.family.fields.household.value[]",
+        "traits.empathy.value\n",
+        "x" * 129,
+    ):
+        assert validate_profile_issues([dict(clean[0], path=path)]) is None
+
+
+@pytest.mark.parametrize(
+    ("block", "issue", "reason", "version", "accepted"),
+    [
+        (PROFILE_ISSUES, "schema_violation", "invalid_result", "3", True),
+        (PROFILE_ISSUES, "schema_violation", "invalid_result", "2", False),
+        (PROFILE_ISSUES, "schema_violation", "model_mismatch", "3", False),
+        (PROFILE_ISSUES, "length_limit", "invalid_result", "3", False),
+        (PROFILE_ISSUES, "invalid_json", "invalid_result", "3", False),
+        (
+            [PROFILE_ISSUES[0], dict(PROFILE_ISSUES[1], msg="private-marker")],
+            "schema_violation",
+            "invalid_result",
+            "3",
+            False,
+        ),
+        ([PROFILE_ISSUES[0]] * 2, "schema_violation", "invalid_result", "3", False),
+        (
+            PROFILE_ISSUES + [dict(PROFILE_ISSUES[0], path="$")],
+            "schema_violation",
+            "invalid_result",
+            "3",
+            False,
+        ),
+        ([], "schema_violation", "invalid_result", "3", False),
+        ([{"input": "private-marker"}], "schema_violation", "invalid_result", "3", False),
+    ],
+)
+def test_synthetic_profile_decoder_keeps_receipt(
+    bench, monkeypatch, caplog, block, issue, reason, version, accepted
+):
+    ledger, context = bench
+    context = replace(
+        context,
+        stage="persona-profile",
+        unit_key="profile",
+        schema_version=version + "." + "a" * 64,
+    )
+    calls = []
+
+    def send(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "model": "final",
+                "usage": {"cost_rub": 0.25},
+                "choices": [
+                    {
+                        "finish_reason": "length" if issue == "length_limit" else "stop",
+                        "message": {"content": "private-marker"},
+                    }
+                ],
+            },
+        )
+
+    def decode(payload):
+        class Rejected(PaidStepStopped):
+            result_issue = issue
+            validation_issues = block
+
+        raise Rejected(reason)
+
+    register_transport(monkeypatch, send)
+    request = PaidRequest(
+        "https://synthetic.invalid/v1/chat/completions",
+        "key",
+        {"model": "final"},
+        5,
+        "persona-profile",
+        "r2",
+    )
+    with pytest.raises(PaidStepStopped, match=reason):
+        execute_paid_step(context, request, decode)
+    with pytest.raises(PaidStepStopped):
+        execute_paid_step(context, request, decode)
+    assert len(calls) == len(ledger.receipts) == 1 and not ledger.artifacts
+    attempt, outcome, evidence = ledger.receipts[0]
+    assert outcome == "confirmed_error" and evidence["safe_to_retry"] is False
+    assert evidence["amount"] == "0.25" and evidence["error_code"] == reason
+    assert evidence.get("result_issue") == (issue if reason == "invalid_result" else None)
+    if accepted:
+        assert evidence["validation_issues"] == PROFILE_ISSUES
+    else:
+        assert "validation_issues" not in evidence
+    assert "private-marker" not in repr(evidence) + caplog.text
+    with session_factory()() as db:
+        trace = db.get(AiRun, attempt)
+        assert trace.error == reason and trace.cost_rub == 0.25
 
 
 def test_reuse_and_provider_receipt(bench, monkeypatch):

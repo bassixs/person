@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal, Inexact, InvalidOperation, localcontext
+from types import MappingProxyType
 from typing import Any, Literal, Never, Protocol, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -28,6 +29,7 @@ from app.db import session_factory
 from app.job_queue import Execution, LeaseLost
 from app.model_identity import matches_requested_model
 from app.models import AiRun, BackgroundJob, PaidStep
+from app.passport import FIELD_TYPES, TRAIT_KEYS
 
 T = TypeVar("T")
 Disposition = Literal["recorded", "already_recorded", "reconciliation_required"]
@@ -38,6 +40,115 @@ FINISH_REASONS = frozenset(
     {"stop", "length", "content_filter", "tool_calls", "function_call", "other"}
 )
 RESULT_ISSUES = frozenset({"invalid_format", "invalid_json", "schema_violation", "length_limit"})
+
+
+STRUCTURE_CODES = MappingProxyType(
+    {
+        "missing": "required",
+        "extra_forbidden": "extra",
+        "int_type": "integer_expected",
+        "string_type": "string_expected",
+        "list_type": "array_expected",
+        "dict_type": "object_expected",
+        "model_type": "object_expected",
+        "literal_error": "invalid_choice",
+        "enum": "invalid_choice",
+        "string_too_short": "text_short",
+        "string_too_long": "text_long",
+        "string_pattern_mismatch": "text_pattern",
+        "too_short": "items_min",
+        "too_long": "items_max",
+        "greater_than_equal": "number_range",
+        "less_than_equal": "number_range",
+    }
+)
+VALIDATION_CODES = MappingProxyType(
+    {
+        "structure": frozenset(STRUCTURE_CODES.values()) | {"value_type", "structure_other"},
+        "domain": frozenset(
+            {
+                "section_missing",
+                "section_extra",
+                "trait_missing",
+                "trait_extra",
+                "field_locked",
+                "field_unknown",
+                "tags_expected",
+                "text_expected",
+                "unknown_nonnull",
+                "known_null",
+                "quote_forbidden",
+                "path_required",
+                "path_duplicate",
+                "path_scope",
+                "path_unknown",
+                "portrait_count",
+                "portrait_total",
+                "conflict_count",
+                "question_count",
+                "narrative_length",
+                "domain_other",
+            }
+        ),
+    }
+)
+
+
+def _validation_paths() -> frozenset[str]:
+    paths = {"$", "sections", "traits"}
+    for section, fields in FIELD_TYPES.items():
+        base = f"sections.{section}"
+        paths.update((base, f"{base}.fields", f"{base}.narrative_hypothesis"))
+        for field_name, field_type in fields.items():
+            field_path = f"{base}.fields.{field_name}"
+            paths.add(field_path)
+            paths.update(f"{field_path}.{key}" for key in ("kind", "value", "quote"))
+            if field_type == "tags":
+                paths.add(f"{field_path}.value[]")
+    for trait in TRAIT_KEYS:
+        base = f"traits.{trait}"
+        paths.add(base)
+        paths.update(f"{base}.{key}" for key in ("value", "rationale", "paths", "paths[]"))
+    for name in ("portrait_fragments", "questions", "conflicts"):
+        paths.update((name, f"{name}[]"))
+        paths.update(f"{name}[].{key}" for key in ("text", "paths", "paths[]"))
+    paths.add("portrait_fragments[].kind")
+    return frozenset(paths)
+
+
+VALIDATION_PATHS = _validation_paths()
+
+
+def validate_profile_issues(value: object) -> list[dict[str, str]] | None:
+    """Copy an already normalized block or discard it in full, without inspecting raw errors."""
+    if type(value) is not list or not 1 <= len(value) <= 5:
+        return None
+    clean: list[dict[str, str]] = []
+    for item in value:
+        if type(item) is not dict or len(item) != 3:
+            return None
+        if any(type(k) is not str or type(v) is not str for k, v in item.items()):
+            return None
+        if item.keys() != {"kind", "code", "path"}:
+            return None
+        kind, code, path = item["kind"], item["code"], item["path"]
+        if kind not in VALIDATION_CODES or code not in VALIDATION_CODES[kind]:
+            return None
+        if len(path) > 128 or not path.isascii() or path not in VALIDATION_PATHS or item in clean:
+            return None
+        clean.append({"kind": kind, "code": code, "path": path})
+    if len(json.dumps(clean, separators=(",", ":")).encode("utf-8")) > 1536:
+        return None
+    return clean
+
+
+def is_profile_v2_step(stage: str, schema_version: object) -> bool:
+    # V2 binds rules version 3 and the SHA-256 of the skill definition in the paid unit.
+    return (
+        stage == "persona-profile"
+        and isinstance(schema_version, str)
+        and re.fullmatch(r"3\.[0-9a-f]{64}", schema_version) is not None
+    )
 
 
 def _finish_reason(payload: dict[str, Any]) -> str | None:
@@ -581,6 +692,15 @@ def execute_paid_step(
             issue = getattr(exc, "result_issue", None)
             if isinstance(issue, str) and issue in RESULT_ISSUES:
                 evidence["result_issue"] = issue
+                if (
+                    issue == "schema_violation"
+                    and evidence.get("finish_reason") != "length"
+                    and request.skill == "persona-profile"
+                    and is_profile_v2_step(context.stage, context.schema_version)
+                ):
+                    issues = validate_profile_issues(getattr(exc, "validation_issues", None))
+                    if issues is not None:
+                        evidence["validation_issues"] = issues
         _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
         raise
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):

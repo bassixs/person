@@ -15,7 +15,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import audit, job_queue
-from app.ai.paid_steps import FINISH_REASONS, RESULT_ISSUES
+from app.ai.paid_steps import (
+    FINISH_REASONS,
+    RESULT_ISSUES,
+    is_profile_v2_step,
+    validate_profile_issues,
+)
 from app.config import get_settings
 from app.db import session_factory
 from app.model_identity import matches_requested_model
@@ -616,7 +621,12 @@ def _validated_evidence(outcome: ReceiptOutcome, evidence: dict[str, Any]) -> di
         raise ValueError("Unsupported receipt outcome")
     clean: dict[str, Any] = {}
     for key, value in evidence.items():
-        if key in _DIAGNOSTICS:
+        if key == "validation_issues":
+            issues = validate_profile_issues(value)
+            if issues is None:
+                raise ValueError("Invalid validation issues")
+            clean[key] = issues
+        elif key in _DIAGNOSTICS:
             if not isinstance(value, str) or value not in _DIAGNOSTICS[key]:
                 raise ValueError(f"Invalid receipt field: {key}")
             clean[key] = value
@@ -660,6 +670,10 @@ def _validated_evidence(outcome: ReceiptOutcome, evidence: dict[str, Any]) -> di
     for key in ("prompt_tokens", "completion_tokens", "latency_ms"):
         if key in clean and (type(clean[key]) is not int or clean[key] < 0):
             raise ValueError(f"Invalid receipt field: {key}")
+    if "validation_issues" in clean and (
+        clean.get("result_issue") != "schema_violation" or clean.get("finish_reason") == "length"
+    ):
+        raise ValueError("Validation issues require a schema violation")
     if "result_issue" in clean and (
         outcome != "confirmed_error"
         or clean.get("error_code") != "invalid_result"
@@ -710,6 +724,12 @@ def record_receipt(
     digest = _digest([outcome, clean])
     with session_factory().begin() as db:
         attempt, step, job, scope = _receipt_target(db, attempt_id)
+        if "validation_issues" in clean and (
+            not is_profile_v2_step(step.stage, step.request_meta.get("schema_version"))
+            or clean.get("schema_version", step.request_meta["schema_version"])
+            != step.request_meta["schema_version"]
+        ):
+            raise ValueError("Validation issues require a v2 profile step")
         existing = db.scalar(
             select(PaidReceipt).where(
                 PaidReceipt.attempt_id == attempt_id,

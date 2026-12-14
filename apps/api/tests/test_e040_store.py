@@ -473,6 +473,133 @@ def test_issue_requires_explicit_nonretryable_error():
             )
 
 
+@pytest.mark.parametrize("late,known", [(False, True), (False, False), (True, True)])
+def test_profile_issues_in_postgres(opened, late, known):
+    from tests.test_e040_paid_steps import PROFILE_ISSUES
+
+    job_id = enqueue(spec())
+    with queue.claim(job_id) as owner:
+        step = ledger.prepare(
+            job_id,
+            owner.token,
+            "persona-profile",
+            "profile",
+            DIGEST,
+            "fixture",
+            "mock",
+            schema_version="3." + DIGEST,
+        )
+        sent = ledger.reserve(step, owner.token)
+        attempt_id = sent["attempt_id"]
+        assert ledger.confirm_send(job_id, owner.token, attempt_id, sent["client_request_id"])
+        evidence = dict(
+            error_code="invalid_result",
+            safe_to_retry=False,
+            result_issue="schema_violation",
+            finish_reason="stop",
+            validation_issues=PROFILE_ISSUES,
+        )
+        if known:
+            evidence.update(amount="1.25", currency="RUB", cost_kind="provider_reported")
+        if late:
+            ledger.mark_unknown(attempt_id, "provider_response_lost")
+        previous = read(job_id).state
+        assert ledger.record_receipt(attempt_id, "confirmed_error", evidence) == "recorded"
+        assert ledger.record_receipt(attempt_id, "confirmed_error", evidence) == "already_recorded"
+        assert read(job_id).state == previous
+        assert ledger.reserve(step, owner.token)["status"] != "reserved"
+    with session_factory()() as db:
+        attempt = db.scalars(select(PaidAttempt)).one()
+        receipt = db.scalars(select(PaidReceipt)).one()
+        assert attempt.evidence == receipt.evidence == evidence
+        assert attempt.amount == (Decimal("1.25") if known else None)
+        assert attempt.state == "confirmed_error" and not receipt.conflict
+
+
+def test_port_rejects_untrusted_profile_issues_before_write(opened):
+    item = {"kind": "structure", "code": "required", "path": "traits.empathy.value"}
+    evidence = dict(
+        error_code="invalid_result",
+        safe_to_retry=False,
+        result_issue="schema_violation",
+        validation_issues=[item],
+    )
+    job_id = enqueue(spec())
+    with queue.claim(job_id) as owner:
+        step = ledger.prepare(
+            job_id,
+            owner.token,
+            "persona-profile",
+            "profile",
+            DIGEST,
+            "fixture",
+            "mock",
+            schema_version="3." + DIGEST,
+        )
+        attempt_id = ledger.reserve(step, owner.token)["attempt_id"]
+        for invalid in (
+            None,
+            [],
+            [item, item],
+            [dict(item, kind="domain")],
+            [dict(item, code="private-marker")],
+            [dict(item, path="traits.private-marker")],
+            [dict(item, path="sections.family.fields.full_name")],
+            [item, dict(item, ctx={"input": "private-marker"})],
+            [dict(item, code=[])],
+            [dict(item, path="traits.empathy." + ("x" * 129))],
+        ):
+            with pytest.raises(ValueError, match="Invalid validation issues"):
+                ledger.record_receipt(
+                    attempt_id, "confirmed_error", dict(evidence, validation_issues=invalid)
+                )
+        for override in (
+            {"result_issue": "invalid_json"},
+            {"result_issue": "length_limit"},
+            {"finish_reason": "length"},
+            {"error_code": "model_mismatch"},
+            {"safe_to_retry": True},
+            {"schema_version": "2." + DIGEST},
+        ):
+            with pytest.raises(ValueError):
+                ledger.record_receipt(attempt_id, "confirmed_error", {**evidence, **override})
+        for outcome in ("financial_only", "confirmed_result"):
+            with pytest.raises(ValueError):
+                ledger.record_receipt(attempt_id, outcome, evidence)
+    with session_factory()() as db:
+        attempt = db.get(PaidAttempt, attempt_id)
+        assert attempt.state == "possibly_sent" and not attempt.evidence
+        assert db.scalar(select(PaidReceipt)) is None
+
+
+@pytest.mark.parametrize("stage,version", [("persona-profile", "2"), ("validation", "3")])
+def test_port_checks_persisted_profile_identity(opened, stage, version):
+    job_id = enqueue(spec())
+    with queue.claim(job_id) as owner:
+        step = ledger.prepare(
+            job_id,
+            owner.token,
+            stage,
+            "profile",
+            DIGEST,
+            "fixture",
+            "mock",
+            schema_version=version + "." + DIGEST,
+        )
+        attempt_id = ledger.reserve(step, owner.token)["attempt_id"]
+        evidence = dict(
+            error_code="invalid_result",
+            safe_to_retry=False,
+            result_issue="schema_violation",
+            validation_issues=[{"kind": "structure", "code": "extra", "path": "$"}],
+            schema_version="3." + DIGEST,
+        )
+        with pytest.raises(ValueError, match="v2 profile step"):
+            ledger.record_receipt(attempt_id, "confirmed_error", evidence)
+    with session_factory()() as db:
+        assert db.scalar(select(PaidReceipt)) is None
+
+
 def test_recovery_does_not_retry_a_confirmed_nonretryable_charge(opened):
     job_id = enqueue(spec())
     with queue.claim(job_id) as owner:
