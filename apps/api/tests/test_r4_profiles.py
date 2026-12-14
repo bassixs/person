@@ -97,7 +97,7 @@ def _result(sections, household="Предположительно много ч�
     }
 
 
-def _provider(monkeypatch, response=None, *, lost=False, model="simulator"):
+def _provider(monkeypatch, response=None, *, lost=False, model="simulator", choice=None):
     settings = get_settings()
     monkeypatch.setattr(settings, "ai_monthly_budget_rub", Decimal("100"))
     calls = []
@@ -121,7 +121,9 @@ def _provider(monkeypatch, response=None, *, lost=False, model="simulator"):
             200,
             json={
                 "model": model,
-                "choices": [{"message": {"content": json.dumps(response)}}],
+                "choices": [
+                    choice if choice is not None else {"message": {"content": json.dumps(response)}}
+                ],
                 "usage": {"cost_rub": 0.25},
             },
         )

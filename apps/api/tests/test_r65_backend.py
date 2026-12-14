@@ -166,7 +166,18 @@ def test_checks_are_atomic_and_intent_replays_while_draft_changes(client_for, mo
 
 
 @pytest.mark.parametrize("mode", ["complete", "rebuild"])
-def test_rejected_preview_keeps_source_draft_and_single_charge(client_for, monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("issue", "content", "finish", "stored"),
+    [
+        ("invalid_format", ["private-payload"], "private-payload", "other"),
+        ("invalid_json", '{"private-payload":', "stop", "stop"),
+        ("schema_violation", '{"unexpected":"private-payload"}', None, None),
+        ("length_limit", '{"private-payload":', "length", "length"),
+    ],
+)
+def test_rejected_preview_keeps_source_draft_and_single_charge(
+    client_for, monkeypatch, mode, issue, content, finish, stored, caplog
+):
     from decimal import Decimal
 
     from app import jobs
@@ -175,7 +186,14 @@ def test_rejected_preview_keeps_source_draft_and_single_charge(client_for, monke
 
     editor = client_for("editor@example.invalid", ["editor"])
     base, url = create(editor)
-    draft = editor.get(url).json()
+    with session_factory().begin() as db:
+        active = db.get(PersonaVersion, UUID(url.split("/")[-1]))
+        active.state = "active"
+        persona = db.get(Persona, active.persona_id)
+        persona.status = "active"
+        persona.active_version_id = active.id
+    draft = editor.post(f"{base}/versions").json()
+    url = f"{base}/versions/{draft['id']}"
     passport = v2(draft["passport"])
     passport["traits"]["sociability"] = {"value": 2}
     saved = editor.put(
@@ -191,14 +209,19 @@ def test_rejected_preview_keeps_source_draft_and_single_charge(client_for, monke
                     select(
                         PersonaVersion.id,
                         PersonaVersion.state,
+                        PersonaVersion.revision,
                         PersonaVersion.content_hash,
                         PersonaVersion.passport,
-                    )
+                    ).order_by(PersonaVersion.id)
                 ).all(),
             )
 
     before = snapshot()
-    calls = _provider(monkeypatch, {"unexpected": "private-payload"})
+    assert before[0] and {row.state for row in before[2]} == {"active", "draft"}
+    choice = {"message": {"content": content}}
+    if finish is not None:
+        choice["finish_reason"] = finish
+    calls = _provider(monkeypatch, choice=choice)
     response = editor.c.post(
         f"{base}/profile-runs",
         headers={**editor._h(), "Idempotency-Key": str(uuid4())},
@@ -218,12 +241,19 @@ def test_rejected_preview_keeps_source_draft_and_single_charge(client_for, monke
         == 409
     )
     assert editor.get(url).json() == saved and snapshot() == before
+    assert len(calls) == 1 and "private-payload" not in caplog.text
     with session_factory()() as db:
         attempt = db.scalars(select(PaidAttempt)).one()
         receipt = db.scalars(select(PaidReceipt)).one()
         assert attempt.id == receipt.attempt_id and attempt.amount == Decimal("0.25")
         assert attempt.state == receipt.outcome == "confirmed_error"
-        assert receipt.evidence["safe_to_retry"] is False
+        for evidence in (attempt.evidence, receipt.evidence):
+            assert evidence["safe_to_retry"] is False
+            assert evidence["error_code"] == "invalid_result"
+            assert evidence["result_issue"] == issue
+            assert evidence.get("finish_reason") == stored
+            assert ("finish_reason" in evidence) == (stored is not None)
+            assert "result_ref" not in evidence
         assert "private-payload" not in repr((receipt.evidence, attempt.evidence))
 
 
@@ -265,7 +295,13 @@ def test_complete_and_rebuild_use_v2_fixture_without_mutating_previous_draft(
     assert saved["schema_version"] == 2
 
     def prepare(mode, current):
-        calls = _provider(monkeypatch, fixture["model_output"])
+        from app.models import PaidAttempt, PaidReceipt
+
+        choice = {
+            "message": {"content": json.dumps(fixture["model_output"])},
+            "finish_reason": "length",
+        }
+        calls = _provider(monkeypatch, choice=choice)
         response = editor.c.post(
             f"{base}/profile-runs",
             headers={**editor._h(), "Idempotency-Key": str(uuid4())},
@@ -282,6 +318,18 @@ def test_complete_and_rebuild_use_v2_fixture_without_mutating_previous_draft(
         detail = editor.get(endpoint).json()
         assert len(calls) == 1 and detail["status"] == "done", detail
         assert detail["mode"] == mode and detail["result"]["portrait_fragments"]
+        with session_factory()() as db:
+            rows = db.execute(
+                select(PaidAttempt, PaidReceipt).join(
+                    PaidReceipt, PaidReceipt.attempt_id == PaidAttempt.id
+                )
+            ).all()
+            assert len(rows) == (1 if mode == "complete" else 2)
+            for attempt, receipt in rows:
+                assert receipt.outcome == "confirmed_result"
+                for evidence in (attempt.evidence, receipt.evidence):
+                    assert evidence["finish_reason"] == "length"
+                    assert "result_issue" not in evidence
         return endpoint, run["id"], calls
 
     from app.services import profiles
