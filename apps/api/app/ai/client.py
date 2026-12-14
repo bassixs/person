@@ -150,6 +150,17 @@ class SkillCall:
     trace: dict[str, Any] = field(default_factory=dict)
 
 
+class _InvalidResult(PaidStepStopped):
+    """Expose only the decode stage to the receipt writer."""
+
+    def __init__(self, payload: dict[str, Any], issue: str) -> None:
+        super().__init__("invalid_result")
+        choices = payload.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices else None
+        limited = isinstance(first, dict) and first.get("finish_reason") == "length"
+        self.result_issue = "length_limit" if limited else issue
+
+
 def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
     """Вызывает модель и возвращает (валидированный результат, имя модели)."""
     provider = get_provider(call.model)
@@ -163,10 +174,20 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
             raise PaidStepStopped("operation_failed")
 
         def decode(payload: dict[str, Any]) -> tuple[T, str]:
-            completion = _completion(payload)
+            try:
+                completion = _completion(payload)
+            except (KeyError, IndexError, TypeError, ValueError):
+                raise _InvalidResult(payload, "invalid_format") from None
             if call.require_model_match and (not call.model or completion.model != call.model):
                 raise PaidStepStopped("model_mismatch")
-            result = schema.model_validate(_parse_json(completion.text))
+            try:
+                parsed = _parse_json(completion.text)
+            except ValueError:
+                raise _InvalidResult(payload, "invalid_json") from None
+            try:
+                result = schema.model_validate(parsed)
+            except ValidationError:
+                raise _InvalidResult(payload, "schema_violation") from None
             return result, completion.model or provider.model
 
         return execute_paid_step(
