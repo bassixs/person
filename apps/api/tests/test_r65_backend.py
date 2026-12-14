@@ -165,6 +165,68 @@ def test_checks_are_atomic_and_intent_replays_while_draft_changes(client_for, mo
     assert len(set(publisher)) == 2
 
 
+@pytest.mark.parametrize("mode", ["complete", "rebuild"])
+def test_rejected_preview_keeps_source_draft_and_single_charge(client_for, monkeypatch, mode):
+    from decimal import Decimal
+
+    from app import jobs
+    from app.models import PaidAttempt, PaidReceipt, Persona
+    from tests.test_r4_profiles import _provider
+
+    editor = client_for("editor@example.invalid", ["editor"])
+    base, url = create(editor)
+    draft = editor.get(url).json()
+    passport = v2(draft["passport"])
+    passport["traits"]["sociability"] = {"value": 2}
+    saved = editor.put(
+        url, json={"passport": passport, "expected_revision": draft["revision"]}
+    ).json()
+
+    def snapshot():
+        with session_factory()() as db:
+            return (
+                db.scalars(select(Persona.active_version_id)).one(),
+                db.execute(select(PersonaSourceMaterial.id, PersonaSourceMaterial.content)).all(),
+                db.execute(
+                    select(
+                        PersonaVersion.id,
+                        PersonaVersion.state,
+                        PersonaVersion.content_hash,
+                        PersonaVersion.passport,
+                    )
+                ).all(),
+            )
+
+    before = snapshot()
+    calls = _provider(monkeypatch, {"unexpected": "private-payload"})
+    response = editor.c.post(
+        f"{base}/profile-runs",
+        headers={**editor._h(), "Idempotency-Key": str(uuid4())},
+        json={"version_id": saved["id"], "expected_revision": saved["revision"], "mode": mode},
+    )
+    assert response.status_code == 202, response.text
+    run = response.json()
+    endpoint = f"{base}/profile-runs/{run['id']}"
+    for _ in range(2):
+        jobs.execute_job(UUID(run["operation"]["id"]))
+        view = editor.get(endpoint).json()
+        assert view["operation"]["reason_code"] == "invalid_result"
+        assert view["result"] is None and len(calls) == 1
+        assert "private-payload" not in repr(view) and "result_issue" not in repr(view)
+    assert (
+        editor.post(f"{endpoint}/apply", json={"expected_revision": saved["revision"]}).status_code
+        == 409
+    )
+    assert editor.get(url).json() == saved and snapshot() == before
+    with session_factory()() as db:
+        attempt = db.scalars(select(PaidAttempt)).one()
+        receipt = db.scalars(select(PaidReceipt)).one()
+        assert attempt.id == receipt.attempt_id and attempt.amount == Decimal("0.25")
+        assert attempt.state == receipt.outcome == "confirmed_error"
+        assert receipt.evidence["safe_to_retry"] is False
+        assert "private-payload" not in repr((receipt.evidence, attempt.evidence))
+
+
 def test_complete_and_rebuild_use_v2_fixture_without_mutating_previous_draft(
     client_for, monkeypatch
 ):

@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import audit, job_queue
+from app.ai.paid_steps import FINISH_REASONS, RESULT_ISSUES
 from app.config import get_settings
 from app.db import session_factory
 from app.model_identity import matches_requested_model
@@ -588,6 +589,7 @@ def read_result(result_ref: str) -> Any:
         return artifact.payload
 
 
+_DIAGNOSTICS = {"finish_reason": FINISH_REASONS, "result_issue": RESULT_ISSUES}
 _TEXT_FIELDS = {
     "provider",
     "endpoint",
@@ -614,7 +616,11 @@ def _validated_evidence(outcome: ReceiptOutcome, evidence: dict[str, Any]) -> di
         raise ValueError("Unsupported receipt outcome")
     clean: dict[str, Any] = {}
     for key, value in evidence.items():
-        if key in _TEXT_FIELDS:
+        if key in _DIAGNOSTICS:
+            if not isinstance(value, str) or value not in _DIAGNOSTICS[key]:
+                raise ValueError(f"Invalid receipt field: {key}")
+            clean[key] = value
+        elif key in _TEXT_FIELDS:
             if value is not None and (not isinstance(value, str) or not value or len(value) > 500):
                 raise ValueError(f"Invalid receipt field: {key}")
             clean[key] = value
@@ -654,6 +660,12 @@ def _validated_evidence(outcome: ReceiptOutcome, evidence: dict[str, Any]) -> di
     for key in ("prompt_tokens", "completion_tokens", "latency_ms"):
         if key in clean and (type(clean[key]) is not int or clean[key] < 0):
             raise ValueError(f"Invalid receipt field: {key}")
+    if "result_issue" in clean and (
+        outcome != "confirmed_error"
+        or clean.get("error_code") != "invalid_result"
+        or clean.get("safe_to_retry") is not False
+    ):
+        raise ValueError("Result issue requires a non-retryable invalid result")
     if "safe_to_retry" in clean and (
         type(clean["safe_to_retry"]) is not bool or outcome != "confirmed_error"
     ):

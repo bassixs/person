@@ -34,6 +34,22 @@ Disposition = Literal["recorded", "already_recorded", "reconciliation_required"]
 ReceiptOutcome = Literal["confirmed_result", "confirmed_error", "financial_only"]
 
 
+FINISH_REASONS = frozenset(
+    {"stop", "length", "content_filter", "tool_calls", "function_call", "other"}
+)
+RESULT_ISSUES = frozenset({"invalid_format", "invalid_json", "schema_violation", "length_limit"})
+
+
+def _finish_reason(payload: dict[str, Any]) -> str | None:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    reason = choices[0].get("finish_reason")
+    if not isinstance(reason, str) or not reason:
+        return None
+    return reason if reason in FINISH_REASONS else "other"
+
+
 class StepState(TypedDict):
     state: str
     result_ref: str | None
@@ -551,12 +567,20 @@ def execute_paid_step(
         evidence.update(error_code="provider_rejected", safe_to_retry=False)
         _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
         raise PaidStepStopped("provider_rejected")
+    if endpoint.path.endswith("/chat/completions"):
+        finish_reason = _finish_reason(payload)
+        if finish_reason is not None:
+            evidence["finish_reason"] = finish_reason
     try:
         result = decode(payload)
         if not matches_requested_model(model, evidence["actual_model"], provider, endpoint.path):
             raise PaidStepStopped("model_mismatch")
     except PaidStepStopped as exc:
         evidence.update(error_code=exc.reason_code, safe_to_retry=False)
+        if exc.reason_code == "invalid_result":
+            issue = getattr(exc, "result_issue", None)
+            if isinstance(issue, str) and issue in RESULT_ISSUES:
+                evidence["result_issue"] = issue
         _receipt(context, attempt_id, "confirmed_error", evidence, request, started)
         raise
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):

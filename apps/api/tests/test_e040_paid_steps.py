@@ -229,6 +229,76 @@ def answer(text='{"issues":[]}', model="final", usage=None):
     )
 
 
+@pytest.mark.parametrize(
+    ("issue", "finish", "expected"),
+    [
+        ("invalid_format", "content_filter", "content_filter"),
+        ("invalid_json", "stop", "stop"),
+        ("schema_violation", "tool_calls", "tool_calls"),
+        ("length_limit", "length", "length"),
+        (None, "function_call", "function_call"),
+        ("private-data", "private-data", "other"),
+        ([], {}, None),
+        ("", "", None),
+    ],
+)
+def test_safe_result_diagnostics(bench, monkeypatch, issue, finish, expected):
+    ledger, context = bench
+    calls = []
+
+    def send(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "model": "final",
+                "choices": [{"finish_reason": finish}, {"finish_reason": "length"}],
+                "usage": {"cost_rub": 0.25},
+            },
+        )
+
+    def decode(payload):
+        class Rejected(PaidStepStopped):
+            result_issue = issue
+
+        error = PaidStepStopped if issue is None else Rejected
+        raise error("invalid_result")
+
+    register_transport(monkeypatch, send)
+    request = PaidRequest(
+        "https://synthetic.invalid/v1/chat/completions",
+        "key",
+        {"model": "final"},
+        5,
+        "fixture",
+        "1",
+    )
+    with pytest.raises(PaidStepStopped, match="^invalid_result$"):
+        execute_paid_step(context, request, decode)
+    with pytest.raises(PaidStepStopped):
+        execute_paid_step(context, request, decode)
+    assert len(calls) == len(ledger.receipts) == 1 and not ledger.artifacts
+    _, outcome, evidence = ledger.receipts[0]
+    assert outcome == "confirmed_error" and evidence["safe_to_retry"] is False
+    assert evidence["error_code"] == "invalid_result" and evidence["amount"] == "0.25"
+    assert "private-data" not in repr(evidence)
+    if expected is None:
+        assert "finish_reason" not in evidence
+    else:
+        assert evidence["finish_reason"] == expected
+    if issue and issue != "private-data":
+        assert evidence["result_issue"] == issue
+    else:
+        assert "result_issue" not in evidence
+
+
+@pytest.mark.parametrize("choices", [None, [], {}, [None], [42], [{}], "length"])
+def test_malformed_choices_have_no_finish_reason(choices):
+    from app.ai.paid_steps import _finish_reason
+
+    assert _finish_reason({"choices": choices}) is None
+
+
 def test_reuse_and_provider_receipt(bench, monkeypatch):
     ledger, context = bench
     requests = []
@@ -236,7 +306,9 @@ def test_reuse_and_provider_receipt(bench, monkeypatch):
     def send(request):
         requests.append(request)
         assert next(iter(ledger.rows.values()))["state"] == "possibly_sent"
-        return answer(usage={"cost_rub": 0, "prompt_tokens": 7})
+        payload = answer(usage={"cost_rub": 0, "prompt_tokens": 7}).json()
+        payload["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, headers={"x-request-id": "provider-request"}, json=payload)
 
     register_transport(monkeypatch, send)
     assert check(context)[1] == "final"
@@ -250,6 +322,7 @@ def test_reuse_and_provider_receipt(bench, monkeypatch):
     assert evidence["actual_model"] == evidence["requested_model"] == "final"
     assert evidence["amount"] == "0" and evidence["currency"] == "RUB"
     assert evidence["prompt_tokens"] == 7 and evidence["result_hash"]
+    assert evidence["finish_reason"] == "length" and "result_issue" not in evidence
     assert "fixture-only" not in repr(evidence) and "Паспорт" not in repr(evidence)
     with session_factory()() as db:
         trace = db.get(AiRun, attempt)

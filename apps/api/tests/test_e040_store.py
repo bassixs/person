@@ -410,6 +410,69 @@ def test_draining_keeps_receipts_and_stops_new_external_steps(opened):
     assert read(job_id).state == "failed"
 
 
+@pytest.mark.parametrize(
+    "issue", [None, "invalid_format", "invalid_json", "schema_violation", "length_limit"]
+)
+def test_late_invalid_result_receipt_preserves_cost_and_history(opened, issue):
+    job_id = enqueue(spec())
+    with queue.claim(job_id) as owner:
+        step = prepare(job_id, owner)
+        sent = ledger.reserve(step, owner.token)
+        attempt_id = sent["attempt_id"]
+        assert ledger.confirm_send(job_id, owner.token, attempt_id, sent["client_request_id"])
+        ledger.mark_unknown(attempt_id, "provider_response_lost")
+    previous = read(job_id).state
+    evidence = dict(
+        amount="2.5",
+        currency="RUB",
+        cost_kind="provider_reported",
+        error_code="invalid_result",
+        safe_to_retry=False,
+    )
+    if issue:
+        evidence.update(
+            result_issue=issue, finish_reason="length" if issue == "length_limit" else "stop"
+        )
+    assert ledger.record_receipt(attempt_id, "confirmed_error", evidence) == "recorded"
+    assert ledger.record_receipt(attempt_id, "confirmed_error", evidence) == "already_recorded"
+    with session_factory()() as db:
+        attempt = db.get(PaidAttempt, attempt_id)
+        receipt = db.scalars(select(PaidReceipt).where(PaidReceipt.attempt_id == attempt_id)).one()
+        assert attempt.evidence == receipt.evidence == evidence
+        assert attempt.amount == Decimal("2.5") and attempt.state == "confirmed_error"
+    assert read(job_id).state == previous
+    with queue.claim(job_id) as duplicate:
+        assert duplicate is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"finish_reason": "Length"},
+        {"finish_reason": []},
+        {"finish_reason": None},
+        {"result_issue": "private-data"},
+        {"result_issue": {}},
+        {"result_issue": None},
+        {"safe_to_retry": True},
+        {"safe_to_retry": 0},
+        {"error_code": "model_mismatch"},
+    ],
+)
+def test_reject_invalid_diagnostic_evidence(overrides):
+    evidence = dict(error_code="invalid_result", result_issue="invalid_json", safe_to_retry=False)
+    with pytest.raises(ValueError):
+        ledger._validated_evidence("confirmed_error", {**evidence, **overrides})
+
+
+def test_issue_requires_explicit_nonretryable_error():
+    for outcome in ("confirmed_result", "financial_only", "confirmed_error"):
+        with pytest.raises(ValueError, match="Result issue"):
+            ledger._validated_evidence(
+                outcome, {"result_issue": "invalid_json", "error_code": "invalid_result"}
+            )
+
+
 def test_recovery_does_not_retry_a_confirmed_nonretryable_charge(opened):
     job_id = enqueue(spec())
     with queue.claim(job_id) as owner:
