@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from typing import Annotated, Literal
+from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
@@ -45,14 +45,29 @@ _GUARD = (
     "Новый штрих, пересказ, причинная связь или ручное сведение в тексте модели — hypothesis. "
     "Показывай неизвестное явно и не замещай его нейтральной оценкой 3. "
     "Оценка черты описывает поведение и требует основания с точным путём. "
-    "Пути в конфликтах и вопросах обязательны. "
+    "Верни все разделы с fields и все черты. В fields для tags нужен массив строк, "
+    "для text и longtext строка, при неизвестности null, не строка «неизвестно». "
+    "Не возвращай legend.full_name в fields даже как unknown. "
+    "Каждое значение source должно буквально входить в quote целыми словами с учётом регистра. "
+    "Не отсекай оговорки, учитывай отрицания и опровержения во всей легенде. "
+    "Для фрагмента source нужны подтверждённые поля, каждое с тем же текстом цитаты "
+    "или строкового значения. В сам фрагмент quote не добавляй. "
+    "Сумма длин всех text в portrait_fragments в символах Unicode без разделителей "
+    "не более max_summary_chars. Этот же предел действует отдельно для каждого "
+    "narrative_hypothesis (строка или null), в paths используй раздел.narrative. "
+    "Оценка только целым JSON-числом без дробной части и экспоненты (3, не 3.0 и не 3e0) "
+    "или null с объяснением. При оценке нужны заполненные непротиворечивые основания. "
+    "Пути точные, без повторов, в конфликтах и вопросах обязательны. "
     "Портрет, разделы и шкалы должны согласовываться; не скрывай противоречия гладким текстом."
 )
 _MODE_GUARD = {
     "complete": (
         "Дополняй пробелы. Сохрани ручные сведения как отдельные основания, "
         "не предлагай им замену. При расхождении сформулируй конфликт, "
-        "при нехватке данных задай вопрос по конкретному пути."
+        "при нехватке данных задай вопрос по конкретному пути. Учитывай также protected_paths "
+        "без записей в editor_context. Для защищённой черты верни объект с value=null, "
+        "rationale и paths, для защищённого портрета всё равно дай непустое предложение "
+        "в portrait_fragments, оно не заменяет ручной текст."
     ),
     "rebuild": "Построй новый вариант только из неизменяемой исходной легенды.",
 }
@@ -71,10 +86,19 @@ class Trait(legacy.Output):
     paths: list[str] = Field(max_length=12)
 
 
-def _paths(paths: list[str], allowed: set[str], *, required: bool = False) -> None:
+def _paths(
+    paths: list[str], allowed: set[str], group: str, item: int | str, *, required: bool = False
+) -> None:
+    loc = (group, item, "paths")
     unique = set(paths)
-    if (required and not paths) or len(unique) != len(paths) or not unique <= allowed:
-        raise ValueError("Требуются точные пути паспорта без дублей")
+    if required and not paths:
+        raise legacy.violation("path_required", *loc)
+    if len(unique) != len(paths):
+        raise legacy.violation("path_duplicate", *loc)
+    if not unique <= PASSPORT_PATHS:
+        raise legacy.violation("path_unknown", *loc)
+    if not unique <= allowed:
+        raise legacy.violation("path_scope", *loc)
 
 
 class ModelProfileV2(legacy.ModelProfile):
@@ -83,16 +107,15 @@ class ModelProfileV2(legacy.ModelProfile):
 
     @model_validator(mode="after")
     def check_shape(self) -> ModelProfileV2:
-        if self.traits.keys() != TRAIT_SCALE.keys():
-            raise ValueError("Ожидаются ровно восемь характеристик паспорта")
-        if self.sections.keys() != FIELD_TYPES.keys():
-            raise ValueError("Ожидаются все девять разделов паспорта")
-        for finding in self.conflicts + self.questions:
-            _paths(finding.paths, PASSPORT_PATHS, required=True)
-        for fragment in self.portrait_fragments:
-            _paths(fragment.paths, PASSPORT_PATHS - {"portrait"})
-        for trait in self.traits.values():
-            _paths(trait.paths, SECTION_PATHS, required=trait.value is not None)
+        legacy.check_keys(self.sections, tuple(FIELD_TYPES), "section")
+        legacy.check_keys(self.traits, tuple(TRAIT_SCALE), "trait")
+        for group, items in (("conflicts", self.conflicts), ("questions", self.questions)):
+            for index, finding in enumerate(items):
+                _paths(finding.paths, PASSPORT_PATHS, group, index, required=True)
+        for index, fragment in enumerate(self.portrait_fragments):
+            _paths(fragment.paths, PASSPORT_PATHS - {"portrait"}, "portrait_fragments", index)
+        for key, trait in self.traits.items():
+            _paths(trait.paths, SECTION_PATHS, "traits", key, required=trait.value is not None)
         return self
 
 
@@ -181,6 +204,79 @@ def source_fragment_is_verified(
     return _fragment_has_source(fragment, result, source, confirmed_paths & eligible)
 
 
+def generation_schema(limits: registry.OutputSchema) -> dict[str, Any]:
+    """Prompt projection only. The decoder still normalizes with CheckedProfileV2."""
+    schema = ModelProfileV2.model_json_schema()
+    defs = schema["$defs"]
+    root = schema["properties"]
+
+    def ref(name: str) -> dict[str, str]:
+        return {"$ref": f"#/$defs/{name}"}
+
+    def closed(properties: dict[str, Any]) -> dict[str, Any]:
+        return {"type": "object", "properties": properties, "additionalProperties": False}
+
+    evidence = defs.pop("Evidence")
+    variants = evidence["properties"]["value"]["anyOf"]
+    for name, value_type in (("Tags", "array"), ("Text", "string")):
+        value = next(option for option in variants if option["type"] == value_type)
+        defs[name] = {
+            **evidence,
+            "properties": {**evidence["properties"], "value": {"anyOf": [value, {"type": "null"}]}},
+            "allOf": [
+                {
+                    "if": {"properties": {"kind": {"const": "unknown"}}},
+                    "then": {"properties": {"value": {"type": "null"}}},
+                    "else": {"properties": {"value": {"type": value_type}}},
+                },
+                {
+                    "if": {"properties": {"kind": {"enum": ["unknown", "hypothesis"]}}},
+                    "then": {"properties": {"quote": {"type": "null"}}},
+                },
+            ],
+        }
+    section = defs.pop("Section")
+    narrative = section["properties"]["narrative_hypothesis"]
+    for option in narrative["anyOf"]:
+        if option["type"] == "string":
+            option["maxLength"] = min(option["maxLength"], limits.max_summary_chars)
+    defs["Narrative"] = narrative
+    sections = {}
+    for key, fields in FIELD_TYPES.items():
+        writable = {
+            field: ref("Tags" if kind == "tags" else "Text")
+            for field, kind in fields.items()
+            if f"{key}.{field}" not in legacy.LOCKED_PATHS
+        }
+        sections[key] = {
+            **section,
+            "properties": {"fields": closed(writable), "narrative_hypothesis": ref("Narrative")},
+        }
+    root["sections"] = {**closed(sections), "required": list(sections)}
+    root["traits"] = {
+        **closed({key: ref("Trait") for key in TRAIT_SCALE}),
+        "required": list(TRAIT_SCALE),
+    }
+
+    defs["Basis"] = {"enum": sorted(SECTION_PATHS)}
+    defs["FragmentPath"] = {"anyOf": [ref("Basis"), {"enum": sorted(V2_PATHS - {"portrait"})}]}
+    for name, items in (
+        ("Trait", ref("Basis")),
+        ("PortraitFragment", ref("FragmentPath")),
+        ("Finding", {"anyOf": [ref("FragmentPath"), {"const": "portrait"}]}),
+    ):
+        paths = defs[name]["properties"]["paths"]
+        paths.update(items=items, uniqueItems=True)
+    defs["Finding"]["properties"]["paths"]["minItems"] = 1
+    defs["Trait"]["if"] = {"properties": {"value": {"type": "integer"}}}
+    defs["Trait"]["then"] = {"properties": {"paths": {"minItems": 1}}}
+    for key in ("portrait_fragments", "questions", "conflicts"):
+        root[key]["maxItems"] = min(root[key]["maxItems"], limits.max_items_per_section)
+    text = defs["PortraitFragment"]["properties"]["text"]
+    text["maxLength"] = min(text["maxLength"], limits.max_summary_chars)
+    return schema
+
+
 def response_schema(
     source: str,
     limits: registry.OutputSchema,
@@ -192,16 +288,18 @@ def response_schema(
     protected = set(editor_context) | set(protected_paths)
 
     class CheckedProfileV2(ModelProfileV2):
+        profile_v2_diagnostics: ClassVar[bool] = True
+
         @model_validator(mode="after")
         def verify_evidence(self) -> CheckedProfileV2:
-            if (
-                len(self.portrait_fragments) > limits.max_items_per_section
-                or sum(len(item.text) for item in self.portrait_fragments)
-                > limits.max_summary_chars
-            ):
-                raise ValueError("Портрет превышает лимит навыка")
-            if max(len(self.questions), len(self.conflicts)) > limits.max_items_per_section:
-                raise ValueError("Слишком много замечаний или вопросов")
+            if len(self.portrait_fragments) > limits.max_items_per_section:
+                raise legacy.violation("portrait_count", "portrait_fragments")
+            if sum(len(item.text) for item in self.portrait_fragments) > limits.max_summary_chars:
+                raise legacy.violation("portrait_total", "portrait_fragments")
+            if len(self.conflicts) > limits.max_items_per_section:
+                raise legacy.violation("conflict_count", "conflicts")
+            if len(self.questions) > limits.max_items_per_section:
+                raise legacy.violation("question_count", "questions")
             for part in self.sections.values():
                 for key, evidence in part.fields.items():
                     if evidence.kind == "source":
@@ -305,6 +403,7 @@ def run(
             for field in part["fields"]
             if f"{part['key']}.{field['key']}" not in legacy.LOCKED_PATHS
         ]
+    legacy.clarify_fields(parts)
     user = json.dumps(
         {
             "mode": mode,
@@ -316,10 +415,11 @@ def run(
                 key: {"label": label, "1": low, "5": high}
                 for key, (label, low, high) in TRAIT_SCALE.items()
             },
-            "output_limits": limits.model_dump(mode="json"),
-            "response_schema": ModelProfileV2.model_json_schema(),
+            "output_limits": limits.model_dump(mode="json", exclude={"required_sections"}),
+            "response_schema": generation_schema(limits),
         },
         ensure_ascii=False,
+        separators=(",", ":"),
     )
     with paid_unit(
         "persona-profile",

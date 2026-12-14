@@ -19,7 +19,16 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from app.ai.paid_steps import PaidRequest, PaidStepStopped, current_paid_step, execute_paid_step
+from app.ai.paid_steps import (
+    STRUCTURE_CODES,
+    VALIDATION_CODES,
+    VALIDATION_PATHS,
+    PaidRequest,
+    PaidStepStopped,
+    current_paid_step,
+    execute_paid_step,
+    validate_profile_issues,
+)
 from app.config import get_settings
 from app.db import session_factory
 from app.errors import ApiError
@@ -150,8 +159,57 @@ class SkillCall:
     trace: dict[str, Any] = field(default_factory=dict)
 
 
+def _safe_path(loc: tuple[str | int, ...]) -> str:
+    path = ""
+    for part in loc:
+        if isinstance(part, int):
+            candidate = path + "[]"
+        elif part.isascii() and part.isidentifier() and len(part) <= 128:
+            candidate = f"{path}.{part}" if path else part
+        else:
+            break
+        if candidate not in VALIDATION_PATHS:
+            break
+        path = candidate
+    return path or "$"
+
+
+def _profile_issues(exc: ValidationError) -> list[dict[str, str]] | None:
+    issues: list[dict[str, str]] = []
+    errors = exc.errors(include_input=False, include_context=False, include_url=False)
+    # Evidence.value is a string/list union. Drop branch names and irrelevant
+    # type mismatches when the matching branch reports a concrete constraint.
+    union_types: dict[tuple[str | int, ...], set[str]] = {}
+    for error in errors:
+        loc = error["loc"]
+        if len(loc) > 5 and loc[0] == "sections" and loc[2] == "fields" and loc[4] == "value":
+            union_types.setdefault(loc[:5], set()).add(error["type"])
+    for error in errors:
+        loc, key = error["loc"], error["type"]
+        kind = "structure"
+        code = STRUCTURE_CODES.get(key, "structure_other")
+        if key in VALIDATION_CODES["domain"] or key == "value_error":
+            kind = "domain"
+            code = "domain_other" if key == "value_error" else key
+        elif len(loc) > 5 and loc[:5] in union_types:
+            types = union_types[loc[:5]]
+            if types == {"string_type", "list_type"}:
+                code = "value_type"
+            elif len(loc) == 6 and key in {"string_type", "list_type"}:
+                continue
+            loc = loc[:5] + loc[6:]
+        issue = {"kind": kind, "code": code, "path": _safe_path(loc)}
+        if issue not in issues:
+            issues.append(issue)
+            if len(issues) == 5:
+                break
+    return validate_profile_issues(issues)
+
+
 class _InvalidResult(PaidStepStopped):
-    """Expose only the decode stage to the receipt writer."""
+    """Expose only bounded diagnostics to the receipt writer."""
+
+    validation_issues: list[dict[str, str]] | None = None
 
     def __init__(self, payload: dict[str, Any], issue: str) -> None:
         super().__init__("invalid_result")
@@ -186,8 +244,18 @@ def run_skill(call: SkillCall, schema: type[T]) -> tuple[T, str]:
                 raise _InvalidResult(payload, "invalid_json") from None
             try:
                 result = schema.model_validate(parsed)
-            except ValidationError:
-                raise _InvalidResult(payload, "schema_violation") from None
+            except ValidationError as exc:
+                failure = _InvalidResult(payload, "schema_violation")
+                if (
+                    failure.result_issue == "schema_violation"
+                    and getattr(schema, "profile_v2_diagnostics", False) is True
+                ):
+                    try:
+                        failure.validation_issues = _profile_issues(exc)
+                    except Exception:  # noqa: BLE001
+                        # Optional diagnostics must never prevent settlement.
+                        failure.validation_issues = None
+                raise failure from None
             return result, completion.model or provider.model
 
         return execute_paid_step(

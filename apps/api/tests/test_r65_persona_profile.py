@@ -328,7 +328,9 @@ def test_lab_context_keeps_provenance_unknown_and_six_groups(sample):
     [
         ("complete", None, "done"),
         ("rebuild", None, "done"),
+        ("rebuild", "changed", "done"),
         ("complete", "mismatch", "failed"),
+        ("complete", "schema", "failed"),
         ("complete", "lost", "unknown"),
     ],
 )
@@ -360,10 +362,26 @@ def test_v2_adapter_through_e040(client_for, monkeypatch, sample, mode, fault, s
 
     def invoke_v2(snapshot, **kwargs):
         # Direction 10 owns mode admission. Route this synthetic worker call explicitly.
-        return v2.run(
-            snapshot, **kwargs, mode=mode, protected_paths=tuple(sample["protected_paths"])
-        )
+        def generate():
+            return v2.run(
+                snapshot, **kwargs, mode=mode, protected_paths=tuple(sample["protected_paths"])
+            )
 
+        if fault != "changed":
+            return generate()
+        # A previously confirmed unit retains the original request fingerprint.
+        with monkeypatch.context() as previous:
+            previous.setattr(
+                v2, "generation_schema", lambda limits: v2.ModelProfileV2.model_json_schema()
+            )
+            original = generate()
+        with pytest.raises(paid_steps.PaidStepStopped) as caught:
+            generate()
+        assert caught.value.reason_code == "input_changed"
+        return original
+
+    if fault == "schema":
+        del sample["model_output"]["traits"]["empathy"]
     monkeypatch.setattr(legacy, "run", invoke_v2)
     calls = _provider(
         monkeypatch,
@@ -413,7 +431,14 @@ def test_v2_adapter_through_e040(client_for, monkeypatch, sample, mode, fault, s
             )
         else:
             assert row.result is None
-            if fault == "mismatch":
+            if fault == "schema":
+                assert operation.reason_code == "invalid_result"
+                assert attempt.state == "confirmed_error"
+                assert attempt.evidence["safe_to_retry"] is False
+                assert attempt.evidence["validation_issues"] == [
+                    {"kind": "domain", "code": "trait_missing", "path": "traits.empathy"}
+                ]
+            elif fault == "mismatch":
                 assert operation.reason_code == "model_mismatch"
             else:
                 assert attempt.state == "unknown"
@@ -428,7 +453,7 @@ def decode_profile(runtime, monkeypatch, sample):
         execution.id, execution.token, "skill_card", "domain", queue_store, queue_store
     )
 
-    def invoke(payload, *, mode="complete", draft=False):
+    def invoke(payload, *, mode="complete", draft=False, limits=None):
         requests = []
 
         def deliver(step, request, decode):
@@ -437,7 +462,23 @@ def decode_profile(runtime, monkeypatch, sample):
             return decode(payload)
 
         monkeypatch.setattr(client, "execute_paid_step", deliver)
-        if draft:
+        if draft == "r2":
+            doc = Path(__file__).resolve().parents[3] / "docs/R6.5-FIX-PROFILE-PROPOSAL.md"
+            instruction = "\n".join(
+                line.removeprefix(">").strip()
+                for line in doc.read_text(encoding="utf-8").splitlines()
+                if line.startswith(">")
+            )
+            snapshot = skill_registry.RunSnapshot.from_version(
+                skill_registry.Published(
+                    label="r2",
+                    definition=skill_registry.SkillDefinition(
+                        instruction=instruction, output_schema=limits or OutputSchema()
+                    ),
+                ),
+                "simulator",
+            )
+        elif draft:
             doc = Path(__file__).resolve().parents[3] / "docs/R6.5-PERSONA-PROFILE-DRAFT.md"
             body = doc.read_text(encoding="utf-8").split("## Текст инструкции")[1].split("## ")[0]
             instruction = "\n".join(
@@ -484,7 +525,16 @@ def decode_profile(runtime, monkeypatch, sample):
                 assert data["editor_context"] == (
                     sample["editor_context"] if mode == "complete" else {}
                 )
-                assert data["response_schema"] == v2.ModelProfileV2.model_json_schema()
+                assert data["response_schema"] == v2.generation_schema(
+                    snapshot.definition.output_schema
+                )
+                assert "required_sections" not in data["output_limits"]
+                assert sum(len(part["fields"]) for part in data["selected_sections"]) == 30
+                assert "«неизвестно»" not in messages[1]["content"]
+                assert "без дробной части и экспоненты" in messages[0]["content"]
+                assert "Сумма длин" in messages[0]["content"]
+            else:
+                assert "Приоритет формата v1" in messages[0]["content"]
 
     return invoke
 
@@ -522,11 +572,12 @@ def test_paid_decode_stage(decode_profile, payload, issue):
     error = caught.value
     assert error.reason_code == "invalid_result" and not error.retryable
     assert error.result_issue == issue
+    assert bool(error.validation_issues) == (issue == "schema_violation")
     assert "private" not in repr(vars(error)) and "private" not in str(error)
 
 
 @pytest.mark.parametrize("mode", ["complete", "rebuild"])
-@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("draft", [False, True, "r2"])
 def test_profile_instruction_and_schema(decode_profile, sample, mode, draft):
     raw = sample["model_output"]
     compact = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
@@ -559,3 +610,318 @@ def test_decode_v1_and_model_mismatch(decode_profile, sample):
         decode_profile({**_response("broken", "length"), "model": "different"})
     assert caught.value.reason_code == "model_mismatch"
     assert not hasattr(caught.value, "result_issue")
+
+
+A = "family.household"
+T = "traits.empathy"
+SMALL = OutputSchema(max_summary_chars=20, max_items_per_section=1)
+
+
+def _minimal():
+    return {
+        "sections": {key: {"fields": {}} for key in FIELD_TYPES},
+        "traits": {
+            key: {"value": None, "rationale": "Нет данных", "paths": []} for key in v2.TRAIT_SCALE
+        },
+        "portrait_fragments": [{"text": "Марта читает.", "kind": "hypothesis", "paths": []}],
+        "questions": [],
+        "conflicts": [],
+    }
+
+
+def _cases():
+    # R6.5-FIX-02-CASES. Use fresh objects since source normalization mutates fields.
+    for group, key, new, code in [
+        ("sections", "family", False, "section_missing"),
+        ("sections", "family", True, "section_extra"),
+        ("traits", "empathy", False, "trait_missing"),
+        ("traits", "empathy", True, "trait_extra"),
+    ]:
+        raw = _minimal()
+        if new:
+            raw[group]["private"] = raw[group][key]
+        else:
+            del raw[group][key]
+        yield raw, code, group if new else f"{group}.{key}"
+    for field, kind, value, quote, code in [
+        ("private", "hypothesis", "X", None, "field_unknown"),
+        ("full_name", "hypothesis", "Марта", None, "field_locked"),
+        ("close_people", "hypothesis", "X", None, "tags_expected"),
+        ("household", "hypothesis", ["X"], None, "text_expected"),
+        ("household", "unknown", "X", None, "unknown_nonnull"),
+        ("household", "hypothesis", None, None, "known_null"),
+        ("household", "source", None, None, "known_null"),
+        ("household", "hypothesis", "X", "X", "quote_forbidden"),
+        ("household", "unknown", None, "X", "quote_forbidden"),
+    ]:
+        raw = _minimal()
+        section = "legend" if field == "full_name" else "family"
+        raw["sections"][section]["fields"][field] = dict(kind=kind, value=value, quote=quote)
+        path = f"sections.{section}.fields"
+        if field != "private":
+            path += "." + field
+        if code.endswith("_expected"):
+            path += ".value"
+        yield raw, code, path
+    raw = _minimal()
+    raw["traits"]["empathy"].update(value=3.0, paths=[A])
+    yield raw, "integer_expected", T + ".value"
+    for group in ("questions", "conflicts"):
+        for paths, code in [
+            ([], "path_required"),
+            ([A, A], "path_duplicate"),
+            (["family.narrative_hypothesis"], "path_unknown"),
+        ]:
+            raw = _minimal()
+            raw[group] = [dict(text="Вопрос", paths=paths)]
+            yield raw, code, group + "[].paths"
+    for trait in (False, True):
+        variants = [
+            ([A, A], "path_duplicate"),
+            (["portrait"], "path_scope"),
+            (["private"], "path_unknown"),
+        ]
+        if trait:
+            variants.extend([([T], "path_scope"), ([], "path_required")])
+        for paths, code in variants:
+            raw = _minimal()
+            item = raw["traits"]["empathy"] if trait else raw["portrait_fragments"][0]
+            item["paths"] = paths
+            if not paths:
+                item["value"] = 3
+            yield raw, code, (T if trait else "portrait_fragments[]") + ".paths"
+    for lengths, code in [([2000, 2001], "portrait_total"), ([1, 1], "portrait_count")]:
+        raw = _minimal()
+        raw["portrait_fragments"] = [
+            dict(text="X" * n, kind="hypothesis", paths=[]) for n in lengths
+        ]
+        yield raw, code, "portrait_fragments"
+    raw = _minimal()
+    raw["sections"]["family"]["narrative_hypothesis"] = "X" * 21
+    yield raw, "narrative_length", "sections.family.narrative_hypothesis"
+    for group in ("conflicts", "questions"):
+        raw = _minimal()
+        raw[group] = [dict(text="Вопрос", paths=[A])] * 2
+        yield raw, group[:-1] + "_count", group
+    raw = _minimal()
+    raw["portrait_fragments"][0]["text"] = "X" * 21
+    yield raw, "portrait_total", "portrait_fragments"
+
+
+def _controls():
+    for idx in range(2, 14):
+        raw = _minimal()
+        fields = raw["sections"]["family"]["fields"]
+        evidence = {"kind": "source", "value": "X", "quote": "X"}
+        fields["household"] = evidence
+        match idx:
+            case 2:
+                raw["portrait_fragments"][0]["quote"] = "X"
+            case 3:
+                del raw["traits"]["empathy"]["rationale"]
+            case 4:
+                del raw["questions"]
+            case 5:
+                raw["portrait_fragments"] *= 25
+            case 6:
+                evidence["value"] = "X" * 2001
+            case 7:
+                raw["traits"]["empathy"].update(value=0, paths=[A])
+            case 8:
+                raw["questions"] = [dict(text="X", paths=[A])] * 41
+            case 9:
+                raw["portrait_fragments"][0]["paths"] = sorted(v2.SECTION_PATHS)[:13]
+            case 10:
+                fields["close_people"] = dict(kind="hypothesis", value=["X"] * 16)
+            case 11:
+                evidence["quote"] = "X" * 1001
+            case 12:
+                evidence["value"] = " "
+            case 13:
+                evidence["quote"] = "\x1c"
+        yield raw
+
+
+def test_independent_projection(sample):
+    validator = pytest.importorskip("jsonschema").Draft202012Validator
+    normal = validator(v2.generation_schema(OutputSchema()))
+    small = validator(v2.generation_schema(SMALL))
+    for check in normal, small:
+        validator.check_schema(check.schema)
+        check.validate(_minimal())
+    normal.validate(sample["model_output"])
+    old = validator(v2.ModelProfileV2.model_json_schema())
+    cases = list(_cases())
+    assert len(cases) == 34
+    for i, (raw, code, _) in enumerate(cases, 1):
+        old.validate(raw)
+        assert (normal if i <= 29 else small).is_valid(raw) == (i in (14, 29)), code
+    for raw in _controls():
+        assert not normal.is_valid(raw)
+    boundary = _minimal()
+    boundary["portrait_fragments"] = [dict(text="X" * 2000, kind="hypothesis", paths=[])] * 2
+    normal.validate(boundary)
+    schema(sample).model_validate(boundary)
+
+
+@pytest.mark.parametrize("mode", ["complete", "rebuild"])
+def test_profile_matrix(decode_profile, mode):
+    for i, (raw, code, path) in enumerate(_cases(), 1):
+        with pytest.raises(client._InvalidResult) as caught:
+            decode_profile(
+                _response(json.dumps(raw), "stop"),
+                mode=mode,
+                draft="r2",
+                limits=SMALL if i > 29 else OutputSchema(),
+            )
+        assert caught.value.result_issue == "schema_violation"
+        assert caught.value.validation_issues == [
+            dict(kind="structure" if i == 14 else "domain", code=code, path=path)
+        ], i
+    for idx, raw in enumerate(_controls(), 2):
+        payload = _response(json.dumps(raw), "stop")
+        if idx == 13:
+            assert (
+                decode_profile(payload, mode=mode).sections["family"].fields["household"].kind
+                == "unknown"
+            )
+        else:
+            with pytest.raises(client._InvalidResult) as caught:
+                decode_profile(payload, mode=mode)
+            assert (
+                caught.value.validation_issues[0]["code"]
+                == [
+                    "extra",
+                    "required",
+                    "required",
+                    "items_max",
+                    "text_long",
+                    "number_range",
+                    "items_max",
+                    "items_max",
+                    "items_max",
+                    "text_long",
+                    "text_pattern",
+                ][idx - 2]
+            )
+
+
+@pytest.mark.parametrize("mode", ["complete", "rebuild"])
+def test_normalization_matrix(decode_profile, sample, mode):
+    sample.update(
+        legend="Марта работала в библиотеке.",
+        editor_context={"legend.full_name": "Марта", A: "Ручное"},
+        protected_paths=[A, T, "portrait"],
+    )
+    unknown = ("unknown", None, "hypothesis")
+    for idx in range(1, 13):
+        raw = _minimal()
+        evidence = dict(kind="source", value="Марта", quote="Марта")
+        raw["sections"]["family"]["fields"]["household"] = evidence
+        trait = raw["traits"]["empathy"]
+        fragment = raw["portrait_fragments"][0]
+        if idx not in (3, 8, 9):
+            trait.update(value=4, paths=[A])
+            fragment.update(text="Марта", kind="source", paths=[A])
+        match idx:
+            case 2:
+                del evidence["quote"]
+            case 3:
+                evidence["quote"] = "Марта здесь"
+            case 4:
+                fragment["paths"] = []
+            case 5:
+                fragment["text"] = "Мар"
+            case 6 | 7 | 8 | 12:
+                raw["conflicts"] = [dict(text="X", paths=[{6: A, 7: "portrait", 8: A, 12: T}[idx]])]
+                if idx == 8:
+                    evidence.update(kind="hypothesis", value=["X"], quote=None)
+            case 9:
+                evidence.update(value=["X"], quote=None)
+            case 10:
+                evidence.update(kind="hypothesis", value="неизвестно", quote=None)
+            case 11:
+                fragment["paths"] = trait["paths"] = ["legend.full_name"]
+        result = decode_profile(_response(json.dumps(raw), "stop"), mode=mode, draft="r2")
+        actual = (
+            result.sections["family"].fields["household"].kind,
+            result.traits["empathy"].value,
+            result.portrait_fragments[0].kind,
+        )
+        expected = {
+            1: ("source", 4, "source"),
+            4: ("source", 4, "hypothesis"),
+            5: ("source", 4, "hypothesis"),
+            7: ("source", 4, "hypothesis"),
+            10: ("hypothesis", 4, "hypothesis"),
+            11: ("source", None, "hypothesis"),
+            12: ("source", None, "source"),
+        }
+        assert actual == (unknown if mode == "complete" else expected.get(idx, unknown)), idx
+
+
+def test_safe_profile_diagnostics(decode_profile, monkeypatch):
+    raw = _minimal()
+    secret = "private_secret"
+    raw["sections"]["family"]["fields"] = {
+        "household": dict(kind="hypothesis", value={secret: secret}),
+        "close_people": dict(kind="hypothesis", value=[False, False]),
+    }
+    raw["traits"][secret] = {"value": 8, "rationale": "", "paths": []}
+    raw["traits"]["empathy"]["value"] = 3.0
+    raw["portrait_fragments"][0][secret] = secret
+    payload = _response(json.dumps(raw), "stop")
+    with pytest.raises(client._InvalidResult) as caught:
+        decode_profile(payload)
+    issues = caught.value.validation_issues
+    assert [(item["code"], item["path"]) for item in issues] == [
+        ("value_type", "sections.family.fields.household.value"),
+        ("string_expected", "sections.family.fields.close_people.value[]"),
+        ("extra", "portrait_fragments[]"),
+        ("integer_expected", T + ".value"),
+        ("number_range", "traits"),
+    ]
+    assert secret not in repr(vars(caught.value))
+    assert issues == paid_steps.validate_profile_issues(issues)
+    assert (
+        client._safe_path(("sections", "family", "fields", "household.quote"))
+        == "sections.family.fields"
+    )
+    assert client._safe_path(("traits", "empathy.value")) == "traits"
+    assert (
+        client._safe_path(("sections", "family", "fields", "occupation"))
+        == "sections.family.fields"
+    )
+    monkeypatch.setattr(client, "validate_profile_issues", lambda issues: 1 / 0)
+    with pytest.raises(client._InvalidResult) as caught:
+        decode_profile(payload)
+    assert caught.value.result_issue == "schema_violation"
+    assert caught.value.validation_issues is None
+
+
+@pytest.mark.parametrize("draft", [False, True, "r2"])
+def test_historical_shape_without_mode(decode_profile, draft):
+    raw = _minimal()
+    old = {key: raw[key] for key in ("sections", "conflicts", "questions")}
+    result = decode_profile(_response(json.dumps(old)), mode=None, draft=draft)
+    assert type(result) is legacy.ProfileResult
+    assert result.rules_version == legacy.RULES_VERSION
+    with pytest.raises(client._InvalidResult) as caught:
+        decode_profile(_response(json.dumps(raw)), mode=None, draft=draft)
+    assert caught.value.validation_issues is None
+
+
+def test_references_and_key_order(sample):
+    raw = _minimal()
+    raw["questions"] = [
+        dict(text="?", paths=["legend.full_name", "family.narrative", "traits.humor", "portrait"])
+    ]
+    schema(sample).model_validate(raw)
+    raw = _minimal()
+    del raw["sections"]["legend"], raw["sections"]["family"]
+    raw["sections"]["private"] = {"fields": {}}
+    with pytest.raises(ValidationError) as caught:
+        schema(sample).model_validate(raw)
+    assert client._profile_issues(caught.value) == [
+        dict(kind="domain", code="section_missing", path="sections.legend")
+    ]
