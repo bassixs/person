@@ -8,15 +8,18 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from app.ai import lab, profile_checks, validator
+from app import job_queue, queue_store
+from app.ai import client, lab, paid_steps, profile_checks, skill_registry, validator
 from app.ai import persona_profile as legacy
 from app.ai import persona_profile_v2 as v2
 from app.ai.skill_registry import OutputSchema
 from app.db import session_factory
 from app.models import BackgroundJob, PaidAttempt, PaidStep, SkillRun
 from app.passport import FIELD_TYPES, empty_passport
-from tests.test_e040_analytics import runtime as runtime
+from tests import test_e040_analytics as analytics
 from tests.test_r4_profiles import _edit, _execute, _provider, _start
+
+runtime = analytics.runtime
 
 
 @pytest.fixture
@@ -415,3 +418,144 @@ def test_v2_adapter_through_e040(client_for, monkeypatch, sample, mode, fault, s
             else:
                 assert attempt.state == "unknown"
     assert api.get(version_url).json()["passport"] == current["passport"]
+
+
+@pytest.fixture
+def decode_profile(runtime, monkeypatch, sample):
+    """Use the actual paid decoder with a local substitute for the ledger/transport port."""
+    execution = job_queue.Execution(uuid4(), uuid4(), 1, 3)
+    context = paid_steps.PaidStepContext(
+        execution.id, execution.token, "skill_card", "domain", queue_store, queue_store
+    )
+
+    def invoke(payload, *, mode="complete", draft=False):
+        requests = []
+
+        def deliver(step, request, decode):
+            assert step.stage == "persona-profile"
+            requests.append(request)
+            return decode(payload)
+
+        monkeypatch.setattr(client, "execute_paid_step", deliver)
+        if draft:
+            doc = Path(__file__).resolve().parents[3] / "docs/R6.5-PERSONA-PROFILE-DRAFT.md"
+            body = doc.read_text(encoding="utf-8").split("## Текст инструкции")[1].split("## ")[0]
+            instruction = "\n".join(
+                line.removeprefix(">").strip() for line in body.splitlines()
+            ).strip()
+            snapshot = skill_registry.RunSnapshot.from_draft(
+                skill_registry.Draft(
+                    revision=1, definition=skill_registry.SkillDefinition(instruction=instruction)
+                ),
+                "simulator",
+            )
+        else:
+            instruction = legacy.SYSTEM
+            snapshot = skill_registry.RunSnapshot.from_version(
+                skill_registry.Published(
+                    label="1.0", definition=skill_registry.SkillDefinition(instruction=instruction)
+                ),
+                "simulator",
+            )
+        args = {
+            "run_id": uuid4(),
+            "source_id": UUID(sample["source_id"]),
+            "source": sample["legend"],
+            "sections": tuple(FIELD_TYPES),
+            "editor_context": sample["editor_context"] if mode else {},
+        }
+        token = job_queue.current_execution.set(execution)
+        try:
+            with paid_steps.paid_step_scope(context):
+                if mode is None:
+                    return legacy.run(snapshot, **args)
+                return v2.run(
+                    snapshot, **args, mode=mode, protected_paths=tuple(sample["protected_paths"])
+                )
+        finally:
+            job_queue.current_execution.reset(token)
+            assert len(requests) == 1
+            assert requests[0].instruction_version == snapshot.version
+            messages = requests[0].body["messages"]
+            assert messages[0]["content"].startswith(instruction)
+            if mode:
+                data = json.loads(messages[1]["content"])
+                assert data["mode"] == mode
+                assert data["editor_context"] == (
+                    sample["editor_context"] if mode == "complete" else {}
+                )
+                assert data["response_schema"] == v2.ModelProfileV2.model_json_schema()
+
+    return invoke
+
+
+def _response(content, finish=None):
+    first = {"message": {"content": content}}
+    if finish is not None:
+        first["finish_reason"] = finish
+    return {"model": "simulator", "choices": [first, {"finish_reason": "length"}]}
+
+
+@pytest.mark.parametrize(
+    ("payload", "issue"),
+    [
+        ({}, "invalid_format"),
+        ({"choices": []}, "invalid_format"),
+        ({"choices": [None]}, "invalid_format"),
+        ({"choices": "bad"}, "invalid_format"),
+        (_response(None), "invalid_format"),
+        ({**_response("{}"), "usage": [1]}, "invalid_format"),
+        (_response(None, "length"), "length_limit"),
+        (_response('{"private":'), "invalid_json"),
+        (_response('{"private":', "length"), "length_limit"),
+        (_response('{"private":}', "stop"), "invalid_json"),
+        (_response('{"private":}', "LENGTH"), "invalid_json"),
+        (_response('{"private":}', ["length"]), "invalid_json"),
+        (_response("{}", "length"), "length_limit"),
+        (_response("{}", "stop"), "schema_violation"),
+        (_response("{}", "private"), "schema_violation"),
+    ],
+)
+def test_paid_decode_stage(decode_profile, payload, issue):
+    with pytest.raises(paid_steps.PaidStepStopped) as caught:
+        decode_profile(payload)
+    error = caught.value
+    assert error.reason_code == "invalid_result" and not error.retryable
+    assert error.result_issue == issue
+    assert "private" not in repr(vars(error)) and "private" not in str(error)
+
+
+@pytest.mark.parametrize("mode", ["complete", "rebuild"])
+@pytest.mark.parametrize("draft", [False, True])
+def test_profile_instruction_and_schema(decode_profile, sample, mode, draft):
+    raw = sample["model_output"]
+    compact = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+    result = decode_profile(_response(compact, "length"), mode=mode, draft=draft)
+    assert result.sections.keys() == FIELD_TYPES.keys()
+    assert result.traits.keys() == v2.TRAIT_SCALE.keys()
+    assert result.traits["empathy"].value is None and "traits.empathy" in result.unknown_paths
+    assert result.source_hash == sample["source_hash"]
+    assert result.portrait_fragments[0].kind == "source"
+    assert result.portrait_fragments[-1].kind == "hypothesis"
+    assert "".join(item.text for item in result.portrait_fragments) == "".join(
+        item["text"] for item in raw["portrait_fragments"]
+    )
+    del raw["traits"]["empathy"]
+    with pytest.raises(paid_steps.PaidStepStopped) as caught:
+        decode_profile(_response(json.dumps(raw), "stop"), mode=mode, draft=draft)
+    assert caught.value.result_issue == "schema_violation"
+
+
+def test_decode_v1_and_model_mismatch(decode_profile, sample):
+    old = {key: sample["model_output"][key] for key in ("sections", "questions", "conflicts")}
+    old["questions"] = []
+    response = _response(json.dumps(old), "stop")
+    result = decode_profile(response, mode=None)
+    assert type(result) is legacy.ProfileResult and result.rules_version == legacy.RULES_VERSION
+    with pytest.raises(paid_steps.PaidStepStopped) as caught:
+        decode_profile(response)
+    assert caught.value.result_issue == "schema_violation"
+    with pytest.raises(paid_steps.PaidStepStopped) as caught:
+        decode_profile({**_response("broken", "length"), "model": "different"})
+    assert caught.value.reason_code == "model_mismatch"
+    assert not hasattr(caught.value, "result_issue")
