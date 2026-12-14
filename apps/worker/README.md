@@ -1,9 +1,5 @@
-# worker
+# Worker и beat
 
-Celery-воркер (брокер Redis). В итерации 1 — только каркас и задача `system.ping`.
+Рабочая точка входа — `celery -A app.celery_app` из образа API. В [Compose](../../docker-compose.prod.yml) используются очереди `lichnosti-long` и `lichnosti-service` и один экземпляр beat. PK операции доставляется через Redis. Lease, состояния, квитанции и результаты хранятся в PostgreSQL. Отдельный модуль `worker/celery_app.py` — прежний каркас.
 
-```bash
-celery -A worker.celery_app worker --loglevel=info
-```
-
-Запускается в Docker Compose сервисом `worker` (использует образ API: общий код и модели).
+[Гарантии E-040](../../docs/background-jobs.md) · [Эксплуатационная проверка](../../docs/deployment.md)

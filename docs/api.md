@@ -4,7 +4,16 @@ OpenAPI: `/api/v1/openapi.json`, Swagger UI: `/api/v1/docs`.
 
 ## Контракт E-040
 
-Спецификация локального кандидата E-040, дополнения к доменным ответам, состояния, права и примеры JSON вынесены в [E040-API](E040-API.md). На стабильном SHA a7aabec действует API до переноса очереди.
+После согласованного выпуска R5–R6.5 на 0016 действует E‑040. [Гарантии и финансовые уточнения](background-jobs.md). Следующие маршруты относятся к фактическому коду; новые целевые права и функции описаны в [продуктовом контракте](PRODUCT-2026-12-08.md).
+
+| Стык | Действующие маршруты под `/api/v1` |
+| --- | --- |
+| Студия | `POST /personas/{id}/profile-runs`, чтение списка/результата и `POST …/{run_id}/apply`; `mode=complete\|rebuild` добавляет v2, прежнее обращение поддерживает v1. [Контракт](R6.5-CONTRACT.md) |
+| Проверка и активация | `POST /personas/{id}/passport-checks`, `GET …/activation-check`, `POST …/activate`; обе проверки привязаны к сохранённому хэшу. Действующий `POST …/submit` сохраняется |
+| Реестр | `GET /skills`, `PUT /skills/{slug}/draft`, публикация версии, активация/откат и история запусков. `persona-profile` запускается через студию |
+| Задания | `POST /tasks` (multipart и UUID Idempotency-Key), `GET /tasks/{id}`; сохраняется доступ создателя и серверная повторная проверка контекста. Общего списка для всех сотрудников нет. [R5 API](R5-API.md) |
+
+Текущая RBAC проверяется на backend. Модификации требуют CSRF при cookie-сессии. Идемпотентность и ревизии проверяйте по контракту конкретного ресурса и OpenAPI.
 
 ## Мониторинг и уведомления (итерация 4)
 
@@ -53,7 +62,7 @@ OpenAPI: `/api/v1/openapi.json`, Swagger UI: `/api/v1/docs`.
 | `POST /personas/{id}/interviews/{sid}/complete` | `persona.edit` | досрочно завершить: неотвеченные — «пропущен» |
 | `GET /personas/{id}/proposals?status=pending\|accepted\|rejected\|stale\|all` | read_all | очередь предложений ИИ |
 | `POST /personas/{id}/proposals/deepen` | `persona.edit` | `{section}` — ИИ предлагает углубление раздела (паспорт не меняется) |
-| `POST /personas/{id}/field-suggestions` | `persona.edit` | `{version_id, expected_revision, field_path, passport}` → `{proposals, message, context_hash}`. До трёх вариантов пустого поля с опорой на легенду и текущий, в том числе несохранённый, паспорт. Варианты принимаются через обычный `/proposals/{pid}/accept` |
+| `POST /personas/{id}/field-suggestions` | `persona.edit` | `{version_id, expected_revision, field_path, passport}` → `{proposals, message, context_hash}`. До трёх вариантов пустого поля на основе легенды и текущего паспорта. По умолчанию читает сохранённые предложения. Явная генерация использует `?generate=true` и UUID `Idempotency-Key`. Варианты принимаются через обычный `/proposals/{pid}/accept` |
 | `POST /personas/{id}/proposals/{pid}/accept` | `persona.edit` | `{expected_revision, value?, certainty?, note?}` — принять как есть или с правкой; 409 `revision_conflict` / `proposal_stale` |
 | `POST /personas/{id}/proposals/{pid}/reject` | `persona.edit` | `{note?}` — отклонить (в т.ч. устаревшее) |
 | `GET /personas/{id}/validations`, `GET …/validations/{rid}` | read_all | проверки целостности с замечаниями; `is_current` — относится ли к текущему `content_hash` |
