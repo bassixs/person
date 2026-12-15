@@ -165,18 +165,55 @@ def test_checks_are_atomic_and_intent_replays_while_draft_changes(client_for, mo
     assert len(set(publisher)) == 2
 
 
+def _invalid_v2_preview(multiple):
+    import json
+
+    from tests.test_r65_persona_profile import _minimal
+
+    raw = _minimal()
+    if not multiple:
+        del raw["traits"]["empathy"]
+        expected = [("domain", "trait_missing", "traits.empathy")]
+    else:
+        raw["sections"]["family"]["fields"]["household"] = {
+            "kind": "unknown",
+            "value": "private-payload",
+        }
+        raw["portrait_fragments"][0]["private_payload_key"] = "private-payload"
+        raw["traits"]["empathy"]["value"] = 3.0
+        raw["traits"]["private_payload_key"] = {"value": 8, "rationale": "", "paths": []}
+        raw["traits"]["private_payload_key_2"] = {"value": 0, "paths": []}
+        expected = [
+            ("domain", "unknown_nonnull", "sections.family.fields.household"),
+            ("structure", "extra", "portrait_fragments[]"),
+            ("structure", "integer_expected", "traits.empathy.value"),
+            ("structure", "number_range", "traits"),
+            ("structure", "text_short", "traits"),
+        ]
+    return pytest.param(
+        "schema_violation",
+        json.dumps(raw),
+        "stop",
+        "stop",
+        [dict(kind=k, code=c, path=p) for k, c, p in expected],
+        id="bounded" if multiple else "domain",
+    )
+
+
 @pytest.mark.parametrize("mode", ["complete", "rebuild"])
 @pytest.mark.parametrize(
-    ("issue", "content", "finish", "stored"),
+    ("issue", "content", "finish", "stored", "expected"),
     [
-        ("invalid_format", ["private-payload"], "private-payload", "other"),
-        ("invalid_json", '{"private-payload":', "stop", "stop"),
-        ("schema_violation", '{"unexpected":"private-payload"}', None, None),
-        ("length_limit", '{"private-payload":', "length", "length"),
+        ("invalid_format", ["private-payload"], "private-payload", "other", None),
+        ("invalid_json", '{"private-payload":', "stop", "stop", None),
+        ("schema_violation", '{"unexpected":"private-payload"}', None, None, None),
+        _invalid_v2_preview(multiple=False),
+        _invalid_v2_preview(multiple=True),
+        ("length_limit", '{"private-payload":', "length", "length", None),
     ],
 )
 def test_rejected_preview_keeps_source_draft_and_single_charge(
-    client_for, monkeypatch, mode, issue, content, finish, stored, caplog
+    client_for, monkeypatch, mode, issue, content, finish, stored, expected, caplog
 ):
     from decimal import Decimal
 
@@ -236,6 +273,7 @@ def test_rejected_preview_keeps_source_draft_and_single_charge(
         assert view["operation"]["reason_code"] == "invalid_result"
         assert view["result"] is None and len(calls) == 1
         assert "private-payload" not in repr(view) and "result_issue" not in repr(view)
+        assert "validation_issues" not in repr(view) and "private_payload_key" not in repr(view)
     assert (
         editor.post(f"{endpoint}/apply", json={"expected_revision": saved["revision"]}).status_code
         == 409
@@ -254,7 +292,12 @@ def test_rejected_preview_keeps_source_draft_and_single_charge(
             assert evidence.get("finish_reason") == stored
             assert ("finish_reason" in evidence) == (stored is not None)
             assert "result_ref" not in evidence
+            if expected is not None:
+                assert evidence["validation_issues"] == expected
+            if issue != "schema_violation":
+                assert "validation_issues" not in evidence
         assert "private-payload" not in repr((receipt.evidence, attempt.evidence))
+        assert "private_payload_key" not in repr((receipt.evidence, attempt.evidence, caplog.text))
 
 
 def test_complete_and_rebuild_use_v2_fixture_without_mutating_previous_draft(
