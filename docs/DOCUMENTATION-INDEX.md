@@ -2,7 +2,7 @@
 
 ## Действующие источники
 
-- [Согласованный продуктовый контракт](PRODUCT-2026-12-08.md), [контекст](PROJECT_CONTEXT.md), [решения и уточнения](DECISIONS.md), [UX](ui-ux.md).
+- [Историческая редакция контракта 08.12.2026](PRODUCT-2026-12-08.md) с [уточнениями от 15.12.2026](DECISIONS.md#уточнения-от-15-декабря-2026), [контекст](PROJECT_CONTEXT.md), [решения и уточнения](DECISIONS.md), [UX](ui-ux.md).
 - [Правила](../AGENTS.md), [инженерный процесс](DEVELOPMENT_WORKFLOW.md).
 - [Состояние](PROJECT_STATUS.md), [план](ROADMAP.md), [реестр задач](TASKS.md).
 - [Архитектура](architecture.md), [API](api.md), [модель данных](data-model.md), [очередь](background-jobs.md), [эксплуатация](deployment.md).
