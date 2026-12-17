@@ -967,7 +967,7 @@ def test_pinned_decisions_response_identity(bench, monkeypatch, host, actual, al
         ),
         (
             503,
-            b'{"model":"SECRET","id":"sk-SECRET","error":{"code":["SECRET"],"type":"SECRET"},"usage":{"cost_rub":0.12}}',
+            b'{"model":"SECRET","id":"chat-SECRET0000000000000000","request_id":"req_SECRETtoken","error":{"code":["SECRET"],"type":"SECRET"},"usage":{"cost_rub":0.12}}',
             "application/json",
             "error_code=other error_type=other",
             "0.12",
@@ -985,7 +985,7 @@ def test_unclear_http_trace_without_request_id(
         return httpx.Response(
             status,
             content=body,
-            headers={"content-type": media, "x-request-id": "sk-SECRET-unsafe"},
+            headers={"content-type": media, "x-request-id": "req_sk-SECRET-unsafe"},
         )
 
     register_transport(monkeypatch, send)
@@ -1006,3 +1006,13 @@ def test_unclear_http_trace_without_request_id(
         ((attempt, outcome, evidence),) = ledger.receipts
         assert outcome == "financial_only" and evidence["amount"] == amount
         assert "http_status" not in str(evidence) and "SECRET" not in str(evidence)
+
+
+def test_unclear_correlation_header_only():
+    from app.ai.paid_steps import _correlation_id
+
+    valid = "chat-035F194XEgO4GZl7oWGhsk"
+    assert _correlation_id(httpx.Response(502, headers={"x-request-id": valid})) == valid
+    assert _correlation_id(httpx.Response(502, json={"request_id": valid})) is None
+    for bad in ("req_PRIVATEtoken", "req_sk-SECRET-unsafe", "sk-SECRET-unsafe", "chat-SECRET"):
+        assert _correlation_id(httpx.Response(502, headers={"request-id": bad})) is None
