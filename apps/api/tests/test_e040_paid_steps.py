@@ -552,7 +552,7 @@ def test_nested_chat_retries_do_not_send(bench, monkeypatch, outcome, code):
                 json={"error": {}},
                 headers={
                     "location": "https://synthetic.invalid/elsewhere",
-                    "x-request-id": "rejected-request",
+                    "x-request-id": "chat-0000000000000000000001",
                 },
             )
         if outcome == "wrong_model":
@@ -594,7 +594,9 @@ def test_nested_chat_retries_do_not_send(bench, monkeypatch, outcome, code):
             assert (
                 trace
                 and trace.error
-                == "provider_response_unclear (provider_request_id=rejected-request)"
+                == f"provider_response_unclear http_status={outcome} body_kind=json_object "
+                "content_type=json body_bytes=12 error_code=missing error_type=missing "
+                "(provider_request_id=chat-0000000000000000000001)"
             )
             assert trace.cost_rub is None
 
@@ -942,3 +944,65 @@ def test_pinned_decisions_response_identity(bench, monkeypatch, host, actual, al
     assert len(sends) == 1
     evidence = ledger.receipts[0][2]
     assert (evidence["requested_model"], evidence["actual_model"]) == (alias, actual)
+
+
+@pytest.mark.parametrize(
+    "status,body,media,expected,amount",
+    [
+        (
+            502,
+            b"<html>SECRET",
+            "text/html; x=SECRET",
+            "body_kind=invalid_json content_type=html",
+            None,
+        ),
+        (200, b"null", "application/json", "body_kind=json_non_object", None),
+        (204, b"", "application/SECRET", "body_kind=empty content_type=other", None),
+        (
+            429,
+            b'{"error":{"code":429,"type":"rate_limit_error","message":"SECRET"}}',
+            "application/json",
+            "error_code=429 error_type=rate_limit_error",
+            None,
+        ),
+        (
+            503,
+            b'{"error":{"code":["SECRET"],"type":"SECRET"},"usage":{"cost_rub":0.12}}',
+            "application/json",
+            "error_code=other error_type=other",
+            "0.12",
+        ),
+    ],
+)
+def test_unclear_http_trace_without_request_id(
+    bench, monkeypatch, status, body, media, expected, amount
+):
+    ledger, context = bench
+    sent = []
+
+    def send(request):
+        sent.append(request.method)
+        return httpx.Response(
+            status,
+            content=body,
+            headers={"content-type": media, "x-request-id": "sk-SECRET-unsafe"},
+        )
+
+    register_transport(monkeypatch, send)
+    with pytest.raises(PaidStepStopped, match="payment_outcome_unknown"):
+        check(context)
+    with pytest.raises(PaidStepStopped):
+        check(context)
+    assert sent == ["POST"]
+    assert ledger.unknown_reasons == ["provider_response_unclear"]
+    with session_factory()() as db:
+        trace = db.scalar(select(AiRun).where(AiRun.id.in_(list(ledger.attempts))))
+        assert trace and trace.error and expected in trace.error
+        assert f"http_status={status}" in trace.error and "SECRET" not in trace.error
+        assert trace.cost_rub == (float(amount) if amount else None)
+    if amount is None:
+        assert not ledger.receipts
+    else:
+        ((attempt, outcome, evidence),) = ledger.receipts
+        assert outcome == "financial_only" and evidence["amount"] == amount
+        assert "http_status" not in str(evidence) and "SECRET" not in str(evidence)

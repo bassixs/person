@@ -425,6 +425,67 @@ def _unknown(context: PaidStepContext, attempt_id: UUID, reason: str) -> Never:
     raise PaidStepStopped("payment_outcome_unknown")
 
 
+def _unclear_trace(
+    response: httpx.Response, payload: dict[str, Any], body: str, request_id: str | None
+) -> str:
+    """Only bounded categories, never upstream messages, raw headers or response data."""
+    media = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    content_type = {
+        "application/json": "json",
+        "application/problem+json": "json",
+        "text/html": "html",
+        "text/plain": "text",
+    }.get(media, "other" if media else "missing")
+    error = payload.get("error")
+    fields = [
+        "provider_response_unclear",
+        f"http_status={response.status_code}",
+        f"body_kind={body}",
+        f"content_type={content_type}",
+        f"body_bytes={len(response.content)}",
+    ]
+    if isinstance(error, dict):
+        for key in ("code", "type"):
+            value = error.get(key)
+            if isinstance(value, int) and 100 <= value <= 599:
+                value = str(value)
+            if not isinstance(value, str) or not (
+                re.fullmatch(r"[1-5][0-9]{2}", value)
+                or value
+                in {
+                    "rate_limit_exceeded",
+                    "rate_limit_error",
+                    "insufficient_quota",
+                    "insufficient_balance",
+                    "invalid_request_error",
+                    "invalid_api_key",
+                    "authentication_error",
+                    "permission_error",
+                    "model_not_found",
+                    "context_length_exceeded",
+                    "unsupported_parameter",
+                    "invalid_parameter",
+                    "provider_error",
+                    "overloaded_error",
+                    "server_error",
+                    "api_error",
+                    "service_unavailable",
+                    "timeout",
+                    "not_found",
+                    "bad_gateway",
+                }
+            ):
+                value = "other" if key in error else "missing"
+            fields.append(f"error_{key}={value}")
+    if request_id and re.fullmatch(
+        r"(?:chat|chatcmpl|req|resp|msg|emb|dec)[-_][A-Za-z0-9_-]{8,100}"
+        r"|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}",
+        request_id,
+    ):
+        fields.append(f"(provider_request_id={request_id})")
+    return " ".join(fields)
+
+
 def _trace(
     context: PaidStepContext,
     attempt_id: UUID,
@@ -432,6 +493,8 @@ def _trace(
     evidence: dict[str, Any],
     request: PaidRequest,
     started: float,
+    *,
+    trace_error: str | None = None,
 ) -> None:
     # The attempt UUID also keys the legacy trace, so retrying a local write cannot double count.
     latency = round((time.perf_counter() - started) * 1000)
@@ -451,7 +514,7 @@ def _trace(
                 completion_tokens=evidence.get("completion_tokens"),
                 attempts=1,
                 latency_ms=latency,
-                error=evidence.get("error_code"),
+                error=trace_error or evidence.get("error_code"),
                 created_by_id=context.actor_id,
                 cost_rub=float(amount) if amount is not None else None,
             )
@@ -467,6 +530,8 @@ def _receipt(
     evidence: dict[str, Any],
     request: PaidRequest,
     started: float,
+    *,
+    trace_error: str | None = None,
 ) -> None:
     _trace(
         context,
@@ -475,6 +540,7 @@ def _receipt(
         evidence,
         request,
         started,
+        trace_error=trace_error,
     )
     disposition = context.store.record_receipt(attempt_id, outcome, evidence)
     if disposition not in ("recorded", "already_recorded"):
@@ -636,6 +702,9 @@ def execute_paid_step(
         payload = response.json()
     except ValueError:
         payload = None
+        body = "invalid_json" if response.content else "empty"
+    else:
+        body = "json_object" if isinstance(payload, dict) else "json_non_object"
     if request_id is None and isinstance(payload, dict):
         request_id = _identifier(payload.get("request_id"))
     if not isinstance(payload, dict):
@@ -666,13 +735,19 @@ def execute_paid_step(
         )
     ):
         store.mark_unknown(attempt_id, reason)
+        diagnostic = _unclear_trace(response, payload, body, request_id)
         if "amount" in evidence:
-            _receipt(context, attempt_id, "financial_only", evidence, request, started)
-        elif request_id:
-            # The queue port requires a reason code and accepts a financial receipt only with a
-            # known amount. Keep the correlation ID in the trace keyed by the attempt UUID.
-            evidence["error_code"] = f"{reason} (provider_request_id={request_id})"
-            _trace(context, attempt_id, "error", evidence, request, started)
+            _receipt(
+                context,
+                attempt_id,
+                "financial_only",
+                evidence,
+                request,
+                started,
+                trace_error=diagnostic,
+            )
+        else:
+            _trace(context, attempt_id, "error", evidence, request, started, trace_error=diagnostic)
         raise PaidStepStopped("payment_outcome_unknown")
     if response.status_code != 200:
         evidence.update(error_code="provider_rejected", safe_to_retry=False)
