@@ -425,6 +425,16 @@ def _unknown(context: PaidStepContext, attempt_id: UUID, reason: str) -> Never:
     raise PaidStepStopped("payment_outcome_unknown")
 
 
+def _correlation_id(request_id: str | None) -> str | None:
+    if request_id and re.fullmatch(
+        r"(?:chat|chatcmpl|req|resp|msg|emb|dec)[-_][A-Za-z0-9_-]{8,100}"
+        r"|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}",
+        request_id,
+    ):
+        return request_id
+    return None
+
+
 def _unclear_trace(
     response: httpx.Response, payload: dict[str, Any], body: str, request_id: str | None
 ) -> str:
@@ -477,11 +487,7 @@ def _unclear_trace(
             ):
                 value = "other" if key in error else "missing"
             fields.append(f"error_{key}={value}")
-    if request_id and re.fullmatch(
-        r"(?:chat|chatcmpl|req|resp|msg|emb|dec)[-_][A-Za-z0-9_-]{8,100}"
-        r"|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}",
-        request_id,
-    ):
+    if request_id:
         fields.append(f"(provider_request_id={request_id})")
     return " ".join(fields)
 
@@ -735,6 +741,11 @@ def execute_paid_step(
         )
     ):
         store.mark_unknown(attempt_id, reason)
+        request_id = _correlation_id(request_id)
+        evidence["provider_request_id"] = request_id
+        evidence["provider_result_id"] = _correlation_id(evidence.get("provider_result_id"))
+        if evidence.get("actual_model") != model:
+            evidence["actual_model"] = None
         diagnostic = _unclear_trace(response, payload, body, request_id)
         if "amount" in evidence:
             _receipt(

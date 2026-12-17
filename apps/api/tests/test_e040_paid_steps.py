@@ -967,7 +967,7 @@ def test_pinned_decisions_response_identity(bench, monkeypatch, host, actual, al
         ),
         (
             503,
-            b'{"error":{"code":["SECRET"],"type":"SECRET"},"usage":{"cost_rub":0.12}}',
+            b'{"model":"SECRET","id":"sk-SECRET","error":{"code":["SECRET"],"type":"SECRET"},"usage":{"cost_rub":0.12}}',
             "application/json",
             "error_code=other error_type=other",
             "0.12",
