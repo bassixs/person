@@ -129,7 +129,17 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, stu
     catch { setNotice("Не удалось обновить данные. Попробуйте ещё раз."); }
   };
   const canEdit = persona.capabilities.can_edit && version?.state === "draft";
-  const blocked = history.data?.some((r) => operationBusy(r, r.status === "queued" || r.status === "running") || blocksOperationStart(r));
+  const blocked = history.data?.some((row) => {
+    const op = row.operation;
+    // Keep the original charge unknown in history. A successful child clears only its own parent.
+    if (op?.state === "unknown" && row.mode === "rebuild") {
+      return !history.data.some((child) =>
+        child.operation?.parent_id === op.id && child.operation.state === "done"
+        && child.status === "done" && child.version_id === row.version_id && child.mode === "rebuild"
+      );
+    }
+    return operationBusy(row, row.status === "queued" || row.status === "running") || blocksOperationStart(row);
+  });
   const canStart = !!canEdit && !!version && !dirty && !busy && !start.isPending && !history.isLoading && !history.error
     && (!blocked || matchingIntent) && (!pending || matchingIntent) && !intent?.paymentUncertain
     && (!studio || persona.ai_configured || matchingIntent);

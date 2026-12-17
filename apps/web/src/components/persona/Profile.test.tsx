@@ -137,3 +137,24 @@ it("перед пересборкой сохраняет прежний пасп
   await waitFor(() => expect(onApplied).toHaveBeenCalledWith("replacement"));
   expect(post).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  ["done", "original", "unknown", true],
+  ["done", "other", "unknown", false],
+  ["running", "original", "unknown", false],
+  ["failed", "original", "unknown", false],
+  ["done", "original", "held", false],
+] as const)("после повтора %s для %s при %s доступность запуска %s", async (state, parent, originalState, enabled) => {
+  const operation = { kind: "skill_card", revision: 1, attempt: 1, max_attempts: 1, can_authorize_retry: false };
+  const old = { ...studioRun, id: "original-run", mode: "rebuild", status: "failed", result: null,
+    operation: { ...operation, state: originalState, id: "original", parent_id: null } };
+  const child = { ...studioRun, mode: "rebuild", status: state, result: state === "done" ? studioRun.result : null,
+    operation: { ...operation, id: "child", parent_id: parent, state } };
+  vi.mocked(get).mockImplementation(async (path) => path.endsWith("/profile-runs") ? [child, old] : child);
+  setup(false, version, { onApplied: vi.fn(), onFinding: vi.fn() });
+  await screen.findByText(/исход неизвестен|приостановлено/i, { selector: "option" });
+  for (const name of ["Подготовить дополнение", "Подготовить пересборку"]) {
+    expect(screen.getByRole("button", { name })).toHaveProperty("disabled", !enabled);
+  }
+  expect(postOperationIntent).not.toHaveBeenCalled();
+});
