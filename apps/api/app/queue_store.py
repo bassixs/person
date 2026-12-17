@@ -32,7 +32,9 @@ from app.models import (
     PaidAttempt,
     PaidReceipt,
     PaidStep,
+    PersonaVersion,
     QueueScope,
+    SkillRun,
     User,
 )
 
@@ -300,9 +302,74 @@ def _budget_denial(
     return None
 
 
+def _manual_rebuild_retry(db: Session, job: BackgroundJob, *, lock: bool) -> bool:
+    """Only eligibility for jobs.authorize. Never dispatch or settle the original attempt."""
+    if (
+        job.kind != "skill_card"
+        or job.inputs.get("slug") != "persona-profile"
+        or job.parent_id is not None
+        or job.admission != "new"
+        or job.trigger != "manual"
+        or job.state != "unknown"
+        or job.reason_code != job_queue.PAYMENT_UNKNOWN
+    ):
+        return False
+    run = db.get(SkillRun, job.domain_id)
+    if not run or run.started_by_id != job.actor_id or run.status != "failed":
+        return False
+    from app.services import profiles
+
+    data = profiles.context(run)
+    if (
+        data.mode != "rebuild"
+        or db.scalar(select(PersonaVersion.revision).where(PersonaVersion.id == data.version_id))
+        != data.base_revision
+    ):
+        return False
+    stmt = (
+        select(PaidAttempt, PaidStep).join(PaidStep).where(PaidStep.operation_id == job.id).limit(2)
+    )
+    if lock:
+        stmt = stmt.with_for_update(of=PaidAttempt).execution_options(populate_existing=True)
+    rows = db.execute(stmt).all()
+    if len(rows) != 1:
+        return False
+    attempt, step = rows[0]
+    return (
+        is_profile_v2_step(step.stage, step.request_meta.get("schema_version"))
+        and attempt.state == "unknown"
+        and attempt.reason_code == "provider_response_unclear"
+        and attempt.send_consumed_at is not None
+        and attempt.amount is None
+        and not attempt.reconcile_required
+        and db.scalar(select(PaidReceipt.id).where(PaidReceipt.attempt_id == attempt.id)) is None
+    )
+
+
 def application_retry_denial(db: Session, job: BackgroundJob, *, lock: bool = False) -> str | None:
-    """Keep ambiguous sends fenced even when no financial cap is configured."""
+    """A manual rebuild may accept one ambiguous response only with the cap disabled."""
     now = job_queue.db_now(db)
+    if (
+        job.parent_id is not None
+        and job.kind == "skill_card"
+        and job.inputs.get("slug") == "persona-profile"
+    ):
+        # A late receipt on the child alone cannot clear the original exposure.
+        if (
+            db.scalar(
+                select(PaidAttempt.id)
+                .join(PaidStep)
+                .where(
+                    PaidStep.operation_id == job.parent_id,
+                    PaidAttempt.reason_code == "provider_response_unclear",
+                    PaidAttempt.state == "unknown",
+                    or_(PaidAttempt.amount.is_(None), PaidAttempt.reconcile_required),
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            return "ai_budget_uncertain"
     if get_settings().ai_monthly_budget_rub is not None:
         return _budget_denial(db, job, now, lock_application=lock)
     _, _, _, uncertain, _ = budget_terms(now)
@@ -312,7 +379,9 @@ def application_retry_denial(db: Session, job: BackgroundJob, *, lock: bool = Fa
         .where(PaidStep.operation_id == job.id, uncertain)
         .limit(1)
     )
-    return "ai_budget_uncertain" if unresolved is not None else None
+    if unresolved is None or _manual_rebuild_retry(db, job, lock=lock):
+        return None
+    return "ai_budget_uncertain"
 
 
 def _linked_to_paid_attempt():

@@ -594,3 +594,101 @@ def test_seven_legacy_sources_keep_their_bytes_and_passport_hashes():
         assert content_hash(Passport.model_validate(row["passport"])) == content_hash(
             Passport.model_validate(original["passport"])
         )
+
+
+@pytest.mark.parametrize("case", ["allowed", "complete", "budget", "lost", "changed", "conflict"])
+def test_unclear_rebuild_manual_retry_only(client_for, monkeypatch, case):
+    import httpx
+
+    from app import jobs
+    from app.config import get_settings
+    from app.models import PaidAttempt, QueueRetryAuthorization
+    from tests.test_r4_profiles import _post
+
+    editor = client_for("retry@example.invalid", ["editor"])
+    base, url = create(editor)
+    draft = editor.get(url).json()
+    if case != "budget":
+        monkeypatch.setattr(get_settings(), "ai_monthly_budget_rub", None)
+    calls = []
+
+    def send(request):
+        assert request.url.host == "synthetic.invalid"
+        calls.append(request.headers["x-client-request-id"])
+        if case == "lost":
+            raise httpx.ReadTimeout("synthetic")
+        return httpx.Response(503, json={"error": {"code": "server_error"}})
+
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(send))
+    mode = "complete" if case == "complete" else "rebuild"
+    run = _post(
+        editor,
+        f"{base}/profile-runs",
+        {"version_id": draft["id"], "expected_revision": draft["revision"], "mode": mode},
+    ).json()
+    parent = UUID(run["operation"]["id"])
+    path = f"{base}/profile-runs/{run['id']}"
+    jobs.execute_job(parent)
+    jobs.execute_job(parent)
+    if case == "changed":
+        with session_factory().begin() as db:
+            db.get(PersonaVersion, UUID(draft["id"])).revision += 1
+    if case == "conflict":
+        with session_factory().begin() as db:
+            db.scalars(select(PaidAttempt)).one().reconcile_required = True
+    op = editor.get(path).json()["operation"]
+    assert op["state"] == "unknown" and len(calls) == 1
+    assert op["can_authorize_retry"] is (case == "allowed")
+    route = f"/api/v1/jobs/{parent}/retry"
+    payload = {
+        "expected_revision": op["revision"],
+        "reason": "approved risk",
+        "acknowledge_possible_charge": True,
+    }
+    assert (
+        _post(editor, route, {**payload, "acknowledge_possible_charge": False}).status_code == 422
+    )
+    response = _post(editor, route, payload)
+    if case != "allowed":
+        assert response.status_code == 409 and len(calls) == 1
+        return
+    assert response.status_code == 202, response.text
+    child = UUID(response.json()["operation_id"])
+    assert _post(editor, route, payload).status_code == 409
+    assert len(calls) == 1
+    jobs.execute_job(child)
+    jobs.execute_job(child)
+    assert len(set(calls)) == len(calls) == 2
+    child_op = editor.get(response.json()["status_url"]).json()["operation"]
+    assert child_op["state"] == "unknown" and not child_op["can_authorize_retry"]
+    assert (
+        _post(
+            editor,
+            f"/api/v1/jobs/{child}/retry",
+            {**payload, "expected_revision": child_op["revision"]},
+        ).status_code
+        == 409
+    )
+    with session_factory()() as db:
+        assert db.scalars(select(QueueRetryAuthorization)).one().acknowledged
+        assert db.get(BackgroundJob, parent).state == "unknown"
+        assert all(
+            a.state == "unknown" and a.amount is None for a in db.scalars(select(PaidAttempt))
+        )
+    assert editor.get(url).json() == draft
+
+    from app import queue_store
+
+    with session_factory()() as db:
+        child_attempt = db.scalars(
+            select(PaidAttempt.id).where(PaidAttempt.client_request_id == UUID(calls[-1]))
+        ).one()
+    assert (
+        queue_store.record_receipt(
+            child_attempt,
+            "financial_only",
+            {"amount": "0.25", "currency": "RUB", "cost_kind": "manual_invoice"},
+        )
+        == "recorded"
+    )
+    assert not editor.get(response.json()["status_url"]).json()["operation"]["can_authorize_retry"]
