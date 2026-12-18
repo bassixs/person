@@ -34,8 +34,9 @@ function reportFor<T extends Report>(reports: T[] | undefined, id: string | unde
     ?? reports?.find((report) => report.version_id === version.id);
 }
 
-export function StudioChecks({ personaId, version, schema, validations, dirty, allowStart, allowReplay, onFinding, onTests }: {
+export function StudioChecks({ personaId, version, schema, validations, dirty, allowStart, allowReplay, onFinding, onTests, actions }: {
   personaId: string; version: VersionDetail; schema: PassportSchema; validations?: ValidationRun[];
+  actions: (check: ReactNode, ready: boolean) => ReactNode;
   dirty: boolean; allowStart: boolean; allowReplay: boolean; onFinding: (path: string) => void; onTests: () => void;
 }) {
   const { me } = useAuth();
@@ -114,20 +115,22 @@ export function StudioChecks({ personaId, version, schema, validations, dirty, a
       .forEach((issue) => add(issue.explanation || issue.suggestion || issue.prompt, issue.verdict === "critical" ? "critical" : "warning", "Лаборатория", [], true));
   }
   const decision = activation.data?.content_hash === version.content_hash ? activation.data : undefined;
-  return <section className="panel space-y-4 p-4 sm:p-6" aria-labelledby="studio-checks">
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <div>
-        <h2 id="studio-checks" className="scroll-mt-24 text-lg font-semibold">Проверки паспорта</h2>
-        <p className="mt-1 text-sm text-muted">Версия {version.label} · сохранённая ревизия {version.revision}</p>
-      </div>
-      {(allowStart || (allowReplay && pending)) && <button className="btn-primary" disabled={disabled} onClick={() => {
+  const reports = useRef<HTMLDetailsElement>(null);
+  const check = (allowStart || (allowReplay && pending)) && <button className="btn-primary" disabled={disabled} onClick={() => {
         if (disabled || lock.current) return;
         lock.current = true;
+        if (reports.current) reports.current.open = true;
         start.mutate(pending?.body ?? { version_id: version.id, expected_revision: version.revision });
       }}>
         <ShieldCheck className="h-4 w-4" aria-hidden /> {start.isPending ? "Ставим проверки…" : pending ? "Повторить отправку" : "Проверить паспорт"}
-      </button>}
-    </div>
+      </button>;
+  const ready = decision?.version_id === version.id && !activation.error && !dirty && !prevented && !pending && !start.isPending && !decision.blockers.length;
+  return <>
+    <details ref={reports} className="panel space-y-4 p-4 sm:p-5">
+      <summary id="studio-checks" className="disclosure cursor-pointer font-semibold">
+        Проверки паспорта · {dirty ? "есть правки" : ready ? "пройдены" : findings.size ? "замечаний: " + findings.size : "отчёты и условия"}
+      </summary>
+      <p className="text-sm text-muted">Версия {version.label} · ревизия {version.revision}</p>
     {dirty && <p className="text-sm text-warning">Сохраните изменения перед проверкой. Отчёты относятся к сохранённому содержимому.</p>}
     {!!start.error && <p role="alert" className="text-sm text-danger">{start.error instanceof ApiError && start.error.code === "revision_conflict"
       ? "Черновик изменился. Откройте актуальную версию и проверьте её перед новым запуском." : operationError(start.error, true)}</p>}
@@ -158,7 +161,9 @@ export function StudioChecks({ personaId, version, schema, validations, dirty, a
         </li>)}
       </ul> : <p className="text-sm text-muted">{dirty ? "Сводка обновится для сохранённой ревизии." : "Для текущего содержимого нет замечаний в полученных отчётах."}</p>}
     </div>
-  </section>;
+    </details>
+    {actions(check, ready && !!decision?.can_activate_by_role)}
+  </>;
 }
 
 function ReportStatus({ title, run, current, query, requested, children }: {

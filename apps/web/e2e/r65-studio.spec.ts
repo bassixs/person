@@ -28,7 +28,7 @@ test("студия сохраняет ручной текст, происхож�
   };
   const draft = (await read("")).draft_version.id as string;
   const version = (id: string) => read("/versions/" + id);
-  const review = page.getByRole("tab", { name: "Формирование ИИ" });
+  const review = page.getByRole("button", { name: "Формирование ИИ" });
   const studio = page.getByRole("tab", { name: "Цельный профиль", exact: true });
   const apply = page.getByRole("button", { name: "Применить выбранное", exact: true });
 
@@ -49,12 +49,13 @@ test("студия сохраняет ручной текст, происхож�
 
   await studio.click();
   const manual = "Сотрудник сохранил собственное описание.";
+  await page.getByRole("button", { name: "Изменить", exact: true }).click();
   await page.getByLabel("Текст профиля").fill(manual);
   await page.getByRole("button", { name: "Сохранить", exact: true }).click();
   await expect.poll(async () => (await version(draft)).passport.portrait.text).toBe(manual);
   await page.reload();
   await studio.click();
-  await expect(page.getByLabel("Текст профиля")).toHaveValue(manual);
+  await expect(page.getByText(manual, { exact: true }).first()).toBeVisible();
 
   await review.click();
   await page.getByRole("button", { name: "Подготовить пересборку" }).click();

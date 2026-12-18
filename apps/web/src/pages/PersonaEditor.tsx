@@ -25,7 +25,7 @@ import { EditorLoadState, editorDataUnavailable } from "../components/EditorLoad
 import { blocksOperationStart, OPERATION_LABEL, operationBusy } from "../components/OperationStatus";
 import { UnsavedChangesDialog } from "../components/UnsavedChangesDialog";
 import { useUnsavedChanges } from "../lib/useUnsavedChanges";
-import { ApiError, get, IS_DEMO, post, put } from "../api/client";
+import { ApiError, get, IS_DEMO, post, postOperationIntent, put } from "../api/client";
 import type {
   ActivationCheck,
   AuditEvent,
@@ -44,7 +44,7 @@ import { ProfileTab } from "../components/persona/Profile";
 import { InterviewTab, ProposalsTab } from "../components/persona/AiWork";
 import { LabStatusBlock, LabTab, useLab } from "../components/persona/Lab";
 import { FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
-import { Modal, PersonaAvatar, StatusBadge } from "../components/ui";
+import { Modal, PersonaAvatar, PersonaCover, StatusBadge } from "../components/ui";
 import { sectionStats, TRAITS, traitKeys } from "../lib/passport";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
 
@@ -198,7 +198,7 @@ export function PersonaEditorPage() {
 
 function PersonaEditor({ id }: { id: string }) {
   useAmbient("low");
-  const { can } = useAuth();
+  const { can, me } = useAuth();
   const readAll = can("persona.read_all");
   const qc = useQueryClient();
   const [params] = useSearchParams();
@@ -216,6 +216,7 @@ function PersonaEditor({ id }: { id: string }) {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [activateOpen, setActivateOpen] = useState(false);
+  const [helper, setHelper] = useState(false);
   const [drawer, setDrawer] = useState<"nav" | "ai" | null>(null);
   const [fieldApplying, setFieldApplying] = useState(false);
 
@@ -294,10 +295,14 @@ function PersonaEditor({ id }: { id: string }) {
   });
   const startCheck = useStartValidation(id);
   const deepen = useMutation({
-    mutationFn: (sectionKey: string) => post(`/personas/${id}/proposals/deepen`, { section: sectionKey }),
+    mutationFn: (sectionKey: string) => postOperationIntent(me?.id ?? "", `/personas/${id}/proposals/deepen`, {
+      body: { section: sectionKey }, scope: JSON.stringify([v?.id, v?.revision, sectionKey]),
+    }),
+    retry: false,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["proposals", id] });
       qc.invalidateQueries({ queryKey: ["persona", id] });
+      setHelper(false);
       setTab("proposals");
     },
   });
@@ -461,9 +466,50 @@ function PersonaEditor({ id }: { id: string }) {
     </nav>
   );
 
+  const versionPicker = (
+    <select
+      className="input h-7 w-auto py-0 font-mono text-xs"
+      value={vid}
+      onChange={(e) => {
+        if (dirty) { setPendingVersion(e.target.value); return; }
+        setEdit(null);
+        setConflict(null);
+        setSaveError(null);
+        setSavedAt(null);
+        setVersionId(e.target.value);
+      }}
+      aria-label="Версия"
+      disabled={fieldApplying || save.isPending}
+    >
+      {p.versions.map((x) => (
+        <option key={x.id} value={x.id}>
+          v{x.label} · {VERSION_STATE_LABEL[x.state]}
+        </option>
+      ))}
+    </select>
+  );
+  const studioActions = (runCheck: ReactNode, ready: boolean) => (
+    <div className="sticky bottom-2 z-20 flex flex-wrap items-center justify-end gap-1 rounded-ui border border-line bg-surface p-2 shadow-lg sm:gap-2 sm:p-3 [&>button]:max-sm:px-2 [&>button]:max-sm:text-xs">
+      <span className="mr-auto text-xs text-muted max-sm:basis-full" role="status">
+        {save.isPending ? "Сохранение…" : dirty ? "Есть несохранённые правки" : readOnly ? "Только чтение" :
+          ready ? "Проверки пройдены" : (savedAt ? "Сохранено · " : "") + (readAll && p.ai_configured ? "Проверка с ИИ платная" : "Черновик")}
+      </span>
+      {readAll && <button className="btn-secondary" onClick={() => setHelper(true)}>
+        <Sparkles size={16} />Помощник ИИ{p.pending_proposals > 0 && " · " + p.pending_proposals}
+      </button>}
+      {dirty ? <button className="btn-primary" onClick={doSave} disabled={readOnly || save.isPending}>
+        <Save size={16} />Сохранить
+      </button> : ready && p.capabilities.can_activate && v?.state === "draft"
+        ? <button className="btn-primary" onClick={() => setActivateOpen(true)}>Активировать</button>
+        : readOnly && p.capabilities.can_create_version && !p.draft_version
+          ? <button className="btn-primary" disabled={newVersion.isPending} onClick={() => newVersion.mutate()}>Новая версия</button>
+          : runCheck}
+    </div>
+  );
+
   return (
     <div className="shell">
-      {/* Шапка карточки */}
+      {tab !== "studio" && (
       <div className="mb-5 flex flex-col gap-4">
         <div className="flex min-w-0 items-center gap-3">
           <Link to="/personas" className="btn-ghost h-9 w-9 shrink-0 px-0" aria-label="К каталогу">
@@ -474,26 +520,7 @@ function PersonaEditor({ id }: { id: string }) {
             <h1 className="break-words text-xl font-bold text-fg sm:text-2xl">{p.display_name}</h1>
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <StatusBadge status={p.status} />
-              <select
-                className="input h-7 w-auto py-0 font-mono text-xs"
-                value={vid}
-                onChange={(e) => {
-                  if (dirty) { setPendingVersion(e.target.value); return; }
-                  setEdit(null);
-                  setConflict(null);
-                  setSaveError(null);
-                  setSavedAt(null);
-                  setVersionId(e.target.value);
-                }}
-                aria-label="Версия"
-                disabled={fieldApplying || save.isPending}
-              >
-                {p.versions.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    v{x.label} · {VERSION_STATE_LABEL[x.state]}
-                  </option>
-                ))}
-              </select>
+              {versionPicker}
               {v && (
                 <span className="font-mono text-[11px] text-muted" title="Хэш содержимого: проверки привязываются к нему">
                   #{v.content_hash.slice(0, 8)} · rev {v.revision}
@@ -558,6 +585,7 @@ function PersonaEditor({ id }: { id: string }) {
         </div>
       </div>
 
+      )}
       {(persona.error || schema.error) && (
         <div className="mb-4 space-y-2">
           {persona.error && personaState}
@@ -600,7 +628,7 @@ function PersonaEditor({ id }: { id: string }) {
         <div className="mb-4 rounded-ui border border-line-strong bg-elevated px-4 py-3 text-sm text-muted">Личность в архиве — редактирование недоступно.</div>
       )}
 
-      {/* Вкладки рабочей карточки */}
+      {tab !== "studio" && (
       <div className="mb-5 local-tabs" role="tablist" aria-label="Разделы личности" onKeyDown={(event) => {
         if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
         const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -628,23 +656,76 @@ function PersonaEditor({ id }: { id: string }) {
         ))}
       </div>
 
-      <div role="tabpanel" id={`persona-panel-${tab}`} aria-labelledby={`persona-tab-${tab}`}>
-      {tab === "studio" && <div className="space-y-5">
-        <EditorLoadState resource="версию паспорта" query={version} empty={local ? undefined : "Версия паспорта отсутствует"} />
-        {v && local && <>
-          {readAll && <div className="flex flex-wrap gap-2">
-            {p.capabilities.can_edit && <button className="btn-secondary" onClick={() => setTab("profile")}>Сформировать профиль с ИИ</button>}
-            <a className="btn-ghost" href="#studio-checks">К проверкам</a>
-          </div>}
-          <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
-            <StudioPortrait passport={local} saved={v.passport} legend={legend} readOnly={readOnly} onChange={updatePassport} />
-            {readAll && <StudioChecks key={v.id} personaId={id} version={v} schema={sch}
-              validations={validations.error ? undefined : validations.data} dirty={dirty}
-              allowStart={!readOnly && p.ai_configured && !save.isPending}
-              allowReplay={p.capabilities.can_edit && !fieldApplying && !save.isPending}
-              onFinding={openFinding} onTests={() => setTab("tests")} />}
+      )}
+      <div role={tab === "studio" ? "region" : "tabpanel"} id={`persona-panel-${tab}`}
+        aria-labelledby={tab === "studio" ? "studio-name" : `persona-tab-${tab}`}>
+      {tab === "studio" && <div className="mx-auto max-w-6xl">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <Link to="/personas" className="btn-ghost"><ArrowLeft size={16} />К каталогу</Link>
+          {versionPicker}
+        </div>
+        <div className="grid items-start gap-5 lg:grid-cols-[30%_minmax(0,1fr)] lg:gap-9">
+          <aside className="min-w-0 space-y-3">
+            <div className="relative overflow-hidden rounded-2xl">
+              <PersonaCover name={p.display_name} className="aspect-[1.7] lg:aspect-[4/5]" />
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-5 pb-5 pt-20">
+                <div className="w-fit rounded-full bg-surface"><StatusBadge status={p.status} /></div>
+                <h1 id="studio-name" className="mt-2 break-words text-2xl font-bold text-white">{p.display_name}</h1>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {readAll && <button className="btn-ghost" onClick={() => setTab("versions")}><History size={16} />История</button>}
+              {readAll && <button className="btn-ghost" onClick={() => setTab("profile")}>Формирование ИИ</button>}
+            </div>
+            <details className="text-sm">
+              <summary className="disclosure cursor-pointer font-semibold">Другие действия</summary>
+              <div className="flex flex-wrap gap-2 py-2">
+                {readAll && <button className="btn-secondary" onClick={() => setTab("tests")}>Лаборатория</button>}
+                {p.capabilities.can_create_version && <button className="btn-secondary" disabled={dirty || save.isPending || newVersion.isPending}
+                  onClick={() => newVersion.mutate()}>Новая версия</button>}
+                {p.capabilities.can_edit && <button className="btn-secondary" disabled={readOnly || dirty || submit.isPending || p.status === "pending_approval"}
+                  onClick={() => submit.mutate()}>На согласование</button>}
+                {p.capabilities.can_activate && v?.state === "draft" && <button className="btn-secondary" disabled={dirty} onClick={() => setActivateOpen(true)}>Условия активации</button>}
+              </div>
+            </details>
+          </aside>
+          <div className="min-w-0 space-y-4">
+            <EditorLoadState resource="версию паспорта" query={version} empty={local ? undefined : "Версия паспорта отсутствует"} />
+            {v && local && <>
+              {readAll && !readOnly && !dirty && !local.portrait?.text && legend && (
+                <button className="btn-secondary w-full" onClick={() => setTab("profile")}>
+                  <Sparkles size={16} />Собрать паспорт из легенды
+                </button>
+              )}
+              <StudioPortrait key={"portrait-" + v.id} passport={local} saved={v.passport} legend={legend} readOnly={readOnly} onChange={updatePassport} />
+              <button className="btn-secondary w-full justify-between" onClick={() => setTab("passport")}>
+                Расширенный паспорт <span className="text-sm text-muted">Разделов · {sch.sections.length}</span>
+              </button>
+              {readAll ? <StudioChecks key={v.id} personaId={id} version={v} schema={sch}
+                validations={validations.error ? undefined : validations.data} dirty={dirty}
+                allowStart={!readOnly && p.ai_configured && !save.isPending}
+                allowReplay={p.capabilities.can_edit && !fieldApplying && !save.isPending}
+                actions={studioActions} onFinding={openFinding} onTests={() => setTab("tests")} /> : studioActions(null, false)}
+            </>}
           </div>
-        </>}
+        </div>
+        {readAll && <Modal open={helper} onOpenChange={open => { if (!deepen.isPending) setHelper(open); }} title="Помощник ИИ"
+          description="Просмотр бесплатный. Формирование и запрос новых предложений оплачиваются отдельно.">
+          <div className="space-y-3">
+            <button className="btn-secondary w-full" disabled={deepen.isPending} onClick={() => { setHelper(false); setTab("profile"); }}>Дополнить или собрать заново</button>
+            <button className="btn-secondary w-full" disabled={deepen.isPending} onClick={() => { setHelper(false); setTab("proposals"); }}>Посмотреть предложения · {p.pending_proposals}</button>
+            {!readOnly && <div className="space-y-3 border-t border-line pt-4">
+              <label className="text-sm" htmlFor="improve-section">Какой раздел проработать?</label>
+              <select className="input" id="improve-section" value={sec.key} onChange={e => setSection(e.target.value)} disabled={deepen.isPending}>
+                {sch.sections.map(s => <option key={s.key} value={s.key}>{s.title}</option>)}
+              </select>
+              {dirty && <p className="text-sm text-muted">Сначала сохраните правки.</p>}
+              {deepen.error && <p role="alert">{(deepen.error as ApiError).message}</p>}
+              <button className="btn-primary w-full" disabled={dirty || save.isPending || deepen.isPending || !p.ai_configured || v?.id !== p.draft_version?.id}
+                onClick={() => deepen.mutate(sec.key)}>{deepen.isPending ? "Готовим предложения…" : "Запросить предложения · платно"}</button>
+            </div>}
+          </div>
+        </Modal>}
       </div>}
       {tab === "passport" && (
         <div className="mb-4 flex gap-2 xl:hidden">

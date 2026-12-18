@@ -225,10 +225,10 @@ it("показывает цельный профиль v1, различает н
   });
   const portrait = await screen.findByLabelText("Текст профиля");
   const trait = screen.getByRole("group", { name: "Прямолинейность" });
-  expect(within(trait).getByRole("radio", { name: "Не определено" })).toBeChecked();
-  fireEvent.click(within(trait).getByRole("radio", { name: "3" }));
+  expect(within(trait).getByRole("slider")).toHaveAttribute("aria-valuetext", "Не определено");
+  fireEvent.change(within(trait).getByRole("slider"), { target: { value: "3" } });
   fireEvent.change(portrait, { target: { value: "Синтетическое цельное описание" } });
-  fireEvent.click(screen.getByRole("tab", { name: "Расширенный паспорт" }));
+  fireEvent.click(screen.getByRole("button", { name: /Расширенный паспорт/ }));
   fireEvent.change(await screen.findByLabelText("Развёрнутое описание раздела"), { target: { value: "Ручной текст раздела" } });
   fireEvent.click(screen.getByRole("tab", { name: "Цельный профиль" }));
   expect(screen.getByLabelText("Текст профиля")).toHaveValue("Синтетическое цельное описание");
@@ -236,7 +236,7 @@ it("показывает цельный профиль v1, различает н
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   expect(await screen.findByText("Черновик изменился")).toBeVisible();
   expect(screen.getByLabelText("Текст профиля")).toHaveValue("Синтетическое цельное описание");
-  expect(within(screen.getByRole("group", { name: "Прямолинейность" })).getByRole("radio", { name: "3" })).toBeChecked();
+  expect(within(screen.getByRole("group", { name: "Прямолинейность" })).getByRole("slider")).toHaveValue("3");
   const [[, options]] = writes();
   expect(JSON.parse(String(options?.body))).toMatchObject({ expected_revision: 1, passport: {
     schema_version: 2, portrait: { text: "Синтетическое цельное описание", blocks: [] },
@@ -274,6 +274,24 @@ it("одним действием принимает пару проверок �
   expect(new Headers(options?.headers).get("Idempotency-Key")).toMatch(/^[a-f0-9-]{36}$/);
   fireEvent.change(screen.getByLabelText("Текст профиля"), { target: { value: "Новая ручная правка" } });
   expect(screen.getAllByText(/Отчёт неактуален/)).toHaveLength(2);
-  expect(check).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Проверить паспорт" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Сохранить" })).toBeEnabled();
   expect(writes()).toHaveLength(1);
+});
+
+it("показывает карточку без панели вкладок и запрашивает предложения только по клику с ключом", async () => {
+  setup([], true, "/personas/persona-1");
+  const helper = await screen.findByRole("button", { name: "Помощник ИИ" });
+  expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+  expect(screen.getAllByRole("slider")).toHaveLength(8);
+  fireEvent.click(helper);
+  const section = await screen.findByLabelText("Какой раздел проработать?");
+  fireEvent.change(section, { target: { value: fixtures.schema.sections[1].key } });
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: /Запросить предложения/ }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const [[url, options]] = writes();
+  expect(url).toBe(path + "/proposals/deepen");
+  expect(JSON.parse(String(options?.body))).toEqual({ section: fixtures.schema.sections[1].key });
+  expect(new Headers(options?.headers).get("Idempotency-Key")).toMatch(/^[a-f0-9-]{36}$/);
 });

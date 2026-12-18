@@ -1,6 +1,7 @@
 import type { Passport, TraitKey, TraitValue } from "../../api/types";
 import { TRAITS, traitKeys, withStudioFields } from "../../lib/passport";
-import { Field } from "../ui";
+import { useState } from "react";
+import { Pencil } from "lucide-react";
 
 export const PORTRAIT_KIND = { source: "Из исходного описания", hypothesis: "Гипотеза ИИ", editor: "Ручной текст" };
 const traitSource = { original_legend: "Из исходного описания", ai_suggestion: "Предложение ИИ", editor: "Ручная правка" };
@@ -8,8 +9,11 @@ const traitSource = { original_legend: "Из исходного описания
 export function StudioPortrait({ passport, saved, legend, readOnly, onChange }: {
   passport: Passport; saved: Passport; legend?: string; readOnly: boolean; onChange: (passport: Passport) => void;
 }) {
+  const [editing, setEditing] = useState<boolean | null>(null);
+  const [explain, setExplain] = useState(false);
   const text = passport.portrait?.text ?? "";
   const portraitChanged = text !== (saved.portrait?.text ?? "");
+  const showEditor = editing ?? portraitChanged;
   const blocks = saved.portrait?.blocks ?? [];
   function updateTrait(key: TraitKey, value: TraitValue | null, rationale: string) {
     const next = withStudioFields(passport);
@@ -24,17 +28,23 @@ export function StudioPortrait({ passport, saved, legend, readOnly, onChange }: 
 
   return <div className="space-y-5">
     <section className="panel space-y-4 p-4 sm:p-6">
-      <h2 className="text-lg font-semibold">Цельное описание</h2>
-      <p className="max-w-3xl text-sm text-muted">Опишите личность связным текстом. Характеристики и поля расширенного паспорта редактируются отдельно.</p>
-      {readOnly ? <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{text || "Цельное описание пока не заполнено."}</p> : <Field label="Текст профиля" htmlFor="studio-portrait">
-        <textarea id="studio-portrait" className="input min-h-56 resize-y leading-relaxed" maxLength={40000} value={text}
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-xl font-semibold">О человеке</h2>
+        {!readOnly && text && <button className="btn-ghost btn-sm" aria-expanded={showEditor}
+          onClick={() => setEditing(!showEditor)}><Pencil size={15} />{showEditor ? "К описанию" : "Изменить"}</button>}
+      </div>
+      {readOnly || (text && !showEditor) ? <p id="studio-portrait" className="max-w-prose whitespace-pre-wrap break-words leading-7 text-fg-soft">
+        {text || "Цельное описание пока не заполнено."}
+      </p> :
+        <textarea aria-label="Текст профиля" id="studio-portrait" className="input min-h-56 resize-y leading-relaxed" maxLength={40000} value={text}
           placeholder="Что важно знать об этой аналитической персоне?"
           onChange={(event) => {
+            setEditing(true);
             const next = withStudioFields(passport);
             next.portrait = { text: event.target.value, blocks: event.target.value === saved.portrait?.text ? saved.portrait.blocks : [] };
             onChange(next);
           }} />
-      </Field>}
+      }
       {portraitChanged && <p className="text-sm text-muted">После сохранения сервер уточнит происхождение изменённых фрагментов.</p>}
       {!portraitChanged && !!blocks.length && <details className="rounded-ui border border-line px-3">
         <summary className="disclosure text-sm font-semibold">Происхождение фрагментов</summary>
@@ -50,34 +60,45 @@ export function StudioPortrait({ passport, saved, legend, readOnly, onChange }: 
       </details>}
     </section>
     <section className="panel space-y-4 p-4 sm:p-6">
-      <h2 className="text-lg font-semibold">Характеристики</h2>
-      <p className="text-sm text-muted">Шкала от 1 до 5 описывает выраженность поведения. Если сведений недостаточно, оставьте «Не определено».</p>
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-lg font-semibold">Характер</h2>
+        <button className="btn-ghost btn-sm" aria-expanded={explain} onClick={() => setExplain(!explain)}>
+          {explain ? "Скрыть пояснения" : "Шкалы и основания"}
+        </button>
+      </div>
+      {explain && <p className="text-sm text-muted">От 1 до 5. Чтобы убрать оценку, выберите «Не определено» в списке справа.</p>}
+      <div className="grid gap-x-8 gap-y-3 sm:grid-cols-2">
         {traitKeys.map((key) => {
           const field = passport.traits?.[key];
           const value = field?.value ?? null;
           const { label, low, high } = TRAITS[key];
           const changed = field?.value !== saved.traits?.[key]?.value || field?.rationale !== saved.traits?.[key]?.rationale;
-          return <fieldset id={"studio-trait-" + key} key={key} className="min-w-0 space-y-2 rounded-ui border border-line bg-canvas/40 p-3" disabled={readOnly}>
-            <legend className="px-1 text-sm font-semibold">{label}</legend>
-            <div className="grid grid-cols-5 gap-1">
-              {([1, 2, 3, 4, 5] as const).map((mark) => <label key={mark} className="cursor-pointer">
-                <input type="radio" name={"studio-trait-" + key} value={mark} checked={value === mark}
-                  className="peer sr-only" onChange={() => updateTrait(key, mark, field?.rationale ?? "")} />
-                <span className="flex min-h-10 items-center justify-center rounded-ui border border-line-strong bg-surface text-sm font-semibold peer-checked:border-accent peer-checked:bg-accent/15 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-accent">{mark}</span>
-              </label>)}
+          const setValue = (n: number) => updateTrait(key, n === 0 ? null : n as TraitValue, field?.rationale ?? "");
+          return <fieldset id={"studio-trait-" + key} key={key} className="min-w-0 space-y-1" disabled={readOnly}>
+            <legend className="sr-only">{label}</legend>
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <label className="text-sm font-semibold" htmlFor={"range-" + key}>{label}</label>
+              <select aria-label={"Оценка: " + label} className="rounded-ui bg-elevated px-1 py-1 text-sm" style={{ width: value === null ? undefined : "5rem" }}
+                value={value ?? 0} onChange={(e) => setValue(Number(e.target.value))}>
+                <option value={0}>Не определено</option>
+                {[1,2,3,4,5].map(n => <option key={n} value={n}>{n} / 5</option>)}
+              </select>
             </div>
-            <div className="grid grid-cols-2 gap-3 text-xs text-muted"><span>{low}</span><span className="text-right">{high}</span></div>
-            <label className="inline-flex min-h-9 items-center gap-2 text-sm">
-              <input type="radio" name={"studio-trait-" + key} checked={value === null} onChange={() => updateTrait(key, null, field?.rationale ?? "")} /> Не определено
-            </label>
+            <input id={"range-" + key} type="range" min={0} max={5} step={1} value={value ?? 0}
+              title={low + " — " + high} aria-valuetext={value === null ? "Не определено" : value + " из 5"}
+              className="block h-6 w-full cursor-pointer accent-accent disabled:cursor-default"
+              onChange={(e) => setValue(e.target.valueAsNumber)} />
+            {explain && <>
+            <div className="flex justify-between gap-2 text-xs text-muted"><span>1 · {low}</span><span className="text-right">{high} · 5</span></div>
+            {(!readOnly || field) && <details>
+              <summary className="disclosure text-xs text-muted">Основание</summary>
             {value !== null && <p className="text-xs text-muted">{changed ? "Несохранённое изменение"
               : field?.certainty === "hypothesis" ? "Гипотеза" : field && traitSource[field.source_kind]}</p>}
-            {(!readOnly || field?.rationale) && <details>
-              <summary className="disclosure text-sm font-medium">Основание</summary>
+
               {readOnly ? <p className="break-words text-sm">{field?.rationale}</p> : <textarea aria-label={"Основание: " + label}
                 className="input min-h-20" maxLength={4000} value={field?.rationale ?? ""} onChange={(event) => updateTrait(key, value, event.target.value)} />}
             </details>}
+            </>}
           </fieldset>;
         })}
       </div>
