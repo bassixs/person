@@ -66,6 +66,11 @@ def _draft(db: Session, persona: Persona) -> PersonaVersion:
     return v
 
 
+def validation_model(kind: str) -> str | None:
+    """Проверка паспорта использует основную модель, финал — только назначенную."""
+    return model_for("final") if kind == "final" else get_settings().llm_model
+
+
 def validation_rules_version(version: PersonaVersion) -> str:
     adapter = studio_checks(version)
     return str(adapter.VALIDATION_RULES_V2) if adapter else report_rules.VALIDATION_RULES_VERSION
@@ -110,7 +115,7 @@ def start(
     if kind not in ("check", "final"):
         raise ApiError(422, "invalid_kind", "Вид проверки: check или final")
     version = _draft(db, persona)
-    model = model_for(kind)
+    model = validation_model(kind)
     if kind == "final" and not model:
         raise ApiError(503, "llm_not_configured", "Для финальной проверки задайте LLM_MODEL_FINAL.")
     if not llm_configured():
@@ -265,6 +270,7 @@ def propose_fix(
     db: Session, p: Principal, persona: Persona, issue: ValidationIssue, request: Request | None
 ) -> ChangeProposal:
     """Исправление из отчёта → обычное предложение в очереди (решает редактор)."""
+    db.refresh(issue, with_for_update=True)
     if issue.proposal_id is not None:
         existing = db.get(ChangeProposal, issue.proposal_id)
         if existing is not None:
@@ -274,8 +280,14 @@ def propose_fix(
     run = db.get(ValidationRun, issue.run_id)
     version = _draft(db, persona)
     assert run is not None
-    if run.version_id != version.id:
-        raise ApiError(409, "run_outdated", "Проверка относится к другой версии")
+    db.refresh(version, with_for_update={"of": PersonaVersion})
+    if (
+        run.status != "done"
+        or run.version_id != version.id
+        or version.state != "draft"
+        or run.content_hash != version.content_hash
+    ):
+        raise ApiError(409, "run_outdated", "Паспорт изменился. Проверьте его заново.")
     passport = Passport.model_validate(version.passport)
     before = get_path(passport, issue.fix_field_path)
     pr = ChangeProposal(

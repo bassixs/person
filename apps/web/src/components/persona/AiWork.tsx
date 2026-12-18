@@ -57,7 +57,7 @@ function errText(e: unknown) {
 
 /* ---------------- Предложения ---------------- */
 
-function ProposalCard({
+export function ProposalCard({
   pr,
   sch,
   persona,
@@ -82,6 +82,10 @@ function ProposalCard({
   const [note, setNote] = useState("");
 
   const refresh = () => {
+    if (pr.origin === "validation") {
+      qc.invalidateQueries({ queryKey: ["validations", persona.id] });
+      qc.invalidateQueries({ queryKey: ["studio-final"] });
+    }
     qc.invalidateQueries({ queryKey: ["proposals", persona.id] });
     qc.invalidateQueries({ queryKey: ["persona", persona.id] });
     qc.invalidateQueries({ queryKey: ["persona-version", version.id] });
@@ -123,7 +127,7 @@ function ProposalCard({
           <div className="mt-0.5 font-semibold text-fg">{meta.label}</div>
         </div>
         <span className="chip border-line-strong text-xs text-fg-soft">
-          {pr.origin === "interview" ? "из интервью" : pr.origin === "deepen" ? "углубление" : pr.origin === "field" ? "подсказка поля" : pr.origin}
+          {pr.origin === "interview" ? "из интервью" : pr.origin === "deepen" ? "углубление" : pr.origin === "field" ? "подсказка поля" : pr.origin === "validation" ? "проверка" : pr.origin}
         </span>
         <span
           className={clsx(
@@ -152,7 +156,7 @@ function ProposalCard({
             </span>
           </div>
           <ValueView value={pr.proposed_value} />
-          {pr.edited_value !== null && (
+          {pr.status === "accepted" && pr.edited_value != null && (
             <div className="mt-3 border-t border-line pt-2 text-sm">
               <div className="label-mono mb-1">Принято с правкой редактора</div>
               <ValueView value={pr.edited_value} />
@@ -206,7 +210,7 @@ function ProposalCard({
             {pr.status === "pending" && !rejecting && (
               <>
                 <button className="btn-primary" disabled={busy || !!blockedReason} onClick={() => accept.mutate(editing)}>
-                  <Check className="h-4 w-4" /> {editing ? "Принять с правкой" : "Принять"}
+                  <Check className="h-4 w-4" /> {editing ? "Принять с правкой" : pr.origin === "validation" ? "Применить к черновику" : "Принять"}
                 </button>
                 <button className="btn-secondary" disabled={busy} onClick={() => setEditing((x) => !x)}>
                   <Pencil className="h-4 w-4" /> {editing ? "Без правки" : "Изменить"}

@@ -2,11 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import { ApiError, get, pendingOperationIntent, postOperationIntent } from "../../api/client";
-import type { ActivationCheck, LabOverview, LabRun, PassportSchema, ValidationRun, VersionDetail } from "../../api/types";
+import type { ActivationCheck, LabOverview, LabRun, PersonaDetail, PassportSchema, ValidationRun, VersionDetail } from "../../api/types";
 import { useAuth } from "../../lib/auth";
 import { studioPathLabel } from "../../lib/passport";
 import { EditorLoadState } from "../EditorLoadState";
 import { blocksOperationStart, operationBusy, operationError, OperationStatus, pollOperations } from "../OperationStatus";
+import { IssueCard } from "./Validation";
 import type { ProfileRun } from "./Profile";
 
 type Request = { version_id: string; expected_revision: number };
@@ -34,8 +35,9 @@ function reportFor<T extends Report>(reports: T[] | undefined, id: string | unde
     ?? reports?.find((report) => report.version_id === version.id);
 }
 
-export function StudioChecks({ personaId, version, schema, validations, dirty, allowStart, allowReplay, onFinding, onTests, actions }: {
+export function StudioChecks({ persona, onProposals, personaId, version, schema, validations, dirty, allowStart, allowReplay, onFinding, onTests, actions }: {
   personaId: string; version: VersionDetail; schema: PassportSchema; validations?: ValidationRun[];
+  persona: PersonaDetail; onProposals: () => void;
   actions: (check: ReactNode, ready: boolean) => ReactNode;
   dirty: boolean; allowStart: boolean; allowReplay: boolean; onFinding: (path: string) => void; onTests: () => void;
 }) {
@@ -110,10 +112,17 @@ export function StudioChecks({ personaId, version, schema, validations, dirty, a
   if (!dirty) {
     profile?.result?.conflicts?.forEach((issue) => add(issue.text, "warning", "Формирование", issue.paths));
     profile?.result?.questions?.forEach((issue) => add(issue.text, "info", "Формирование", issue.paths));
-    if (current(final) && final?.status === "done") final.issues.forEach((issue) => add(issue.explanation || issue.title, issue.severity, "Финальная проверка", issue.field_paths));
+
     if (current(lab) && lab?.status === "done") lab.results.filter((issue) => issue.verdict !== "pass")
       .forEach((issue) => add(issue.explanation || issue.suggestion || issue.prompt, issue.verdict === "critical" ? "critical" : "warning", "Лаборатория", [], true));
   }
+  const reportsByDate = [...(validations ?? [])];
+  if (final?.status === "done" && !reportsByDate.some(item => item.id === final.id && item.status === "done")) {
+    reportsByDate.push(final);
+    reportsByDate.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+  const integrity = !dirty && reportsByDate.find(run => current(run) && run.status === "done" && run.is_current);
+  const problems = integrity ? integrity.issues.filter(issue => issue.severity !== "info") : [];
   const decision = activation.data?.content_hash === version.content_hash ? activation.data : undefined;
   const reports = useRef<HTMLDetailsElement>(null);
   const check = (allowStart || (allowReplay && pending)) && <button className="btn-primary" disabled={disabled} onClick={() => {
@@ -126,6 +135,13 @@ export function StudioChecks({ personaId, version, schema, validations, dirty, a
       </button>;
   const ready = decision?.version_id === version.id && !activation.error && !dirty && !prevented && !pending && !start.isPending && !decision.blockers.length;
   return <>
+    {integrity && problems.length > 0 && <section className="panel space-y-3 p-4">
+      <h2 className="font-semibold">Что требует внимания · {problems.length}</h2>
+      <p className="text-xs text-muted">{integrity.kind === "final" ? "Финальная проверка" : "Проверка целостности"} · {integrity.model}</p>
+      <ul className="space-y-3">{problems.map(issue => <IssueCard key={issue.id} issue={issue} run={integrity}
+        persona={persona} sch={schema} version={version} canEdit={allowReplay && persona.status !== "suspended" && persona.status !== "archived"}
+        onOpenSection={onFinding} onOpenProposals={onProposals} />)}</ul>
+    </section>}
     <details ref={reports} className="panel space-y-4 p-4 sm:p-5">
       <summary id="studio-checks" className="disclosure cursor-pointer font-semibold">
         Проверки паспорта · {dirty ? "есть правки" : ready ? "пройдены" : findings.size ? "замечаний: " + findings.size : "отчёты и условия"}
@@ -151,7 +167,7 @@ export function StudioChecks({ personaId, version, schema, validations, dirty, a
           : <p className="text-success">Сервер не обнаружил блокирующих условий.</p>)}
     </div>}
     <div className="space-y-2">
-      <h3 className="font-semibold">Сводка замечаний</h3>
+      <h3 className="font-semibold">Формирование и лаборатория</h3>
       {findings.size ? <ul className="space-y-2">
         {[...findings.values()].sort((a, b) => priority[b.severity] - priority[a.severity]).map((item) => <li key={item.text} className="rounded-ui border border-line p-3 text-sm">
           <p className={item.severity === "critical" ? "font-semibold text-danger" : item.severity === "warning" ? "font-semibold text-warning" : "text-muted"}>{severityLabel[item.severity]} · {[...item.sources].join(", ")}</p>
@@ -159,7 +175,7 @@ export function StudioChecks({ personaId, version, schema, validations, dirty, a
           {[...item.paths].map((path) => <button className="btn-ghost btn-sm whitespace-normal" key={path} onClick={() => onFinding(path)}>{studioPathLabel(schema, path)}</button>)}
           {item.lab && <button className="btn-ghost btn-sm" onClick={onTests}>К отчётам лаборатории</button>}
         </li>)}
-      </ul> : <p className="text-sm text-muted">{dirty ? "Сводка обновится для сохранённой ревизии." : "Для текущего содержимого нет замечаний в полученных отчётах."}</p>}
+      </ul> : <p className="text-sm text-muted">{dirty ? "Сводка обновится для сохранённой ревизии." : "Дополнительных замечаний в полученных отчётах нет."}</p>}
     </div>
     </details>
     {actions(check, ready && !!decision?.can_activate_by_role)}

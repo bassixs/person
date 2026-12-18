@@ -207,6 +207,87 @@ def test_activation_barrier_follows_final_run_and_content_hash(client_for, ai):
     }
 
 
+def test_integrity_uses_main_and_rejects_outdated_fixes(client_for, ai, monkeypatch):
+    api = client_for("ed@example.org", ["editor"])
+    from unittest.mock import patch
+
+    from app.services import validation
+
+    root = "/api/v1/personas/" + _persona(api)["id"]
+    ai(CRITICAL)
+    monkeypatch.setattr(get_settings(), "llm_model", "claude-sonnet-5.5")
+    monkeypatch.setattr(get_settings(), "llm_model_check", "gpt-6-luna-pro")
+    with patch.object(validation, "run_skill", wraps=validation.run_skill) as invoke:
+        run = api.post(root + "/validations", json={"kind": "check"}).json()
+    assert invoke.call_args.args[0].model == "claude-sonnet-5.5"
+    assert model_for("check") == "gpt-6-luna-pro"
+    path = root + "/validations/" + run["id"]
+    report = api.get(path).json()
+    issue = next(i for i in report["issues"] if i["severity"] == "critical")
+    version = api.get(root + "/versions/" + report["version_id"]).json()
+    version["passport"]["sections"]["legend"]["narrative"] = "Изменено вручную"
+    saved = api.put(
+        root + "/versions/" + version["id"],
+        json={"expected_revision": version["revision"], "passport": version["passport"]},
+    )
+    assert saved.status_code == 200
+    rejected = api.post(path + "/issues/" + issue["id"] + "/propose")
+    assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "run_outdated"
+
+
+@pytest.mark.usefixtures("runtime")
+def test_integrity_transport_requests_main_once(client_for, monkeypatch):
+    api = client_for("ed@example.org", ["editor"])
+    root = "/api/v1/personas/" + _persona(api)["id"] + "/validations"
+    monkeypatch.delenv("E040_LEGACY_TEST_INLINE", raising=False)
+    monkeypatch.setattr(get_settings(), "llm_model", "claude-sonnet-5.5")
+    sent = []
+
+    def receive(request):
+        assert request.url.host == "synthetic.invalid"
+        sent.append(json.loads(request.content)["model"])
+        return httpx.Response(
+            200,
+            json={
+                "model": sent[-1],
+                "choices": [{"message": {"content": '{"issues":[]}'}}],
+                "usage": {"cost_rub": 1},
+            },
+        )
+
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **_: httpx.MockTransport(receive))
+    run = api.post(root, json={"kind": "check"}).json()
+    assert run["model"] == "claude-sonnet-5.5"
+    for _ in range(2):
+        jobs.execute_job(UUID(run["operation"]["id"]))
+    assert api.get(root + "/" + run["id"]).json()["status"] == "done"
+    assert sent == ["claude-sonnet-5.5"] and model_for("check") == "reviewer"
+
+
+def test_integrity_proposal_obsolete_after_other_field_change(client_for, ai):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    root = f"/api/v1/personas/{pid}"
+    ai(CRITICAL)
+    report = _run(api, pid, "check")
+    issue = next(i for i in report["issues"] if i["severity"] == "critical")
+    created = api.post(f"{root}/validations/{report['id']}/issues/{issue['id']}/propose")
+    assert created.status_code == 201
+    version = _draft(api, pid)
+    version["passport"]["sections"]["legend"]["narrative"] = "Изменено вручную"
+    saved = api.put(
+        root + "/versions/" + version["id"],
+        json={"expected_revision": version["revision"], "passport": version["passport"]},
+    )
+    assert saved.status_code == 200
+    rejected = api.post(
+        f"{root}/proposals/{created.json()['id']}/accept",
+        json={"expected_revision": saved.json()["revision"]},
+    )
+    assert rejected.status_code == 409
+    assert _draft(api, pid)["passport"] == saved.json()["passport"]
+
+
 def test_failed_model_marks_run_failed(client_for, ai):
     api = client_for("ed@example.org", ["editor"])
     p = _persona(api)
@@ -408,8 +489,15 @@ def test_required_model_at_provider_boundary(
         assert "validation_missing" not in _blockers(api, pid)
     with get_engine().connect() as conn:
         trace = conn.execute(text("SELECT status, model FROM ai_runs")).one_or_none()
-        if expected_error == "payment_outcome_unknown":
+        if outcome == "timeout":
             assert trace is None
+        elif expected_error == "payment_outcome_unknown":
+            assert trace == ("error", None)
+            error, cost = conn.execute(text("SELECT error, cost_rub FROM ai_runs")).one()
+            status = 200 if outcome == "bad-json" else outcome
+            assert error.startswith(f"provider_response_unclear http_status={status} ")
+            assert "synthetic provider rejection" not in error
+            assert cost is None
         else:
             assert trace == ("error" if expected_error else "ok", reported)
         assert conn.execute(text("SELECT count(*) FROM queue_paid_attempts")).scalar_one() == 1

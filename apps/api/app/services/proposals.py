@@ -3,7 +3,7 @@
 - Предложение касается одного поля или нарратива черновика и хранит «было» на момент создания.
 - Устаревание (E-024): pending-предложение становится stale, когда целевое поле черновика изменилось
   после его создания (правка вручную или принятие другого предложения) либо черновик перестал быть
-  черновиком. Изменения других полей предложение не портят.
+  черновиком. Для исправлений проверки важен хэш всего паспорта.
 - Принятие — только на сервере, с optimistic lock по revision, пересчётом content_hash и аудитом.
   Исходное предложение неизменно (триггер БД); правка редактора хранится в edited_*.
 """
@@ -23,7 +23,7 @@ from app.ai.interviewer import LOCKED_PATHS, PROPOSABLE_PATHS, ProposalOut
 from app.deps import Principal
 from app.errors import ApiError
 from app.models import ChangeProposal, Persona, PersonaVersion
-from app.passport import FIELD_TYPES, Passport, PassportField, content_hash
+from app.passport import ALL_FIELD_PATHS, FIELD_TYPES, Passport, PassportField, content_hash
 
 
 def get_path(passport: Passport, path: str) -> Any:
@@ -97,7 +97,11 @@ def refresh_stale(db: Session, version: PersonaVersion) -> int:
         return n
     passport = Passport.model_validate(version.passport)
     for pr in pending:
-        if not _same(get_path(passport, pr.field_path), pr.before_value):
+        if pr.origin == "validation" and pr.base_content_hash != version.content_hash:
+            pr.status = "stale"
+            pr.stale_reason = "Паспорт изменился после проверки. Проверьте его заново."
+            n += 1
+        elif not _same(get_path(passport, pr.field_path), pr.before_value):
             pr.status = "stale"
             pr.stale_reason = "Поле изменилось после создания предложения"
             n += 1
@@ -195,8 +199,7 @@ def accept(
             certainty=final_certainty,  # type: ignore[arg-type]
             editor_approved=True,
             dependencies=sorted(
-                set(prev.dependencies)
-                | {x for x in pr.related_paths if not x.endswith(".narrative")}
+                set(prev.dependencies) | {x for x in pr.related_paths if x in ALL_FIELD_PATHS}
             ),
         )
     passport = Passport.model_validate(passport.model_dump(mode="json"))

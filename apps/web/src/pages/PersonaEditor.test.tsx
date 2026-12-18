@@ -295,3 +295,34 @@ it("показывает карточку без панели вкладок и 
   expect(JSON.parse(String(options?.body))).toEqual({ section: fixtures.schema.sections[1].key });
   expect(new Headers(options?.headers).get("Idempotency-Key")).toMatch(/^[a-f0-9-]{36}$/);
 });
+
+it("объясняет расхождение, показывает замену и применяет только после подтверждения", async () => {
+  const fix = { id: "p1", created_at: "2026-12-18T07:00:00Z", origin: "validation", version_id: version.id, field_path: "legend.occupation",
+    edited_value: null, before_value: "Водитель", proposed_value: "Механик", proposed_certainty: "hypothesis", status: "pending",
+    base_content_hash: version.content_hash, related_paths: [], rationale: "Расходятся сведения", generator: {} };
+  const problem = { id: "issue", severity: "critical" as const, kind: "contradiction" as const, title: "Профессия",
+    explanation: "В легенде указан механик", field_paths: ["legend.occupation", "traits.humor"],
+    suggestion: "Уточнить профессию", fix_field_path: fix.field_path, fix_value: fix.proposed_value, proposal_id: null };
+  setup([run("done", "done", { issues: [problem], critical_count: 1 })], true, "/personas/persona-1");
+  const original = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((url, opts) => {
+    if (url === path + "/lab") return Promise.resolve(json({ runs: [] }));
+    if (url === path + "/proposals?status=all") return Promise.resolve(json([fix]));
+    if (url === path + "/validations/run-1/issues/issue/propose") return Promise.resolve(json(fix, 201));
+    if (url === path + "/proposals/p1/accept") return Promise.resolve(json({}));
+    return original(url, opts);
+  });
+  expect(await screen.findByText(problem.explanation)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Юмор" })).toBeVisible();
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Показать исправление" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  const apply = await dialog.findByRole("button", { name: "Применить к черновику" });
+  expect(dialog.getByText("Водитель")).toBeVisible();
+  expect(dialog.getByText("Механик")).toBeVisible();
+  expect(writes()).toHaveLength(1);
+  fireEvent.click(apply);
+  await waitFor(() => expect(writes()).toHaveLength(2));
+  expect(writes()[1][0]).toBe(path + "/proposals/p1/accept");
+  expect(JSON.parse(String(writes()[1][1]?.body))).toEqual({ expected_revision: 1 });
+});

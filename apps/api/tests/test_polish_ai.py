@@ -335,7 +335,7 @@ class Port:
 )
 def test_paid_port_counts_physical_posts(monkeypatch, mode, code, calls):
     port = Port(mode)
-    monkeypatch.setattr(paid_steps, "_trace", lambda *args: None)
+    monkeypatch.setattr(paid_steps, "_trace", lambda *args, trace_error=None: None)
     sent = []
 
     def send(request):

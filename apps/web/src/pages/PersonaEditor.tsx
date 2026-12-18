@@ -343,7 +343,9 @@ function PersonaEditor({ id }: { id: string }) {
   const blocker = useUnsavedChanges(dirty);
 
   const stats = useMemo(() => (local && schema.data ? sectionStats(local, schema.data) : null), [local, schema.data]);
-  const secIssues = useMemo(() => issuesBySection(latest(validations.data)), [validations.data]);
+  const secIssues = useMemo(() => issuesBySection(dirty ? undefined : latest(validations.data?.filter(run =>
+    run.version_id === v?.id && run.content_hash === v?.content_hash && run.status === "done"
+  ))), [dirty, validations.data, v?.id, v?.content_hash]);
   const check = v && latest(validations.data?.filter((run) =>
     run.version_id === v.id && run.content_hash === v.content_hash
   ), "check");
@@ -448,20 +450,20 @@ function PersonaEditor({ id }: { id: string }) {
             <span className="min-w-0 flex-1 leading-snug">{s.title}</span>
             {(secIssues[s.key] ?? 0) > 0 && (
               <span className="rounded-full bg-warning/15 px-1.5 text-[10px] font-bold text-warning" title="Замечания актуальной проверки целостности">
-                {`!${secIssues[s.key]}`}
+                {`Замечаний: ${secIssues[s.key]}`}
               </span>
             )}
             {st && (
               <span className={clsx("font-mono text-[11px]", st.filled === st.total ? "text-success" : "text-muted")} title={`Заполнено ${st.filled} из ${st.total}; гипотез: ${st.hypotheses}`}>
                 {st.filled}/{st.total}
-                {st.hypotheses > 0 && <span className="text-warning"> ·{st.hypotheses}г</span>}
+                {st.hypotheses > 0 && <span className="text-warning"> · Гипотез: {st.hypotheses}</span>}
               </span>
             )}
           </button>
         );
       })}
       <p className="px-2 pt-3 text-[11px] leading-relaxed text-muted">
-        «!N» — замечания актуальной проверки целостности в разделе. После правок проверку нужно повторить.
+        Дробь показывает заполненность. Гипотеза сама по себе не означает противоречия.
       </p>
     </nav>
   );
@@ -701,7 +703,7 @@ function PersonaEditor({ id }: { id: string }) {
               <button className="btn-secondary w-full justify-between" onClick={() => setTab("passport")}>
                 Расширенный паспорт <span className="text-sm text-muted">Разделов · {sch.sections.length}</span>
               </button>
-              {readAll ? <StudioChecks key={v.id} personaId={id} version={v} schema={sch}
+              {readAll ? <StudioChecks key={v.id} persona={p} onProposals={() => setTab("proposals")} personaId={id} version={v} schema={sch}
                 validations={validations.error ? undefined : validations.data} dirty={dirty}
                 allowStart={!readOnly && p.ai_configured && !save.isPending}
                 allowReplay={p.capabilities.can_edit && !fieldApplying && !save.isPending}
@@ -805,10 +807,11 @@ function PersonaEditor({ id }: { id: string }) {
                 onOpenProposals={() => setTab("proposals")}
               >
                 <ValidationCard
+                  version={v}
                   persona={p}
                   sch={sch}
-                  canRun={p.capabilities.can_edit && v?.state === "draft"}
-                  onOpenSection={(k) => setSection(k)}
+                  canRun={!readOnly && !dirty && !save.isPending}
+                  onOpenSection={openFinding}
                   onOpenProposals={() => setTab("proposals")}
                 />
               </AiPanel>
@@ -908,11 +911,12 @@ function PersonaEditor({ id }: { id: string }) {
                 }}
               >
                 <ValidationCard
+                  version={v}
                   persona={p}
                   sch={sch}
-                  canRun={p.capabilities.can_edit && v?.state === "draft"}
+                  canRun={!readOnly && !dirty && !save.isPending}
                   onOpenSection={(k) => {
-                    setSection(k);
+                    openFinding(k);
                     setDrawer(null);
                   }}
                   onOpenProposals={() => {

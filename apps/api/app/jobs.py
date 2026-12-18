@@ -249,11 +249,11 @@ def persona_inputs(kind: str, version: PersonaVersion, variant: str = "") -> dic
         "provider": report_rules.provider_id(),
     }
     if kind == "validation":
-        from app.services.validation import validation_rules_version
+        from app.services.validation import validation_model, validation_rules_version
 
         data.update(
             kind=variant,
-            model=model_for(variant),
+            model=validation_model(variant),
             skill_version=validator.VERSION,
             rules_version=validation_rules_version(version),
         )
