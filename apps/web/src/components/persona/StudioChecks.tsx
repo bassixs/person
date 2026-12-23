@@ -36,8 +36,9 @@ function reportFor<T extends Report>(reports: T[] | undefined, id: string | unde
     ?? reports?.find((report) => report.version_id === version.id);
 }
 
-export function StudioChecks({ persona, onProposals, personaId, version, schema, validations, dirty, allowStart, allowReplay, onHypotheses, onFinding, onTests, actions }: {
+export function StudioChecks({ persona, onProposals, personaId, version, schema, validations, dirty, allowStart, allowReplay, onRefine, onHypotheses, onFinding, onTests, actions }: {
   personaId: string; version: VersionDetail; schema: PassportSchema; validations?: ValidationRun[];
+  onRefine?: (id: string) => void;
   persona: PersonaDetail; onProposals: () => void;
   actions: (check: ReactNode, ready: boolean) => ReactNode;
   dirty: boolean; allowStart: boolean; allowReplay: boolean; onHypotheses: (paths: string[]) => void; onFinding: (path: string) => void; onTests: () => void;
@@ -142,6 +143,9 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
         {allowReplay && persona.status !== "suspended" && persona.status !== "archived" && persona.draft_version?.id === version.id &&
           <ReportFixes key={integrity.id} run={integrity} version={version} schema={schema} personaId={personaId}/>}
       </div>
+      {allowStart && onRefine && <button className="btn-primary w-full" onClick={() => onRefine(integrity.id)}>
+        Доработать персонажа с ИИ
+      </button>}
       <p className="text-xs text-muted">{integrity.kind === "final" ? "Финальная проверка" : "Проверка целостности"} · {integrity.model}</p>
       <ul className="space-y-3">{problems.map(issue => <IssueCard key={issue.id} issue={issue} run={integrity}
         persona={persona} sch={schema} version={version} canEdit={allowReplay && persona.status !== "suspended" && persona.status !== "archived"}

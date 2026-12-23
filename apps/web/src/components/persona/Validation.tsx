@@ -242,6 +242,7 @@ export function ValidationCard({
   persona,
   sch,
   canRun,
+  onRefine,
   dirty,
   version,
   onHypotheses,
@@ -251,6 +252,7 @@ export function ValidationCard({
   persona: PersonaDetail;
   sch: PassportSchema;
   canRun: boolean;
+  onRefine?: (id: string) => void;
   dirty: boolean;
   version?: VersionDetail;
   onHypotheses: (paths: string[]) => void;
@@ -303,6 +305,10 @@ export function ValidationCard({
           {problems.length > 0 && !problems.some(i => i.severity === "critical") && <p className="text-sm text-fg-soft">
             Критических противоречий нет. Предупреждений — {problems.length}. Они сами по себе не мешают активации.
           </p>}
+          {problems.length > 0 && canRun && onRefine && persona.ai_configured && !runs.error &&
+            <button className="btn-primary w-full whitespace-normal" onClick={() => onRefine(run.id)}>
+              <Sparkles size={16}/> Доработать персонажа с ИИ
+            </button>}
           {run.summary && <details><summary className="disclosure cursor-pointer text-sm">Вывод ИИ</summary><p className="mt-2 text-[13px] text-fg-soft">{run.summary}</p></details>}
           {problems.length === 0 ? (
             <p className="flex items-center gap-2 text-sm text-success">

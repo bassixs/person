@@ -442,6 +442,11 @@ def execute(run_id: UUID) -> None:
                 mode=profile_input.mode,
                 protected_paths=profile_input.protected_paths,
                 editor_context=profile_input.editor_context,
+                **(
+                    {"refinement": profile_input.refinement}
+                    if profile_input.mode == "refine"
+                    else {}
+                ),
             )
     else:
         result = registry.run_snapshot(snapshot, material_input, run_id=run_id)

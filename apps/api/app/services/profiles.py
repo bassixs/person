@@ -28,6 +28,8 @@ from app.models import (
     PersonaSourceMaterial,
     PersonaVersion,
     SkillRun,
+    ValidationIssue,
+    ValidationRun,
 )
 from app.passport import (
     ALL_FIELD_PATHS,
@@ -45,7 +47,7 @@ from app.rbac import Perm
 from app.schemas import ProfileProvenance
 from app.services import personas
 
-Mode = Literal["complete", "rebuild"]
+Mode = Literal["complete", "rebuild", "refine"]
 EXTRA_PATHS = {"portrait", *(f"traits.{key}" for key in TRAIT_KEYS)}
 
 
@@ -79,6 +81,7 @@ class ProfileInput(BaseModel):
     editor_context: dict[str, str | list[str] | int]
     rules_version: str = Field(min_length=1)
     mode: Mode | None = None
+    refinement: dict[str, object] | None = None
 
 
 class Review(BaseModel):
@@ -135,7 +138,7 @@ def _fingerprint(snapshot: registry.RunSnapshot, data: ProfileInput) -> str:
     return jobs.digest(
         [
             snapshot.model_dump(mode="json"),
-            data.model_dump(mode="json", exclude={"mode"} if data.mode is None else None),
+            data.model_dump(mode="json", exclude_none=True),
             provider_id(),
         ]
     )
@@ -323,6 +326,51 @@ def _target(
     return version
 
 
+def _refinement(
+    db: Session, version: PersonaVersion, passport: Passport, report_id: UUID
+) -> dict[str, object]:
+    report = db.get(ValidationRun, report_id)
+    if (
+        report is None
+        or report.persona_id != version.persona_id
+        or report.version_id != version.id
+        or report.status != "done"
+        or report.content_hash != version.content_hash
+    ):
+        raise ApiError(409, "run_outdated", "Нужна актуальная проверка этого черновика.")
+    issues = db.scalars(
+        select(ValidationIssue)
+        .where(ValidationIssue.run_id == report.id, ValidationIssue.severity != "info")
+        .order_by(ValidationIssue.position)
+    ).all()
+    if not issues:
+        raise ApiError(409, "no_findings", "В проверке нет замечаний для доработки.")
+    values: dict[str, object] = {}
+    for path in sorted(
+        profile.section_paths(tuple(FIELD_TYPES)) | EXTRA_PATHS | {"legend.full_name"}
+    ):
+        item = _path_value(passport, path)
+        if isinstance(item, str):
+            if item:
+                values[path] = item
+        elif item.value is not None:
+            values[path] = item.model_dump(mode="json", exclude={"dependencies"})
+    return {
+        "report_id": str(report_id),
+        "current_passport": values,
+        "issues": [
+            dict(
+                severity=i.severity,
+                title=i.title,
+                explanation=i.explanation,
+                suggestion=i.suggestion,
+                paths=i.field_paths,
+            )
+            for i in issues
+        ],
+    }
+
+
 def start(
     db: Session,
     p: Principal,
@@ -333,11 +381,18 @@ def start(
     sections: list[str] | None,
     skill_draft_revision: int | None,
     mode: Mode | None = None,
+    validation_id: UUID | None = None,
 ) -> SkillRun:
     from app.services import skills
 
     p.require(Perm.PERSONA_EDIT)
     persona = visible_persona(db, p, persona_id)
+    if (mode == "refine") != (validation_id is not None) or (
+        mode == "refine" and skill_draft_revision is not None
+    ):
+        raise ApiError(
+            422, "invalid_refinement", "Для доработки нужны отчёт и опубликованный навык."
+        )
     if mode is not None and sections is not None and set(sections) != set(FIELD_TYPES):
         raise ApiError(422, "profile_sections_invalid", "Для режима v2 нужны все разделы")
     chosen = set(FIELD_TYPES if sections is None else sections)
@@ -357,6 +412,7 @@ def start(
             "sections": selected,
             "skill_draft_revision": skill_draft_revision,
             **({"mode": mode} if mode else {}),
+            **({"validation_id": str(validation_id)} if validation_id else {}),
         },
         required=True,
     )
@@ -397,7 +453,7 @@ def start(
             passport,
             profile.section_paths(tuple(FIELD_TYPES)) | (EXTRA_PATHS if mode else set()),
         )
-        if mode != "rebuild"
+        if mode not in ("rebuild", "refine")
         else set()
     )
     data = ProfileInput(
@@ -409,7 +465,10 @@ def start(
         sections=selected,
         baseline={path: _path_digest(passport, path) for path in sorted(paths)},
         protected_paths=tuple(sorted(paths & protected)),
-        editor_context=_editor_context(passport, protected) if mode != "rebuild" else {},
+        editor_context=_editor_context(passport, protected)
+        if mode not in ("rebuild", "refine")
+        else {},
+        refinement=_refinement(db, version, passport, validation_id) if validation_id else None,
         rules_version=rules_version_for(mode),
         mode=mode,
     )
@@ -423,9 +482,7 @@ def start(
                 title=persona.display_name,
                 material_ids=[],
                 snapshot=snapshot.model_dump(mode="json"),
-                profile_input=data.model_dump(
-                    mode="json", exclude={"mode"} if mode is None else None
-                ),
+                profile_input=data.model_dump(mode="json", exclude_none=True),
                 input_digest=fingerprint,
                 started_by_id=p.user.id,
             )
@@ -492,6 +549,10 @@ def checked_input(db: Session, run: SkillRun) -> tuple[registry.RunSnapshot, Pro
         or legend.persona_id != persona.id
         or legend.kind != "original_legend"
         or profile.source_hash(legend.content) != data.source_hash
+        or (
+            data.mode == "refine"
+            and (not data.refinement or version.revision != data.base_revision)
+        )
         or data.rules_version != rules_version_for(data.mode)
         or not llm_configured()
         or snapshot.model != model_for(profile.ROLE)
@@ -533,6 +594,11 @@ def apply(
     if run.status != "done" or not run.result or snapshot.draft_revision is not None:
         raise ApiError(409, "profile_not_applicable", "Дождитесь результата опубликованного навыка")
     version = _target(db, persona, data.version_id, expected_revision)
+    refine = data.mode == "refine"
+    if refine and (version.revision != data.base_revision or not selected_paths):
+        raise ApiError(
+            409, "refine_selection_required", "Выберите изменения для исходной ревизии черновика."
+        )
     if data.mode is not None and sections is not None:
         raise ApiError(422, "profile_paths_invalid", "Для режима v2 передайте paths")
     if data.mode is None and selected_paths is not None:
@@ -593,7 +659,7 @@ def apply(
         raise ApiError(422, "profile_paths_invalid", "Выберите уникальные пути из результата")
     protected = (
         _protected(db, version, previous, paths) | set(data.protected_paths)
-        if not rebuild
+        if not (rebuild or refine)
         else set()
     )
     applied, skipped = [], {}
@@ -623,6 +689,13 @@ def apply(
                     skipped[path] = "unknown"
                     continue
                 existing = passport.sections[section].fields[field]
+                if (
+                    refine
+                    and existing.source_kind == "original_legend"
+                    and existing.value is not None
+                ):
+                    skipped[path] = "source"
+                    continue
                 if (
                     existing.source_kind == "original_legend"
                     and existing.value is not None
@@ -759,7 +832,9 @@ def apply(
                     passport.portrait = portrait
                     applied.append("portrait")
         passport = Passport.model_validate(passport.model_dump(mode="json"))
-        if rebuild:
+        if refine and not applied:
+            raise ApiError(409, "no_profile_changes", "В выбранных полях нет применимых изменений.")
+        if rebuild or refine:
             version = personas.replace_profile_draft(db, p, persona, version, passport, request)
     write_paths = sorted(
         set(applied)

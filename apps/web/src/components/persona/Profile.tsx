@@ -20,7 +20,7 @@ export type ProfileRun = {
   confirmed_cost_rub?: string; cost_uncertain?: boolean;
   review: Review | null; result: StudioResult | null;
 };
-export type StartBody = { version_id: string; expected_revision: number; sections?: string[]; mode?: ProfileMode };
+export type StartBody = { version_id: string; expected_revision: number; sections?: string[]; mode?: ProfileMode; validation_id?: string };
 const skipReason: Record<string, string> = { manual: "сохранена ручная правка", changed: "значение изменилось после запуска", source: "сохранено исходное сведение", unknown: "данных нет", unverified_source: "источник не подтвердил предложение" };
 const valueText = (value: string | string[] | null | undefined) => Array.isArray(value) ? value.join(", ") : value || "Не заполнено";
 function explain(error: unknown) {
@@ -37,6 +37,8 @@ function explain(error: unknown) {
 
 interface StudioActions {
   initialRun?: string;
+  refineId?: string;
+  onRefineStarted?: (id: string) => void;
   initialFailure?: boolean;
   onApplied: (versionId: string) => void;
   onFinding: (path: string) => void;
@@ -79,7 +81,7 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, stu
     mutationFn: (body: StartBody) => postOperationIntent<ProfileRun>(me?.id ?? "", path, { body }),
     retry: false,
     onSettled: () => { startLock.current = false; },
-    onSuccess: (data) => { setSelectedId(data.id); setPaths(null); setSections([]); setNotice("Подготовка поставлена в очередь. Можно продолжать работу."); qc.setQueryData(["profile-run", persona.id, data.id], data); void history.refetch(); },
+    onSuccess: (data) => { if (data.mode === "refine") studio?.onRefineStarted?.(data.id); setSelectedId(data.id); setPaths(null); setSections([]); setNotice(data.mode === "refine" ? "" : "Подготовка поставлена в очередь. Можно продолжать работу."); qc.setQueryData(["profile-run", persona.id, data.id], data); void history.refetch(); },
     onError: (error) => { if (error instanceof ApiError && error.code === "revision_conflict") void refreshVersion().catch(() => undefined); },
   });
   const apply = useMutation({
@@ -144,9 +146,10 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, stu
     && (!blocked || matchingIntent) && (!pending || matchingIntent) && !intent?.paymentUncertain
     && (!studio || persona.ai_configured || matchingIntent);
   const legend = persona.source_materials.some((s) => s.kind === "original_legend");
-  const applicable = !!canEdit && !dirty && !busy && !apply.isPending && !detail.error && !reviewUncertain
+  const staleRefine = run?.mode === "refine" && run.base_revision !== version?.revision;
+  const applicable = !staleRefine && !!canEdit && !dirty && !busy && !apply.isPending && !detail.error && !reviewUncertain
     && !!run?.result && run.status === "done" && !run.review && run.skill_draft_revision == null && run.version_id === version?.id;
-  const canApply = applicable && (run?.mode
+  const canApply = applicable && (run?.mode !== "refine" || !!paths?.length) && (run?.mode
     ? !!version && !!run.result && (paths?.length ?? Number(hasStudioSelection(run.result, version, run.mode, run.protected_paths, schema))) > 0
     : sections.length > 0);
   const doApply = () => {
@@ -161,8 +164,23 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, stu
     start.mutate(body);
   };
   const startBody = (selected?: string[]): StartBody => pending ?? { version_id: version!.id, expected_revision: version!.revision, ...(selected ? { sections: selected } : {}) };
+  const [showModes, setShowModes] = useState(false);
+  if (studio?.refineId && !pending) return <section className="panel space-y-4 p-5">
+    <h2 className="text-lg font-semibold">Доработать персонажа с ИИ</h2>
+    <p>ИИ сверит замечания с легендой и текущим паспортом. Предложит изменения биографии, характера и связанных полей.</p>
+    <p className="text-sm text-muted">Один платный запуск. Вы увидите, что изменится, и выберете правки. До принятия паспорт останется прежним.</p>
+    {blocked && <p role="alert">Предыдущая операция ещё выполняется или требует решения. Проверьте историю формирования.</p>}
+    {history.error && <button className="btn-secondary" onClick={() => void history.refetch()}>Обновить историю</button>}
+    {!legend && <p role="alert">Для доработки нужна исходная легенда.</p>}
+    {start.error && <p role="alert">{explain(start.error)}</p>}
+    <button className="btn-primary" disabled={!canStart || !legend} onClick={() => doStart({
+      ...startBody(), mode: "refine", validation_id: studio.refineId,
+    })}>{start.isPending ? "Ставим в очередь…" : "Подготовить изменения · платно"}</button>
+  </section>;
   return <div className="space-y-4">
-    {studio ? <section className="panel space-y-3 p-4 sm:p-6">
+    {studio && run?.mode === "refine" && !pending && !showModes ?
+      <button className="btn-ghost btn-sm" onClick={() => setShowModes(true)}>Другие способы формирования</button>
+      : studio ? <section className="panel space-y-3 p-4 sm:p-6">
       <h2 className="text-lg font-semibold">Сформировать профиль</h2>
       <p className="text-sm text-muted">Один запуск готовит цельное описание, характеристики и все девять разделов. Применение только после вашего просмотра. Запуск может быть платным.</p>
       {studio.initialFailure && !history.data?.length && <p className="text-sm text-warning">Карточка создана. Не удалось подтвердить запуск формирования. Его можно повторить здесь.</p>}
@@ -191,7 +209,7 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, stu
     </section> : <ProfileStartForm schema={schema} legend={legend} dirty={dirty} blocked={!!blocked} canEdit={!!canEdit}
       canStart={canStart} pending={!!pending} onStart={(selected) => doStart(startBody(selected))} error={start.error} />}
     <section className="panel space-y-3 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Предложения и история</h2><button className="btn-secondary btn-sm" disabled={busy} onClick={() => void refresh()}>Обновить данные</button></div>
+      <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">{run?.mode === "refine" ? "Изменения по замечаниям" : "Предложения и история"}</h2><button className="btn-secondary btn-sm" disabled={busy} onClick={() => void refresh()}>Обновить данные</button></div>
       <EditorLoadState resource="историю подготовки" query={history} empty={history.data && !history.data.length ? "Подготовка ещё не запускалась" : undefined} />
       {history.data && history.data.length > 0 && <label className="block text-sm">Результат<select className="input mt-1" value={id ?? ""} onChange={(e) => { setSelectedId(e.target.value); setPaths(null); setSections([]); setNotice(""); }} disabled={busy}>{history.data.map((r) => <option key={r.id} value={r.id}>{fmtDateTime(r.created_at)} · {r.review ? "решение сохранено" : r.operation ? ({ held: "приостановлено", queued: "в очереди", running: "выполняется", retry: "ожидание повтора", unknown: "исход неизвестен", done: "готово", failed: "ошибка" }[r.operation.state]) : r.status === "done" ? "готово" : r.status === "failed" ? "ошибка" : "выполняется"}</option>)}</select></label>}
       {id && <EditorLoadState resource="результат подготовки" query={detail} />}
@@ -202,14 +220,16 @@ export function ProfileTab({ persona, schema, version, dirty, busy, setBusy, stu
       {run && !run.operation && run.status === "failed" && <p className="text-sm text-danger">Подготовить профиль не удалось. Попробуйте ещё раз.</p>}
       {run && !run.operation && ["queued", "running"].includes(run.status) && <p className="text-sm text-muted">Подготовка выполняется. Можно продолжать работу.</p>}
       {run?.result && !detail.error && run.mode && <>
-        <p className="text-sm text-muted">{run.mode === "rebuild" ? "Предпросмотр пересборки" : "Предпросмотр дополнения"} · исходная ревизия {run.base_revision}{version && run.version_id === version.id && " · текущая ревизия " + version.revision}</p>
+        <p className="text-sm text-muted">{run.mode === "refine" ? "Доработка по замечаниям" : run.mode === "rebuild" ? "Предпросмотр пересборки" : "Предпросмотр дополнения"} · исходная ревизия {run.base_revision}{version && run.version_id === version.id && " · текущая ревизия " + version.revision}</p>
         {run.review && <ReviewSummary review={run.review} schema={schema} />}
+        {run.mode === "refine" && run.review && studio && <button className="btn-primary" onClick={() => studio.onFinding("portrait")}>К паспорту</button>}
         {!run.review && run.version_id !== version?.id && <p className="text-sm text-warning">Выберите в шапке версию, для которой создано предложение.</p>}
+        {staleRefine && !run.review && <p role="alert">Черновик изменился. Эти предложения больше нельзя применить.</p>}
         <StudioPreview result={run.result} version={run.version_id === version?.id ? version : undefined}
           mode={run.mode} protectedPaths={run.protected_paths} schema={schema} selection={paths}
           select={setPaths} editable={applicable} onFinding={studio?.onFinding} />
         {canEdit && !run.review && <button className="btn-primary" disabled={!canApply} onClick={() => run.mode === "rebuild" ? setConfirmRebuild(true) : doApply()}>
-          {run.mode === "rebuild" ? "Применить как новый черновик" : "Применить выбранное"}
+          {run.mode === "refine" ? "Принять выбранное в новый черновик" : run.mode === "rebuild" ? "Применить как новый черновик" : "Применить выбранное"}
         </button>}
         {!!apply.error && !run.review && <p role="alert" className="text-sm text-danger">{explain(apply.error)}</p>}
       </>}

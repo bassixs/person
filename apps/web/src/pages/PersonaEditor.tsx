@@ -205,8 +205,15 @@ function PersonaEditor({ id }: { id: string }) {
   const [pickedRun, setPickedRun] = useState<string>();
   const initialRun = pickedRun ?? params.get("profileRun") ?? undefined;
   const initialFailure = params.get("prepare") === "failed";
-  const [tab, setTab] = useState<Tab>(() => params.get("view") === "passport" || IS_DEMO
+  const [refineId, setRefineId] = useState<string>();
+  const [tab, switchTab] = useState<Tab>(() => params.get("view") === "passport" || IS_DEMO
     ? "passport" : readAll && (initialRun || initialFailure) ? "profile" : "studio");
+  const setTab = (next: Tab) => { setRefineId(undefined); switchTab(next); };
+  const refine = IS_DEMO ? undefined : (reportId: string) => {
+    setDrawer(null);
+    setRefineId(reportId);
+    switchTab("profile");
+  };
   const [finding, setFinding] = useState<string | null>(null);
   const [section, setSection] = useState("legend");
   const [versionId, setVersionId] = useState<string | null>(null);
@@ -754,7 +761,7 @@ function PersonaEditor({ id }: { id: string }) {
                 validations={validations.error ? undefined : validations.data} dirty={dirty}
                 allowStart={!readOnly && p.ai_configured && !save.isPending}
                 allowReplay={p.capabilities.can_edit && !fieldApplying && !save.isPending}
-                actions={studioActions} onHypotheses={markHypotheses} onFinding={openFinding} onTests={() => setTab("tests")} /> : studioActions(null, false)}
+                actions={studioActions} onRefine={refine} onHypotheses={markHypotheses} onFinding={openFinding} onTests={() => setTab("tests")} /> : studioActions(null, false)}
             </>}
           </div>
         </div>
@@ -857,7 +864,7 @@ function PersonaEditor({ id }: { id: string }) {
                 deepenError={deepen.error ? (deepen.error as ApiError).message : null}
                 onOpenProposals={() => setTab("proposals")}
               >
-                <ValidationCard dirty={dirty} onHypotheses={markHypotheses}
+                <ValidationCard onRefine={refine} dirty={dirty} onHypotheses={markHypotheses}
                   version={v}
                   persona={p}
                   sch={sch}
@@ -872,7 +879,8 @@ function PersonaEditor({ id }: { id: string }) {
       )}
 
       {readAll && tab === "profile" && <ProfileTab persona={p} schema={sch} version={v} dirty={dirty} busy={fieldApplying || save.isPending} setBusy={setFieldApplying}
-        studio={IS_DEMO ? undefined : { initialRun, initialFailure, onApplied: setVersionId, onFinding: openFinding }} />}
+        studio={IS_DEMO ? undefined : { initialRun, initialFailure, refineId, onRefineStarted: (id) => { setPickedRun(id); setRefineId(undefined); },
+          onApplied: setVersionId, onFinding: openFinding }} />}
       {readAll && tab === "interview" && <InterviewTab persona={p} sch={sch} onProposals={() => setTab("proposals")} />}
       {readAll && tab === "proposals" && (
         <>
@@ -961,7 +969,7 @@ function PersonaEditor({ id }: { id: string }) {
                   setTab("proposals");
                 }}
               >
-                <ValidationCard dirty={dirty} onHypotheses={markHypotheses}
+                <ValidationCard onRefine={refine} dirty={dirty} onHypotheses={markHypotheses}
                   version={v}
                   persona={p}
                   sch={sch}

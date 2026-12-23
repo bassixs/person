@@ -40,6 +40,7 @@ class StartIn(ReviewIn):
     version_id: UUID
     skill_draft_revision: int | None = Field(default=None, ge=1, strict=True)
     mode: profiles.Mode | None = None
+    validation_id: UUID | None = None
 
 
 class ApplyIn(ReviewIn):
@@ -137,6 +138,7 @@ def start(
         body.sections,
         body.skill_draft_revision,
         body.mode,
+        body.validation_id,
     )
     return _out(db, run, p)
 

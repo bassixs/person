@@ -5,7 +5,7 @@ import { PORTRAIT_KIND } from "./StudioPortrait";
 type Candidate = {
   kind?: "source" | "hypothesis" | "unknown"; value: string | string[] | null; quote?: string | null; paths?: string[];
 };
-export type ProfileMode = "complete" | "rebuild";
+export type ProfileMode = "complete" | "rebuild" | "refine";
 export type ProfileReviewResult = {
   revision: number; applied_paths: string[]; skipped_paths: Record<string, string>;
   applied_version_id?: string; applied_revision?: number;
@@ -36,6 +36,8 @@ function getChanges(result: StudioResult, version: VersionDetail | undefined, mo
     const trait = result.traits?.[key];
     if (!trait) continue;
     const path = "traits." + key;
+    if (mode === "refine" && (trait.value === null || (trait.value === passport?.traits?.[key]?.value &&
+      trait.rationale === passport?.traits?.[key]?.rationale))) continue;
     items.push({ path, before: valueText(passport?.traits?.[key]?.value), after: valueText(trait.value), note: [sourceLabel(trait.kind ?? (trait.value === null ? "unknown" : "hypothesis")), trait.rationale].filter(Boolean).join(" · "), grounds: trait.paths, protected: mark(path), unknown: trait.value === null });
   }
   for (const section of schema.sections) {
@@ -46,13 +48,22 @@ function getChanges(result: StudioResult, version: VersionDetail | undefined, mo
       const proposed = candidate.fields[field.key];
       if (!proposed || proposed.kind === "unknown") continue;
       const path = section.key + "." + field.key;
-      items.push({ path, before: valueText(previous?.fields[field.key]?.value), after: valueText(proposed.value), note: sourceLabel(proposed.kind), quote: proposed.quote, grounds: proposed.paths, protected: mark(path) });
+      const saved = previous?.fields[field.key];
+      const certainty = proposed.kind === "source" ? "defined" : "hypothesis";
+      if (mode === "refine" && ((saved?.source_kind === "original_legend" && saved.value != null) ||
+        (JSON.stringify(saved?.value) === JSON.stringify(proposed.value) && saved?.certainty === certainty))) continue;
+      const note = mode === "refine" && saved?.value != null
+        ? (saved.certainty === "defined" ? "Определено" : "Гипотеза") + " → " + sourceLabel(proposed.kind)
+        : sourceLabel(proposed.kind);
+      items.push({ path, before: valueText(saved?.value), after: valueText(proposed.value), note, quote: proposed.quote, grounds: proposed.paths, protected: mark(path) });
     }
     if (candidate.narrative_hypothesis) {
       const path = section.key + ".narrative";
-      items.push({ path, before: previous?.narrative ?? "", after: candidate.narrative_hypothesis, note: "Гипотеза ИИ", protected: mark(path) });
+      items.push({ path, before: previous?.narrative ?? "", after: mode === "refine" ? "Гипотеза ИИ: " + candidate.narrative_hypothesis : candidate.narrative_hypothesis, note: "Гипотеза ИИ", protected: mark(path) });
     }
   }
+  if (mode === "refine") return items.filter(item => item.before !== item.after ||
+    (item.path !== "portrait" && !item.path.endsWith(".narrative")));
   return items.filter((item) => mode === "rebuild" || item.protected || item.before !== item.after || item.note);
 }
 
@@ -62,7 +73,7 @@ export function StudioPreview({ result, version, mode, protectedPaths, schema, s
 }) {
   const changes = getChanges(result, version, mode, protectedPaths, schema);
   const applicable = changes.filter((item) => !item.protected && !item.unknown).map((item) => item.path);
-  const chosen = selection ?? applicable;
+  const chosen = selection ?? (mode === "refine" ? [] : applicable);
   const content = changes.filter((item) => item.path === "portrait" || item.path.startsWith("traits."));
   const sections = changes.filter((item) => !content.includes(item));
   const missing = (item: Change, paths: string[] = item.grounds ?? []) =>
@@ -96,7 +107,9 @@ export function StudioPreview({ result, version, mode, protectedPaths, schema, s
     </article>;
   };
   return <div className="space-y-3">
-    <p className="text-sm text-muted">{mode === "complete"
+    <p className="text-sm text-muted">{mode === "refine"
+      ? "Сравните изменения и отметьте нужные. Выбранные правки могут заменить ручной текст. Остальное сохранится в новом черновике. Прежняя версия останется в истории."
+      : mode === "complete"
       ? "Дополнение сохраняет защищённые ручные правки. Применятся только выбранные изменения."
       : "Пересборка создаст черновик из выбранных предложений. Невыбранное останется неопределённым. Предыдущий паспорт будет целиком доступен в истории."}</p>
     {editable && <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -106,7 +119,7 @@ export function StudioPreview({ result, version, mode, protectedPaths, schema, s
     </div>}
     {!changes.length && <p className="text-sm text-muted">Применимых предложений нет.</p>}
     {content.map(render)}
-    {!!sections.length && <details className="rounded-ui border border-line px-3">
+    {!!sections.length && <details open={mode === "refine" || undefined} className="rounded-ui border border-line px-3">
       <summary className="disclosure text-sm font-semibold">Поля девяти разделов · {sections.length}</summary>
       <div className="space-y-2 pb-3">{sections.map(render)}</div>
     </details>}

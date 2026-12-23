@@ -692,3 +692,125 @@ def test_unclear_rebuild_manual_retry_only(client_for, monkeypatch, case):
         == "recorded"
     )
     assert not editor.get(response.json()["status_url"]).json()["operation"]["can_authorize_retry"]
+
+
+@pytest.mark.parametrize("concurrent_edit", [False, True])
+def test_refine_review_uses_current_findings_and_preserves_old_draft(
+    client_for, monkeypatch, concurrent_edit
+):
+    import json
+    from pathlib import Path
+
+    from app import jobs
+    from app.models import ValidationIssue
+    from tests.test_r4_profiles import _provider
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/r65_profile_v2.json").read_text(encoding="utf-8")
+    )
+    editor = client_for("editor@example.invalid", ["editor"])
+    created = editor.post(
+        "/api/v1/personas",
+        json={"display_name": "Марта", "mode": "legend", "legend_text": fixture["legend"]},
+    ).json()
+    base = f"/api/v1/personas/{created['id']}"
+    url = f"{base}/versions/{created['draft_version']['id']}"
+    draft = editor.get(url).json()
+    working = v2(draft["passport"])
+    working["sections"]["family"]["fields"]["household"].update(
+        value="Сохранить эту строку", certainty="defined"
+    )
+    saved = editor.put(
+        url, json={"passport": working, "expected_revision": draft["revision"]}
+    ).json()
+    report_id = uuid4()
+    with session_factory().begin() as db:
+        db.add(
+            ValidationRun(
+                id=report_id,
+                persona_id=UUID(created["id"]),
+                version_id=UUID(saved["id"]),
+                kind="final",
+                status="done",
+                content_hash=saved["content_hash"],
+                issues=[
+                    ValidationIssue(
+                        position=0,
+                        severity="warning",
+                        severity_rank=1,
+                        kind="unspecified",
+                        title="Краткий портрет",
+                        explanation="Портрет повторяет легенду",
+                        field_paths=["portrait"],
+                    ),
+                    ValidationIssue(
+                        position=1,
+                        severity="info",
+                        severity_rank=2,
+                        kind="unspecified",
+                        title="Примечание",
+                        explanation="Без правки",
+                        field_paths=["traits.humor"],
+                    ),
+                ],
+            )
+        )
+    calls = _provider(monkeypatch, fixture["model_output"])
+    body = {"version_id": saved["id"], "expected_revision": saved["revision"], "mode": "refine"}
+    route = base + "/profile-runs"
+    assert (
+        editor.c.post(
+            route, headers={**editor._h(), "Idempotency-Key": str(uuid4())}, json=body
+        ).status_code
+        == 422
+    )
+    assert (
+        editor.c.post(
+            route,
+            headers={**editor._h(), "Idempotency-Key": str(uuid4())},
+            json={**body, "validation_id": str(uuid4())},
+        ).status_code
+        == 409
+    )
+    body["validation_id"] = str(report_id)
+    headers = {**editor._h(), "Idempotency-Key": str(uuid4())}
+    response = editor.c.post(route, headers=headers, json=body)
+    assert response.status_code == 202, response.text
+    run = response.json()
+    assert editor.c.post(route, headers=headers, json=body).json()["id"] == run["id"]
+    for _ in range(2):
+        jobs.execute_job(UUID(run["operation"]["id"]))
+    endpoint = route + "/" + run["id"]
+    result = editor.get(endpoint).json()
+    assert result["status"] == "done", result
+    assert len(calls) == 1
+    sent = json.loads(calls[0]["messages"][-1]["content"])
+    assert sent["mode"] == "refine" and sent["original_legend"] == fixture["legend"]
+    assert sent["refinement"]["current_passport"]["portrait"] == "Ручной текст 🙂"
+    assert [i["title"] for i in sent["refinement"]["issues"]] == ["Краткий портрет"]
+    assert editor.get(url).json()["passport"] == saved["passport"]
+    apply = endpoint + "/apply"
+    request = {"expected_revision": saved["revision"]}
+    assert editor.post(apply, json=request).status_code == 409
+    request["paths"] = ["portrait"]
+    if concurrent_edit:
+        changed = deepcopy(saved["passport"])
+        changed["sections"]["family"]["fields"]["household"]["value"] = "Новая ручная правка"
+        updated = editor.put(
+            url, json={"passport": changed, "expected_revision": saved["revision"]}
+        ).json()
+        assert updated["revision"] > saved["revision"]
+        request["expected_revision"] = updated["revision"]
+        assert editor.post(apply, json=request).status_code == 409
+        assert editor.get(url).json()["passport"] == updated["passport"]
+        assert len(calls) == 1
+        return
+    response = editor.post(apply, json=request)
+    assert response.status_code == 200, response.text
+    new_id = response.json()["applied_version_id"]
+    assert new_id != saved["id"]
+    updated = editor.get(f"{base}/versions/{new_id}").json()["passport"]
+    assert updated["portrait"] != saved["passport"]["portrait"]
+    assert updated["sections"] == saved["passport"]["sections"]
+    assert editor.get(url).json()["passport"] == saved["passport"]
+    assert editor.post(apply, json=request).status_code == 409 and len(calls) == 1

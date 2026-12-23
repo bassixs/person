@@ -158,3 +158,36 @@ it.each([
   }
   expect(postOperationIntent).not.toHaveBeenCalled();
 });
+
+it("отправляет отчёт на доработку только по явному подтверждению", async () => {
+  const started = vi.fn();
+  vi.mocked(postOperationIntent).mockResolvedValue({ ...studioRun, mode: "refine" });
+  setup(false, version, { onApplied: vi.fn(), onFinding: vi.fn(), refineId: "check-7", onRefineStarted: started });
+  const button = await screen.findByRole("button", { name: "Подготовить изменения · платно" });
+  await waitFor(() => expect(button).toBeEnabled());
+  expect(postOperationIntent).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  fireEvent.click(button);
+  await waitFor(() => expect(started).toHaveBeenCalledWith("run-1"));
+  expect(postOperationIntent).toHaveBeenCalledTimes(1);
+  expect(postOperationIntent).toHaveBeenCalledWith("editor", "/personas/persona-1/profile-runs", { body: {
+    expected_revision: 1, version_id: version.id, mode: "refine", validation_id: "check-7",
+  } });
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("показывает доработку без автопринятия и применяет только выбранное в новый черновик", async () => {
+  const refined = { ...studioRun, mode: "refine", protected_paths: [] };
+  vi.mocked(get).mockImplementation(async path => path.endsWith("/profile-runs") ? [refined] : path.endsWith("/run-1") ? refined : version);
+  vi.mocked(post).mockResolvedValue({ revision: 2, applied_version_id: "new-draft", applied_revision: 2, applied_paths: ["portrait"], skipped_paths: {} });
+  const onApplied = vi.fn();
+  setup(false, version, { onApplied, onFinding: vi.fn() });
+  const accept = await screen.findByText("Принять выбранное в новый черновик");
+  expect(accept).toBeDisabled();
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByLabelText("Цельное описание"));
+  fireEvent.click(accept);
+  await waitFor(() => expect(onApplied).toHaveBeenCalledWith("new-draft"));
+  expect(post).toHaveBeenCalledWith("/personas/persona-1/profile-runs/run-1/apply", { expected_revision: 1, paths: ["portrait"] });
+  expect(postOperationIntent).not.toHaveBeenCalled();
+});
