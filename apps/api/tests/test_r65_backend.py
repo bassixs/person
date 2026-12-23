@@ -723,6 +723,26 @@ def test_refine_review_uses_current_findings_and_preserves_old_draft(
     saved = editor.put(
         url, json={"passport": working, "expected_revision": draft["revision"]}
     ).json()
+    if not concurrent_edit:
+        # Seed verified evidence from an earlier run, outside the later selection.
+        _provider(monkeypatch, fixture["model_output"])
+        initial = editor.c.post(
+            base + "/profile-runs",
+            headers={**editor._h(), "Idempotency-Key": str(uuid4())},
+            json={
+                "version_id": saved["id"],
+                "expected_revision": saved["revision"],
+                "mode": "complete",
+            },
+        ).json()
+        jobs.execute_job(UUID(initial["operation"]["id"]))
+        accepted = editor.post(
+            f"{base}/profile-runs/{initial['id']}/apply",
+            json={"expected_revision": saved["revision"], "paths": ["legend.occupation"]},
+        )
+        assert accepted.status_code == 200, accepted.text
+        saved = editor.get(url).json()
+        assert saved["profile_provenance"]["legend.occupation"]["run_id"] == initial["id"]
     report_id = uuid4()
     with session_factory().begin() as db:
         db.add(
@@ -809,7 +829,9 @@ def test_refine_review_uses_current_findings_and_preserves_old_draft(
     assert response.status_code == 200, response.text
     new_id = response.json()["applied_version_id"]
     assert new_id != saved["id"]
-    updated = editor.get(f"{base}/versions/{new_id}").json()["passport"]
+    detail = editor.get(f"{base}/versions/{new_id}").json()
+    assert detail["profile_provenance"] == saved["profile_provenance"]
+    updated = detail["passport"]
     assert updated["portrait"] != saved["passport"]["portrait"]
     assert updated["sections"] == saved["passport"]["sections"]
     assert editor.get(url).json()["passport"] == saved["passport"]

@@ -215,6 +215,8 @@ def replace_profile_draft(
     old: PersonaVersion,
     passport: Passport,
     request: Request,
+    *,
+    refine: bool,
 ) -> PersonaVersion:
     """Preserve the old draft, including its content and audit links."""
     old.state = "superseded"
@@ -237,15 +239,17 @@ def replace_profile_draft(
     )
     db.add(replacement)
     db.flush()
+    # Only a rebuild from the legend breaks the lineage of inherited field evidence.
+    reason = "profile_refine" if refine else "profile_rebuild"
     audit.record(
         db,
         actor_id=p.user.id,
-        action="persona.profile_rebuild",
+        action=f"persona.{reason}",
         entity_type="persona_version",
         entity_id=replacement.id,
         entity_version=replacement.label,
         request=request,
-        details={"superseded_version_id": str(old.id), "reason": "profile_rebuild"},
+        details={"superseded_version_id": str(old.id), "reason": reason},
     )
     return replacement
 

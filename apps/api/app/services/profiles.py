@@ -835,7 +835,9 @@ def apply(
         if refine and not applied:
             raise ApiError(409, "no_profile_changes", "В выбранных полях нет применимых изменений.")
         if rebuild or refine:
-            version = personas.replace_profile_draft(db, p, persona, version, passport, request)
+            version = personas.replace_profile_draft(
+                db, p, persona, version, passport, request, refine=refine
+            )
     write_paths = sorted(
         set(applied)
         | ({"schema_version"} if previous.schema_version != passport.schema_version else set())
