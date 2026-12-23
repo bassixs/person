@@ -363,3 +363,39 @@ it("не дублирует описание, показывает пробле�
   expect(field.getByText("Уточнить occupation")).toBeVisible();
   expect(field.getByText("Отметить как гипотезу")).toBeVisible();
 });
+
+it("уточняет только выбранные статусы без замены текста и скрывает прежние замечания", async () => {
+  const issue = { id: "unclear", severity: "warning" as const, kind: "unspecified" as const, title: "Биография дополнена",
+    explanation: "Нет данных", field_paths: ["legend.geography", "legend.occupation", "legend.age_range", "limits.provenance_notes"],
+    suggestion: null, fix_field_path: null, fix_value: null, proposal_id: null };
+  setup([run("done", "done", { issues: [issue], warning_count: 1 })]);
+  const original = fetchMock.getMockImplementation()!;
+  const passport = structuredClone(version.passport);
+  const city = { value: "Калуга", source_kind: "editor", certainty: "defined", editor_approved: true, dependencies: [] };
+  const occupation = { ...city, value: "Механик", source_kind: "ai_suggestion" };
+  Object.assign(passport.sections.legend.fields, { geography: city, occupation, age_range: { ...city, source_kind: "original_legend" } });
+  Object.assign(passport.sections.limits.fields, { provenance_notes: { ...city, certainty: "hypothesis" } });
+  fetchMock.mockImplementation(async (url, opts) => {
+    if (url === path + "/versions/version-1") return opts?.method === "PUT"
+      ? json({ ...version, ...JSON.parse(String(opts.body)), revision: 2, content_hash: "updated" })
+      : json({ ...version, passport });
+    return original(url, opts);
+  });
+  fireEvent.click((await screen.findAllByRole("button", { name: "Выбрать гипотезы" })).at(-1)!);
+  const dialog = within(await screen.findByRole("dialog"));
+  const choices = dialog.getAllByRole("checkbox");
+  expect(choices).toHaveLength(2);
+  expect(choices[0]).not.toBeChecked();
+  fireEvent.click(choices[0]);
+  fireEvent.click(dialog.getByRole("button", { name: "Отметить как гипотезы · 1" }));
+  expect(screen.queryByText(issue.title)).not.toBeInTheDocument();
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByTitle("Ctrl+S"));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(writes()[0][1]?.method).toBe("PUT");
+  const fields = JSON.parse(String(writes()[0][1]?.body)).passport.sections.legend.fields;
+  expect(fields.geography).toEqual({ ...city, certainty: "hypothesis", editor_approved: false });
+  expect(fields.occupation).toEqual(occupation);
+  expect(await screen.findByText(/Отчёт относится к прежнему тексту/)).toBeVisible();
+  expect(screen.queryByText(issue.title)).not.toBeInTheDocument();
+});

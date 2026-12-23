@@ -36,11 +36,11 @@ function reportFor<T extends Report>(reports: T[] | undefined, id: string | unde
     ?? reports?.find((report) => report.version_id === version.id);
 }
 
-export function StudioChecks({ persona, onProposals, personaId, version, schema, validations, dirty, allowStart, allowReplay, onFinding, onTests, actions }: {
+export function StudioChecks({ persona, onProposals, personaId, version, schema, validations, dirty, allowStart, allowReplay, onHypotheses, onFinding, onTests, actions }: {
   personaId: string; version: VersionDetail; schema: PassportSchema; validations?: ValidationRun[];
   persona: PersonaDetail; onProposals: () => void;
   actions: (check: ReactNode, ready: boolean) => ReactNode;
-  dirty: boolean; allowStart: boolean; allowReplay: boolean; onFinding: (path: string) => void; onTests: () => void;
+  dirty: boolean; allowStart: boolean; allowReplay: boolean; onHypotheses: (paths: string[]) => void; onFinding: (path: string) => void; onTests: () => void;
 }) {
   const { me } = useAuth();
   const qc = useQueryClient();
@@ -145,7 +145,7 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
       <p className="text-xs text-muted">{integrity.kind === "final" ? "Финальная проверка" : "Проверка целостности"} · {integrity.model}</p>
       <ul className="space-y-3">{problems.map(issue => <IssueCard key={issue.id} issue={issue} run={integrity}
         persona={persona} sch={schema} version={version} canEdit={allowReplay && persona.status !== "suspended" && persona.status !== "archived"}
-        onOpenSection={onFinding} onOpenProposals={onProposals} />)}</ul>
+        onHypotheses={onHypotheses} onOpenSection={onFinding} onOpenProposals={onProposals} />)}</ul>
     </section>}
     <details ref={reports} className="panel space-y-4 p-4 sm:p-5">
       <summary id="studio-checks" className="disclosure cursor-pointer font-semibold">

@@ -113,6 +113,7 @@ export function IssueCard({
   sch,
   canEdit,
   version,
+  onHypotheses,
   onOpenSection,
   onOpenProposals,
 }: {
@@ -122,6 +123,7 @@ export function IssueCard({
   sch: PassportSchema;
   canEdit: boolean;
   version?: VersionDetail;
+  onHypotheses: (paths: string[]) => void;
   onOpenSection: (key: string) => void;
   onOpenProposals: () => void;
 }) {
@@ -130,8 +132,19 @@ export function IssueCard({
   const [expanded, setExpanded] = useState(false);
   const [preview, setPreview] = useState(false);
   const matches = !!version && version.id === run.version_id && version?.content_hash === run.content_hash;
-  const canFix = matches && run.is_current && version?.state === "draft" && canEdit
-    && persona.draft_version?.id === version.id && !!issue.fix_field_path && issue.fix_value != null;
+  const [selection, setSelection] = useState<{ revision: number; paths: string[] } | null>(null);
+  const editable = matches && run.is_current && version?.state === "draft" && canEdit
+    && persona.draft_version?.id === version.id && !["archived", "suspended"].includes(persona.status);
+  const canFix = editable && !!issue.fix_field_path && issue.fix_value != null;
+  const clarify = issue.kind === "unspecified" && issue.severity === "warning" && !issue.fix_field_path;
+  const focusPath = clarify && (issue.field_paths.find(path => path === "portrait") ||
+    (issue.field_paths.every(path => path.startsWith("traits.")) && issue.field_paths[0]));
+  const options = editable && clarify && !focusPath ? [...new Set(issue.field_paths)].flatMap(path => {
+    const [section, key] = path.split(".");
+    const field = version.passport.sections[section]?.fields[key];
+    if (!field || !["ai_suggestion", "editor"].includes(field.source_kind) || field.certainty !== "defined" || !field.value) return [];
+    return [{ path, text: Array.isArray(field.value) ? field.value.join(", ") : field.value }];
+  }) : [];
   const proposals = useQuery({
     queryKey: ["proposals", persona.id],
     queryFn: () => get<Proposal[]>(`/personas/${persona.id}/proposals`, { status: "all" }),
@@ -154,7 +167,7 @@ export function IssueCard({
         <div className="min-w-0 flex-1">
           <div className="text-sm font-semibold text-fg">{issue.title}</div>
           <div className={clsx("text-[11px] font-semibold", s.text)}>
-            {s.label} · {KIND[issue.kind]}
+            {clarify ? "Нужно уточнить сведения" : s.label + " · " + KIND[issue.kind]}
           </div>
         </div>
       </div>
@@ -162,8 +175,36 @@ export function IssueCard({
         <summary className="disclosure cursor-pointer">Почему это важно</summary>
         <p className="break-words leading-relaxed text-fg-soft">{issue.explanation}</p>
       </details>
-      {issue.suggestion && <p className={clsx("mt-1.5 break-words text-[13px] text-muted", !expanded && "line-clamp-2")} title={issue.suggestion}>{issue.suggestion}</p>}
-      <div className="mt-2 flex flex-wrap gap-1.5">
+      {focusPath && !expanded && <button className="btn-secondary btn-sm mt-2" onClick={() => onOpenSection(focusPath)}>
+        {focusPath === "portrait" ? "Открыть описание" : "Перейти к шкалам характера"}
+      </button>}
+      {options.length > 0 && version && <>
+        <p className="mt-2 text-sm">Если это догадки, отметьте их как гипотезы. Если ошибочен сам текст, откройте поле ниже.</p>
+        <button className="btn-secondary btn-sm mt-2" onClick={() => setSelection({ revision: version.revision, paths: [] })}>
+          Выбрать гипотезы
+        </button>
+        <Modal open={!!selection} onOpenChange={open => { if (!open) setSelection(null); }}
+          title="Что считать предположением?" description="Выберите только те поля, где сведения не подтверждены. Если предположение занимает часть поля, отредактируйте его отдельно.">
+          {options.map(({path, text}) => <label key={path} className="flex items-start gap-3 border-b border-line py-3">
+            <input type="checkbox" className="mt-1 accent-accent" checked={selection?.paths.includes(path) ?? false}
+              onChange={e => {
+                if (!selection) return;
+                setSelection({ ...selection, paths: e.target.checked ? [...selection.paths, path] : selection.paths.filter(p => p !== path) });
+              }} />
+            <span className="min-w-0 break-words text-sm"><b>{studioPathLabel(sch, path)}</b>
+              <span className="mt-1 block whitespace-pre-wrap">{text}</span>
+            </span>
+          </label>)}
+          <p className="my-3 text-xs text-muted">Статус изменится с «Определено» на «Гипотеза». Отметка редактора снимется. Сохраните изменения в паспорте. Это бесплатно.</p>
+          {selection && version.revision !== selection.revision && <p role="alert">Паспорт изменился. Откройте замечание заново.</p>}
+          <button className="btn-primary" disabled={!selection?.paths.length || version.revision !== selection.revision}
+            onClick={() => { if (selection) { onHypotheses(selection.paths); setSelection(null); } }}>
+            Отметить как гипотезы · {selection?.paths.length}
+          </button>
+        </Modal>
+      </>}
+      {(expanded || (!options.length && !focusPath)) && issue.suggestion && <p className={clsx("mt-1.5 break-words text-[13px] text-muted", !expanded && "line-clamp-2")} title={issue.suggestion}>{issue.suggestion}</p>}
+      {(expanded || !focusPath) && <div className="mt-2 flex flex-wrap gap-1.5">
         {(expanded ? issue.field_paths : issue.field_paths.slice(0, 2)).map((fp) => (
           <button key={fp} className="chip max-w-full whitespace-normal break-words text-left text-xs text-fg-soft hover:border-fg/40" onClick={() => onOpenSection(fp)}>
             {studioPathLabel(sch, fp)}
@@ -173,7 +214,7 @@ export function IssueCard({
           const details = e.currentTarget.closest("li")?.querySelector("details");
           if (details) details.open = true;
         }}>Ещё {issue.field_paths.length - 2}</button>}
-      </div>
+      </div>}
       {canFix && version && (
         <div className="mt-3">
           <button className="btn-secondary btn-sm" disabled={propose.isPending}
@@ -191,8 +232,8 @@ export function IssueCard({
           </Modal>
         </div>
       )}
-      {!issue.fix_field_path && issue.severity !== "info" &&
-        <p className="mt-2 text-xs text-muted">Выберите поле выше, чтобы уточнить сведения.</p>}
+      {!focusPath && !options.length && !issue.fix_field_path && issue.severity !== "info" &&
+        <p className="mt-2 text-xs text-muted">Готовой замены нет. Нажмите на название поля, чтобы проверить его вручную.</p>}
     </li>
   );
 }
@@ -201,14 +242,18 @@ export function ValidationCard({
   persona,
   sch,
   canRun,
+  dirty,
   version,
+  onHypotheses,
   onOpenSection,
   onOpenProposals,
 }: {
   persona: PersonaDetail;
   sch: PassportSchema;
   canRun: boolean;
+  dirty: boolean;
   version?: VersionDetail;
+  onHypotheses: (paths: string[]) => void;
   onOpenSection: (key: string) => void;
   onOpenProposals: () => void;
 }) {
@@ -218,6 +263,7 @@ export function ValidationCard({
   const running = busy(run);
   const check = runs.data?.find((item) => item.is_current && item.kind === "check");
   const blocked = blocksOperationStart(check);
+  const outdated = dirty || !run?.is_current || version?.content_hash !== run.content_hash;
   const problems = run?.issues.filter((i) => i.severity !== "info") ?? [];
   const infos = run?.issues.filter((i) => i.severity === "info") ?? [];
 
@@ -226,7 +272,9 @@ export function ValidationCard({
       <div className="flex items-center gap-2 text-sm font-semibold text-fg">
         <ShieldCheck className="h-4 w-4 text-accent" /> Проверка целостности
       </div>
-      {run?.operation
+      {run?.status === "done" && run.operation?.state === "done" && !outdated &&
+        <span className="chip mt-2 text-success">Завершено</span>}
+      {run?.operation && (run.status !== "done" || run.operation.state !== "done")
         ? <OperationStatus operation={run.operation} refresh={() => void runs.refetch()} readError={runs.error} />
         : <OperationReadError error={runs.error} refresh={() => void runs.refetch()} />}
       {blocked && check?.id !== run?.id && check?.operation && (
@@ -242,16 +290,20 @@ export function ValidationCard({
         </p>
       )}
       {!run?.operation && run?.status === "failed" && <p className="mt-3 text-sm text-danger">Проверка не удалась: {run.error}</p>}
-      {run?.status === "done" && (
+      {run?.status === "done" && outdated && <p className="mt-3 text-sm text-muted">
+        {dirty ? "Есть несохранённые правки. Сохраните паспорт, чтобы обновить проверку." : "Отчёт относится к прежнему тексту. Для новых замечаний запустите проверку снова."}
+      </p>}
+      {run?.status === "done" && !outdated && (
         <div className="mt-3 space-y-3">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className={clsx("chip", run.is_current ? "text-muted" : "border-warning/50 text-warning")}>
-              {run.is_current ? "Содержимое версии совпадает" : "Содержимое версии изменилось"}
-            </span>
+            <span className="chip text-muted">Проверен текущий текст</span>
             <span className="chip text-muted">{run.kind === "final" ? "финальная" : "обычная"}</span>
             {run.finished_at && <span className="text-muted">{fmtDateTime(run.finished_at)}</span>}
           </div>
-          {run.summary && <p className="text-[13px] text-fg-soft">{run.summary}</p>}
+          {problems.length > 0 && !problems.some(i => i.severity === "critical") && <p className="text-sm text-fg-soft">
+            Критических противоречий нет. Предупреждений — {problems.length}. Они сами по себе не мешают активации.
+          </p>}
+          {run.summary && <details><summary className="disclosure cursor-pointer text-sm">Вывод ИИ</summary><p className="mt-2 text-[13px] text-fg-soft">{run.summary}</p></details>}
           {problems.length === 0 ? (
             <p className="flex items-center gap-2 text-sm text-success">
               <CircleCheck className="h-4 w-4" /> Противоречий не найдено
@@ -259,7 +311,7 @@ export function ValidationCard({
           ) : (
             <ul className="space-y-2">
               {problems.map((i) => (
-                <IssueCard key={i.id} issue={i} version={version} run={run} persona={persona} sch={sch} canEdit={canRun} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />
+                <IssueCard key={i.id} issue={i} version={version} run={run} persona={persona} sch={sch} canEdit={canRun && !runs.error} onHypotheses={onHypotheses} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />
               ))}
             </ul>
           )}
@@ -268,7 +320,7 @@ export function ValidationCard({
               <summary className="disclosure text-xs text-muted">Учтено, но не проблема · {infos.length}</summary>
               <ul className="mt-2 space-y-2">
                 {infos.map((i) => (
-                  <IssueCard key={i.id} issue={i} version={version} run={run} persona={persona} sch={sch} canEdit={false} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />
+                  <IssueCard key={i.id} issue={i} version={version} run={run} persona={persona} sch={sch} canEdit={false} onHypotheses={onHypotheses} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />
                 ))}
               </ul>
             </details>
@@ -277,7 +329,7 @@ export function ValidationCard({
       )}
       {canRun && persona.ai_configured && (
         <button className="btn-secondary mt-3 w-full justify-start" disabled={running || blocked || start.isPending || !!runs.error} onClick={() => start.mutate("check")}>
-          <ShieldCheck className="h-4 w-4" /> {running ? "Проверка идёт…" : run ? "Проверить снова" : "Проверить целостность"}
+          <ShieldCheck className="h-4 w-4" /> {running ? "Проверка идёт…" : run ? "Проверить снова · платно" : "Проверить целостность"}
         </button>
       )}
       {start.error && <p className="mt-2 text-xs text-danger">{operationError(start.error, true)}</p>}

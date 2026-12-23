@@ -424,6 +424,19 @@ function PersonaEditor({ id }: { id: string }) {
     setFinding(path);
   };
 
+  const markHypotheses = (paths: string[]) => {
+    if (!v || dirty || readOnly || save.isPending || fieldApplying || p.draft_version?.id !== v.id) return;
+    const next = structuredClone(v.passport);
+    for (const path of paths) {
+      const [group, key] = path.split(".");
+      const field = next.sections[group]?.fields[key];
+      if (!field || !["ai_suggestion", "editor"].includes(field.source_kind) || field.certainty !== "defined") return;
+      field.certainty = "hypothesis";
+      field.editor_approved = false;
+    }
+    setDrawer(null);
+    updatePassport(next);
+  };
   const fieldWarnings = (path: string) => {
     if (!report || !v) return null;
     const issues = report.issues.filter(item => item.severity !== "info" &&
@@ -433,7 +446,7 @@ function PersonaEditor({ id }: { id: string }) {
     const field = local?.sections[sectionKey]?.fields[fieldKey];
     return <div className="mb-2 rounded-ui border-l-4 border-warning bg-warning/5 p-2">
       <ul className="space-y-2">{issues.map(issue => <IssueCard key={issue.id} issue={issue} run={report}
-        persona={p} sch={sch} version={v} canEdit={!readOnly && !save.isPending} onOpenSection={openFinding}
+        persona={p} sch={sch} version={v} canEdit={!readOnly && !save.isPending} onOpenSection={openFinding} onHypotheses={markHypotheses}
         onOpenProposals={() => setTab("proposals")} />)}</ul>
       {field?.certainty === "defined" && field.source_kind === "ai_suggestion" && !readOnly && !save.isPending &&
         <button className="btn-secondary mt-2" onClick={() => updateField(fieldKey, { ...field, certainty: "hypothesis", editor_approved: false })}>
@@ -741,7 +754,7 @@ function PersonaEditor({ id }: { id: string }) {
                 validations={validations.error ? undefined : validations.data} dirty={dirty}
                 allowStart={!readOnly && p.ai_configured && !save.isPending}
                 allowReplay={p.capabilities.can_edit && !fieldApplying && !save.isPending}
-                actions={studioActions} onFinding={openFinding} onTests={() => setTab("tests")} /> : studioActions(null, false)}
+                actions={studioActions} onHypotheses={markHypotheses} onFinding={openFinding} onTests={() => setTab("tests")} /> : studioActions(null, false)}
             </>}
           </div>
         </div>
@@ -844,7 +857,7 @@ function PersonaEditor({ id }: { id: string }) {
                 deepenError={deepen.error ? (deepen.error as ApiError).message : null}
                 onOpenProposals={() => setTab("proposals")}
               >
-                <ValidationCard
+                <ValidationCard dirty={dirty} onHypotheses={markHypotheses}
                   version={v}
                   persona={p}
                   sch={sch}
@@ -948,7 +961,7 @@ function PersonaEditor({ id }: { id: string }) {
                   setTab("proposals");
                 }}
               >
-                <ValidationCard
+                <ValidationCard dirty={dirty} onHypotheses={markHypotheses}
                   version={v}
                   persona={p}
                   sch={sch}
