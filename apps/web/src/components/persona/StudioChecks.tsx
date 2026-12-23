@@ -7,6 +7,7 @@ import { useAuth } from "../../lib/auth";
 import { studioPathLabel } from "../../lib/passport";
 import { EditorLoadState } from "../EditorLoadState";
 import { blocksOperationStart, operationBusy, operationError, OperationStatus, pollOperations } from "../OperationStatus";
+import { ReportFixes } from "./ReportFixes";
 import { IssueCard } from "./Validation";
 import type { ProfileRun } from "./Profile";
 
@@ -135,8 +136,12 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
       </button>;
   const ready = decision?.version_id === version.id && !activation.error && !dirty && !prevented && !pending && !start.isPending && !decision.blockers.length;
   return <>
-    {integrity && problems.length > 0 && <section className="panel space-y-3 p-4">
-      <h2 className="font-semibold">Что требует внимания · {problems.length}</h2>
+    {integrity && problems.length > 0 && <section id="studio-issues" className="panel scroll-mt-24 space-y-3 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold">Что требует внимания · {problems.length}</h2>
+        {allowReplay && persona.status !== "suspended" && persona.status !== "archived" && persona.draft_version?.id === version.id &&
+          <ReportFixes key={integrity.id} run={integrity} version={version} schema={schema} personaId={personaId}/>}
+      </div>
       <p className="text-xs text-muted">{integrity.kind === "final" ? "Финальная проверка" : "Проверка целостности"} · {integrity.model}</p>
       <ul className="space-y-3">{problems.map(issue => <IssueCard key={issue.id} issue={issue} run={integrity}
         persona={persona} sch={schema} version={version} canEdit={allowReplay && persona.status !== "suspended" && persona.status !== "archived"}
@@ -166,8 +171,8 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
           ? <ul className="list-disc space-y-1 pl-5 text-fg-soft">{decision.blockers.map((item, index) => <li key={item.code + index}>{item.message}</li>)}</ul>
           : <p className="text-success">Сервер не обнаружил блокирующих условий.</p>)}
     </div>}
-    <div className="space-y-2">
-      <h3 className="font-semibold">Формирование и лаборатория</h3>
+    <details className="space-y-2">
+      <summary className="disclosure cursor-pointer font-semibold">Вопросы и наблюдения · {findings.size}</summary>
       {findings.size ? <ul className="space-y-2">
         {[...findings.values()].sort((a, b) => priority[b.severity] - priority[a.severity]).map((item) => <li key={item.text} className="rounded-ui border border-line p-3 text-sm">
           <p className={item.severity === "critical" ? "font-semibold text-danger" : item.severity === "warning" ? "font-semibold text-warning" : "text-muted"}>{severityLabel[item.severity]} · {[...item.sources].join(", ")}</p>
@@ -176,7 +181,7 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
           {item.lab && <button className="btn-ghost btn-sm" onClick={onTests}>К отчётам лаборатории</button>}
         </li>)}
       </ul> : <p className="text-sm text-muted">{dirty ? "Сводка обновится для сохранённой ревизии." : "Дополнительных замечаний в полученных отчётах нет."}</p>}
-    </div>
+    </details>
     </details>
     {actions(check, ready && !!decision?.can_activate_by_role)}
   </>;

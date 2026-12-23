@@ -38,7 +38,7 @@ export function issuesBySection(run?: ValidationRun) {
   if (!run || run.status !== "done" || !run.is_current) return out;
   for (const i of run.issues) {
     if (i.severity === "info") continue;
-    for (const s of new Set(i.field_paths.map((f) => f.split(".")[0]!))) out[s] = (out[s] ?? 0) + 1;
+    for (const s of new Set([...i.field_paths, i.fix_field_path].filter(Boolean).map((f) => f!.split(".")[0]!))) out[s] = (out[s] ?? 0) + 1;
   }
   return out;
 }
@@ -127,6 +127,7 @@ export function IssueCard({
 }) {
   const qc = useQueryClient();
   const s = SEV[issue.severity];
+  const [expanded, setExpanded] = useState(false);
   const [preview, setPreview] = useState(false);
   const matches = !!version && version.id === run.version_id && version?.content_hash === run.content_hash;
   const canFix = matches && run.is_current && version?.state === "draft" && canEdit
@@ -157,14 +158,21 @@ export function IssueCard({
           </div>
         </div>
       </div>
-      <p className="mt-2 text-[13px] leading-relaxed text-fg-soft">{issue.explanation}</p>
-      {issue.suggestion && <p className="mt-1.5 text-[13px] text-muted">Что сделать: {issue.suggestion}</p>}
+      <details className="mt-1 text-[13px]" onToggle={e => setExpanded(e.currentTarget.open)}>
+        <summary className="disclosure cursor-pointer">Почему это важно</summary>
+        <p className="break-words leading-relaxed text-fg-soft">{issue.explanation}</p>
+      </details>
+      {issue.suggestion && <p className={clsx("mt-1.5 break-words text-[13px] text-muted", !expanded && "line-clamp-2")} title={issue.suggestion}>{issue.suggestion}</p>}
       <div className="mt-2 flex flex-wrap gap-1.5">
-        {issue.field_paths.map((fp) => (
+        {(expanded ? issue.field_paths : issue.field_paths.slice(0, 2)).map((fp) => (
           <button key={fp} className="chip max-w-full whitespace-normal break-words text-left text-xs text-fg-soft hover:border-fg/40" onClick={() => onOpenSection(fp)}>
             {studioPathLabel(sch, fp)}
           </button>
         ))}
+        {!expanded && issue.field_paths.length > 2 && <button className="btn-ghost btn-sm" onClick={e => {
+          const details = e.currentTarget.closest("li")?.querySelector("details");
+          if (details) details.open = true;
+        }}>Ещё {issue.field_paths.length - 2}</button>}
       </div>
       {canFix && version && (
         <div className="mt-3">
@@ -184,7 +192,7 @@ export function IssueCard({
         </div>
       )}
       {!issue.fix_field_path && issue.severity !== "info" &&
-        <p className="mt-2 text-xs text-muted">Готовой замены нет. Уточните сведения вручную.</p>}
+        <p className="mt-2 text-xs text-muted">Выберите поле выше, чтобы уточнить сведения.</p>}
     </li>
   );
 }

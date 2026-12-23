@@ -312,7 +312,8 @@ it("объясняет расхождение, показывает замену
     if (url === path + "/proposals/p1/accept") return Promise.resolve(json({}));
     return original(url, opts);
   });
-  expect(await screen.findByText(problem.explanation)).toBeVisible();
+  fireEvent.click(await screen.findByText("Почему это важно"));
+  expect(screen.getByText(problem.explanation)).toBeVisible();
   expect(screen.getByRole("button", { name: "Юмор" })).toBeVisible();
   expect(writes()).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Показать исправление" }));
@@ -325,4 +326,40 @@ it("объясняет расхождение, показывает замену
   await waitFor(() => expect(writes()).toHaveLength(2));
   expect(writes()[1][0]).toBe(path + "/proposals/p1/accept");
   expect(JSON.parse(String(writes()[1][1]?.body))).toEqual({ expected_revision: 1 });
+});
+
+it("не дублирует описание, показывает проблему у поля и отправляет только выбранную замену", async () => {
+  const text = "Работает в мастерской.";
+  const issues = ["occupation", "geography"].map(id => ({
+    id, severity: "warning" as const, kind: "contradiction" as const, title: "Уточнить " + id,
+    explanation: "Нет данных", field_paths: ["legend." + id], suggestion: "Исправить",
+    fix_field_path: "legend." + id, fix_value: "Возможно " + id, proposal_id: null,
+  }));
+  setup([run("done", "done", { issues, warning_count: 2 })], true, "/personas/persona-1");
+  const original = fetchMock.getMockImplementation()!;
+  const passport = structuredClone(version.passport);
+  for (const id of ["occupation", "geography"]) Object.assign(
+    passport.sections.legend.fields, { [id]: { value: id, source_kind: "ai_suggestion", certainty: "defined", dependencies: [] } });
+  const endpoint = path + "/validations/run-1/apply-fixes";
+  fetchMock.mockImplementation(async (url, opts) => {
+    if (url === path) return json({ ...await (await original(url, opts)).json(), source_materials: [{ kind: "original_legend", content: text }] });
+    if (url === path + "/versions/version-1") return json({ ...version, passport: { ...passport,
+      schema_version: 2, portrait: { text, blocks: [{ start: 0, end: text.length, kind: "editor", paths: [] }] } } });
+    if (url === path + "/lab") return json({ runs: [] });
+    if (url === endpoint) return json({ applied: 1 });
+    return original(url, opts);
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Исправить · 2" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(dialog.getAllByRole("checkbox")[0]);
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(dialog.getByRole("button", { name: "Применить выбранное · 1" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(writes()).toHaveLength(1);
+  expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({ expected_revision: 1, issue_ids: ["geography"] });
+  expect(screen.getAllByText(text)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: /Расширенный паспорт/ }));
+  const field = within(document.getElementById("passport-field-legend.occupation")!);
+  expect(field.getByText("Уточнить occupation")).toBeVisible();
+  expect(field.getByText("Отметить как гипотезу")).toBeVisible();
 });

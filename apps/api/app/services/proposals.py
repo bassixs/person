@@ -180,13 +180,58 @@ def accept(
         pr.stale_reason = "Контекст паспорта изменился: запросите варианты заново"
         db.flush()
         raise ApiError(409, "proposal_stale", pr.stale_reason)
+    return _accept_locked(db, p, persona, version, [pr], value, certainty, note, request)
+
+
+def accept_report(
+    db: Session,
+    p: Principal,
+    persona: Persona,
+    version: PersonaVersion,
+    changes: list[ChangeProposal],
+    expected_revision: int,
+    request: Request,
+) -> PersonaVersion:
+    """One explicit selection against a single immutable report snapshot."""
+    _lock_draft(db, version, expected_revision)
+    if version.state != "draft" or persona.status in ("archived", "suspended"):
+        raise ApiError(409, "no_draft", "Этот черновик недоступен для правок.")
+    passport = Passport.model_validate(version.passport)
+    paths = {pr.field_path for pr in changes}
+    if not changes or len(paths) != len(changes):
+        raise ApiError(409, "conflicting_fixes", "Выберите одну замену для каждого поля.")
+    for pr in changes:
+        if (
+            pr.status != "pending"
+            or pr.origin != "validation"
+            or pr.persona_id != persona.id
+            or pr.version_id != version.id
+            or pr.base_content_hash != version.content_hash
+            or pr.field_path not in ALL_FIELD_PATHS
+            or not _same(get_path(passport, pr.field_path), pr.before_value)
+        ):
+            raise ApiError(409, "proposal_stale", "Обновите паспорт и проверьте замечания.")
+        section, key = pr.field_path.split(".", 1)
+        field = passport.sections[section].fields[key]
+        if field.source_kind != "ai_suggestion" or field.value == pr.proposed_value:
+            raise ApiError(409, "protected_field", "Это поле требует отдельного решения.")
+    return _accept_locked(db, p, persona, version, changes, None, None, None, request)
+
+
+def _write_change(
+    passport: Passport,
+    pr: ChangeProposal,
+    p: Principal,
+    value: Any,
+    certainty: str | None,
+    note: str | None,
+) -> bool:
     edited = value is not None or (certainty is not None and certainty != pr.proposed_certainty)
     final_certainty = certainty or pr.proposed_certainty
     final_value = _validate_value(
         pr.field_path, pr.proposed_value if value is None else value, final_certainty
     )
 
-    passport = Passport.model_validate(version.passport)
     section, key = pr.field_path.split(".", 1)
     if key == "narrative":
         passport.sections[section].narrative = final_value
@@ -202,6 +247,30 @@ def accept(
                 set(prev.dependencies) | {x for x in pr.related_paths if x in ALL_FIELD_PATHS}
             ),
         )
+    now = datetime.now(UTC)
+    pr.status = "accepted"
+    pr.decided_by_id = p.user.id
+    pr.decided_at = now
+    pr.decision_note = (note or "").strip() or None
+    if edited:
+        pr.edited_value = final_value
+        pr.edited_certainty = final_certainty
+    return edited
+
+
+def _accept_locked(
+    db: Session,
+    p: Principal,
+    persona: Persona,
+    version: PersonaVersion,
+    changes: list[ChangeProposal],
+    value: Any,
+    certainty: str | None,
+    note: str | None,
+    request: Request | None,
+) -> PersonaVersion:
+    passport = Passport.model_validate(version.passport)
+    decisions = [(pr, _write_change(passport, pr, p, value, certainty, note)) for pr in changes]
     passport = Passport.model_validate(passport.model_dump(mode="json"))
     new_hash = content_hash(passport)
     version.passport = passport.model_dump(mode="json")
@@ -211,32 +280,25 @@ def accept(
     version.updated_at = datetime.now(UTC)
     persona.updated_at = datetime.now(UTC)
 
-    now = datetime.now(UTC)
-    pr.status = "accepted"
-    pr.decided_by_id = p.user.id
-    pr.decided_at = now
-    pr.decision_note = (note or "").strip() or None
-    if edited:
-        pr.edited_value = final_value
-        pr.edited_certainty = final_certainty
     db.flush()
     refresh_stale(db, version)
-    audit.record(
-        db,
-        actor_id=p.user.id,
-        action="persona.proposal_accept",
-        entity_type="persona_version",
-        entity_id=version.id,
-        entity_version=version.label,
-        details={
-            "proposal_id": str(pr.id),
-            "field_path": pr.field_path,
-            "edited": edited,
-            "content_hash": new_hash,
-            "revision": version.revision,
-        },
-        request=request,
-    )
+    for pr, edited in decisions:
+        audit.record(
+            db,
+            actor_id=p.user.id,
+            action="persona.proposal_accept",
+            entity_type="persona_version",
+            entity_id=version.id,
+            entity_version=version.label,
+            details={
+                "proposal_id": str(pr.id),
+                "field_path": pr.field_path,
+                "edited": edited,
+                "content_hash": new_hash,
+                "revision": version.revision,
+            },
+            request=request,
+        )
     return version
 
 

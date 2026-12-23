@@ -40,10 +40,10 @@ import { useAmbient } from "../components/Ambient";
 import { FieldEditor } from "../components/passport/FieldEditor";
 import { StudioPortrait } from "../components/persona/StudioPortrait";
 import { StudioChecks } from "../components/persona/StudioChecks";
-import { ProfileTab } from "../components/persona/Profile";
+import { ProfileTab, type ProfileRun } from "../components/persona/Profile";
 import { InterviewTab, ProposalsTab } from "../components/persona/AiWork";
 import { LabStatusBlock, LabTab, useLab } from "../components/persona/Lab";
-import { FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
+import { IssueCard, FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
 import { Modal, PersonaAvatar, PersonaCover, StatusBadge } from "../components/ui";
 import { sectionStats, TRAITS, traitKeys } from "../lib/passport";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
@@ -202,7 +202,8 @@ function PersonaEditor({ id }: { id: string }) {
   const readAll = can("persona.read_all");
   const qc = useQueryClient();
   const [params] = useSearchParams();
-  const initialRun = params.get("profileRun") ?? undefined;
+  const [pickedRun, setPickedRun] = useState<string>();
+  const initialRun = pickedRun ?? params.get("profileRun") ?? undefined;
   const initialFailure = params.get("prepare") === "failed";
   const [tab, setTab] = useState<Tab>(() => params.get("view") === "passport" || IS_DEMO
     ? "passport" : readAll && (initialRun || initialFailure) ? "profile" : "studio");
@@ -342,10 +343,19 @@ function PersonaEditor({ id }: { id: string }) {
 
   const blocker = useUnsavedChanges(dirty);
 
+  const availableProfiles = useQuery({
+    queryKey: ["profile-runs", id],
+    queryFn: ({signal}) => get<ProfileRun[]>(`/personas/${id}/profile-runs`, {limit:20}, signal),
+    enabled: readAll && tab === "studio" && !!v && !readOnly, retry: false,
+  });
+  const candidate = !availableProfiles.error && availableProfiles.data?.find(item =>
+    item.version_id === v?.id && item.base_revision === v?.revision && !item.review &&
+    item.status === "done" && item.skill_draft_revision == null && item.result);
   const stats = useMemo(() => (local && schema.data ? sectionStats(local, schema.data) : null), [local, schema.data]);
-  const secIssues = useMemo(() => issuesBySection(dirty ? undefined : latest(validations.data?.filter(run =>
-    run.version_id === v?.id && run.content_hash === v?.content_hash && run.status === "done"
-  ))), [dirty, validations.data, v?.id, v?.content_hash]);
+  const report = dirty || validations.error ? undefined : validations.data?.find(run =>
+    run.version_id === v?.id && run.content_hash === v?.content_hash && run.status === "done" && run.is_current
+  );
+  const secIssues = issuesBySection(report);
   const check = v && latest(validations.data?.filter((run) =>
     run.version_id === v.id && run.content_hash === v.content_hash
   ), "check");
@@ -414,6 +424,24 @@ function PersonaEditor({ id }: { id: string }) {
     setFinding(path);
   };
 
+  const fieldWarnings = (path: string) => {
+    if (!report || !v) return null;
+    const issues = report.issues.filter(item => item.severity !== "info" &&
+      (item.field_paths.includes(path) || item.fix_field_path === path));
+    if (!issues.length) return null;
+    const [sectionKey, fieldKey] = path.split(".");
+    const field = local?.sections[sectionKey]?.fields[fieldKey];
+    return <div className="mb-2 rounded-ui border-l-4 border-warning bg-warning/5 p-2">
+      <ul className="space-y-2">{issues.map(issue => <IssueCard key={issue.id} issue={issue} run={report}
+        persona={p} sch={sch} version={v} canEdit={!readOnly && !save.isPending} onOpenSection={openFinding}
+        onOpenProposals={() => setTab("proposals")} />)}</ul>
+      {field?.certainty === "defined" && field.source_kind === "ai_suggestion" && !readOnly && !save.isPending &&
+        <button className="btn-secondary mt-2" onClick={() => updateField(fieldKey, { ...field, certainty: "hypothesis", editor_approved: false })}>
+          Отметить как гипотезу
+        </button>}
+    </div>;
+  };
+
   const updateField = (fkey: string, f: PassportField) => {
     if (!local || !v) return;
     const passport = {
@@ -437,6 +465,9 @@ function PersonaEditor({ id }: { id: string }) {
           <button
             key={s.key}
             onClick={() => {
+              const first = report?.issues.filter(issue => issue.severity !== "info")
+                .flatMap(issue => [issue.fix_field_path, ...issue.field_paths]).find(path => path?.startsWith(s.key + "."));
+              if (first) setFinding(first);
               setSection(s.key);
               setDrawer(null);
             }}
@@ -447,23 +478,18 @@ function PersonaEditor({ id }: { id: string }) {
             )}
           >
             <span className="w-4 font-mono text-[11px] text-muted">{i + 1}</span>
-            <span className="min-w-0 flex-1 leading-snug">{s.title}</span>
-            {(secIssues[s.key] ?? 0) > 0 && (
-              <span className="rounded-full bg-warning/15 px-1.5 text-[10px] font-bold text-warning" title="Замечания актуальной проверки целостности">
-                {`Замечаний: ${secIssues[s.key]}`}
+            <span className="min-w-0 flex-1 leading-snug">{s.title}
+              <span className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-xs">
+                {st && <span className="text-muted">Заполнено {st.filled}/{st.total}</span>}
+                {!!st?.hypotheses && <span className="text-muted">Гипотез: {st.hypotheses}</span>}
+                {!!secIssues[s.key] && <span className="font-semibold text-warning">Замечаний: {secIssues[s.key]}</span>}
               </span>
-            )}
-            {st && (
-              <span className={clsx("font-mono text-[11px]", st.filled === st.total ? "text-success" : "text-muted")} title={`Заполнено ${st.filled} из ${st.total}; гипотез: ${st.hypotheses}`}>
-                {st.filled}/{st.total}
-                {st.hypotheses > 0 && <span className="text-warning"> · Гипотез: {st.hypotheses}</span>}
-              </span>
-            )}
+            </span>
           </button>
         );
       })}
       <p className="px-2 pt-3 text-[11px] leading-relaxed text-muted">
-        Дробь показывает заполненность. Гипотеза сама по себе не означает противоречия.
+        Гипотеза сама по себе не означает противоречия.
       </p>
     </nav>
   );
@@ -694,11 +720,19 @@ function PersonaEditor({ id }: { id: string }) {
           <div className="min-w-0 space-y-4">
             <EditorLoadState resource="версию паспорта" query={version} empty={local ? undefined : "Версия паспорта отсутствует"} />
             {v && local && <>
-              {readAll && !readOnly && !dirty && !local.portrait?.text && legend && (
+              {readAll && !readOnly && !dirty && (candidate ? (
+                <button className="btn-primary w-full" onClick={() => {setPickedRun(candidate.id); setTab("profile");}}>
+                  Посмотреть готовый паспорт
+                </button>
+              ) : (!local.portrait?.text || local.portrait.text.trim() === legend?.trim()) && legend && (
                 <button className="btn-secondary w-full" onClick={() => setTab("profile")}>
                   <Sparkles size={16} />Собрать паспорт из легенды
                 </button>
-              )}
+              ))}
+              {!!report?.issues.some(i => i.severity !== "info") &&
+                <a className="block rounded-ui bg-warning/10 px-4 py-3 text-sm font-semibold text-warning" href="#studio-issues">
+                  Замечаний по паспорту · {report.issues.filter(i => i.severity !== "info").length} → К исправлениям
+                </a>}
               <StudioPortrait key={"portrait-" + v.id} passport={local} saved={v.passport} legend={legend} readOnly={readOnly} onChange={updatePassport} />
               <button className="btn-secondary w-full justify-between" onClick={() => setTab("passport")}>
                 Расширенный паспорт <span className="text-sm text-muted">Разделов · {sch.sections.length}</span>
@@ -762,7 +796,9 @@ function PersonaEditor({ id }: { id: string }) {
                   <p className="mt-1 text-sm text-muted">{sec.description}</p>
                 </div>
                 {sec.fields.map((f) => (
-                  <div key={f.key} id={"passport-field-" + sec.key + "." + f.key}><FieldEditor
+                  <div key={f.key} className="scroll-mt-24" id={"passport-field-" + sec.key + "." + f.key}>
+                    {fieldWarnings(sec.key + "." + f.key)}
+                    <FieldEditor
                     sectionKey={sec.key}
                     meta={f}
                     schema={sch}
@@ -782,7 +818,9 @@ function PersonaEditor({ id }: { id: string }) {
                     Развёрнутое описание раздела
                   </label>
                   <p className="mb-2 mt-0.5 text-xs text-muted">Нарратив дополняет структурированные поля. Не превращайте неизвестное в факт.</p>
-                  <div id={"passport-field-" + sec.key + ".narrative"}><textarea
+                  <div className="scroll-mt-24" id={"passport-field-" + sec.key + ".narrative"}>
+                    {fieldWarnings(sec.key + ".narrative")}
+                    <textarea
                     id="narrative"
                     className="input min-h-[180px] resize-y leading-relaxed"
                     value={local.sections[sec.key].narrative}

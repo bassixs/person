@@ -125,7 +125,7 @@ export function FieldEditor({
     >
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <label htmlFor={id} className="mr-auto text-sm font-semibold text-fg">
-          {meta.label}
+          {path === "limits.provenance_notes" ? "Что известно из легенды и что добавлено" : meta.label}
         </label>
         {!isEmpty && (
           <span className={clsx("chip text-[11px]", SOURCE_TONE[field.source_kind])} title="Происхождение значения (определяется сервером)">
@@ -133,6 +133,7 @@ export function FieldEditor({
           </span>
         )}
       </div>
+      {path === "limits.provenance_notes" && <p className="mb-3 text-sm text-muted">Здесь объясняется, откуда взялись детали биографии. Статус этой заметки не меняет статус других полей.</p>}
       <div className="mb-3 grid w-full max-w-sm grid-cols-3 rounded-ui border border-line-strong bg-surface p-0.5" role="radiogroup" aria-label={`Определённость: ${meta.label}`}>
           {(["defined", "hypothesis", "unknown"] as Certainty[]).map((c) => (
             <button
@@ -188,14 +189,14 @@ export function FieldEditor({
             disabled={readOnly || isEmpty}
             onChange={(e) => onChange({ ...field, editor_approved: e.target.checked })}
           />
-          Подтверждено редактором
+          Редактор принял формулировку
         </label>
         <button type="button" className="inline-flex min-h-8 items-center gap-1.5 font-medium text-fg-soft hover:text-fg" onClick={() => setShowDeps((v) => !v)} aria-expanded={showDeps} aria-controls={`${id}-dependencies`}>
           <Link2 className="h-3.5 w-3.5" />
-          Связи: {field.dependencies.length}
+          Связанные поля ({field.dependencies.length})
           <ChevronDown className={clsx("h-5 w-5", showDeps && "rotate-180")} aria-hidden />
         </button>
-        {field.certainty === "hypothesis" && <span className="text-warning">Гипотеза — не используется как установленный факт</span>}
+        {field.certainty === "hypothesis" && <span className="text-warning">Это предположение. Согласие с формулировкой не делает его фактом.</span>}
       </div>
 
       <div id={`${id}-dependencies`}>

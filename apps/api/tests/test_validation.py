@@ -510,3 +510,69 @@ def test_nonfinal_roles_keep_main_fallback(monkeypatch):
     assert model_for("interview") == model_for("check") == "main"
     monkeypatch.setattr(settings, "llm_model_check", "check")
     assert model_for("check") == "check" and model_for("interview") == "main"
+
+
+def test_apply_selected_report_fixes_atomically(client_for, ai):
+    api = client_for("ed@example.org", ["editor"])
+    pid = _persona(api)["id"]
+    root = f"/api/v1/personas/{pid}"
+
+    def report(suffix):
+        return {
+            "issues": [
+                {
+                    **CRITICAL["issues"][0],
+                    "title": key,
+                    "field_paths": ["legend." + key],
+                    "fix": {"field_path": "legend." + key, "value": key + suffix},
+                }
+                for key in ("occupation", "geography", "life_situation")
+            ]
+        }
+
+    llm = ai(report("1"), report("2"))
+    first = _run(api, pid, "check")
+    for item in first["issues"]:
+        if item["title"] != "occupation":
+            continue
+        pr = api.post(f"{root}/validations/{first['id']}/issues/{item['id']}/propose").json()
+        saved = api.post(
+            f"{root}/proposals/{pr['id']}/accept",
+            json={"expected_revision": _draft(api, pid)["revision"]},
+        )
+        assert saved.status_code == 200
+        break
+    second = _run(api, pid, "check")
+    other = next(i for i in second["issues"] if i["title"] == "geography")
+    pr = api.post(f"{root}/validations/{second['id']}/issues/{other['id']}/propose").json()
+    assert (
+        api.post(
+            f"{root}/proposals/{pr['id']}/accept",
+            json={"expected_revision": _draft(api, pid)["revision"]},
+        ).status_code
+        == 200
+    )
+    last = ai(report("3"))
+    run = _run(api, pid, "check")
+    path = f"{root}/validations/{run['id']}/apply-fixes"
+    before = _draft(api, pid)
+    ids = {i["title"]: i["id"] for i in run["issues"]}
+    body = {"issue_ids": list(ids.values()), "expected_revision": before["revision"]}
+    assert api.post(path, json=body).status_code == 409
+    assert _draft(api, pid)["passport"] == before["passport"]
+    assert all(
+        not i["proposal_id"] for i in api.get(f"{root}/validations/{run['id']}").json()["issues"]
+    )
+    body["issue_ids"] = [ids["occupation"], ids["geography"]]
+    assert api.post(path, json={**body, "expected_revision": 999}).status_code == 409
+    response = api.post(path, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"revision": before["revision"] + 1, "applied": 2}
+    assert api.post(path, json=body).status_code == 409
+    draft = _draft(api, pid)
+    for key in ("occupation", "geography"):
+        field = draft["passport"]["sections"]["legend"]["fields"][key]
+        assert field["value"] == key + "3"
+        assert field["source_kind"] == "ai_suggestion" and field["certainty"] == "hypothesis"
+    assert len(llm.calls) == 2
+    assert len(last.calls) == 1

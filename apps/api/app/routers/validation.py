@@ -7,11 +7,12 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app import jobs
 from app.deps import DB, CurrentUser, Principal
-from app.errors import not_found
+from app.errors import ApiError, not_found
 from app.models import Persona, PersonaVersion, ValidationIssue, ValidationRun
 from app.rbac import Perm
 from app.schemas import (
@@ -22,6 +23,7 @@ from app.schemas import (
     ValidationStartIn,
 )
 from app.services import personas as psvc
+from app.services import proposals
 from app.services import validation as vsvc
 
 router = APIRouter(prefix="/personas", tags=["validation"])
@@ -94,6 +96,7 @@ def propose_fix(
 ):
     persona = _persona(db, p, persona_id)
     p.require(Perm.PERSONA_EDIT)
+    jobs.lock_persona(db, persona)
     issue = db.get(ValidationIssue, issue_id)
     if issue is None or issue.run_id != run_id:
         raise not_found("Замечание")
@@ -142,3 +145,40 @@ def consistency(persona_id: UUID, db: DB, p: CurrentUser) -> SignalOut:
         model=sig.model,
         content_hash=sig.content_hash,
     )
+
+
+class ReportFixes(BaseModel):
+    expected_revision: int = Field(ge=1)
+    issue_ids: list[UUID] = Field(min_length=1, max_length=30)
+
+
+@router.post("/{persona_id}/validations/{run_id}/apply-fixes")
+def apply_fixes(
+    persona_id: UUID, run_id: UUID, body: ReportFixes, db: DB, p: CurrentUser, request: Request
+) -> dict[str, int]:
+    persona = _persona(db, p, persona_id)
+    p.require(Perm.PERSONA_EDIT)
+    draft = jobs.persona_draft(db, persona)
+    run = db.get(ValidationRun, run_id)
+    if run is None or run.persona_id != persona.id:
+        raise not_found("Проверка")
+    if run.status != "done" or run.version_id != draft.id or run.content_hash != draft.content_hash:
+        raise ApiError(409, "run_outdated", "Паспорт изменился после проверки.")
+    issues = db.scalars(
+        select(ValidationIssue)
+        .where(
+            ValidationIssue.run_id == run.id,
+            ValidationIssue.id.in_(body.issue_ids),
+            ValidationIssue.severity != "info",
+        )
+        .order_by(ValidationIssue.id)
+    ).all()
+    if len(issues) != len(body.issue_ids):
+        raise ApiError(409, "invalid_selection", "Проверьте выбранные замечания.")
+    changes = [vsvc.propose_fix(db, p, persona, issue, request) for issue in issues]
+    version = proposals.accept_report(
+        db, p, persona, draft, changes, body.expected_revision, request
+    )
+    result = {"revision": version.revision, "applied": len(changes)}
+    jobs.commit(db)
+    return result
