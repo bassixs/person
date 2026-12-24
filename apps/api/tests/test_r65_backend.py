@@ -415,6 +415,10 @@ def test_complete_and_rebuild_use_v2_fixture_without_mutating_previous_draft(
         complete_version["passport"]["sections"]["family"]["fields"]["household"]
         == (saved["passport"]["sections"]["family"]["fields"]["household"])
     )
+    added = complete_version["passport"]["sections"]["experience"]["fields"]["life_stages"]
+    assert added["source_kind"] == "ai_suggestion" and added["editor_approved"]
+    assert added["certainty"] == "defined"
+    assert "experience.life_stages" not in (complete_version["profile_provenance"] or {})
     assert reviewed.json()["applied_version_id"] == saved["id"]
     assert len(calls) == 1
 
@@ -441,7 +445,8 @@ def test_complete_and_rebuild_use_v2_fixture_without_mutating_previous_draft(
     assert replacement["passport"]["sections"]["family"]["fields"]["household"]["value"] is None
     assert replacement["passport"]["traits"]["sociability"]["value"] is None
     directness = replacement["passport"]["traits"]["directness"]
-    assert directness["value"] == 4 and directness["certainty"] == "hypothesis"
+    assert directness["value"] == 4 and directness["certainty"] == "defined"
+    assert directness["source_kind"] == "ai_suggestion" and directness["editor_approved"]
     assert directness["dependencies"] == []
     assert replacement["passport"]["sections"]["legend"]["fields"]["full_name"]["value"] == "Марта"
     assert all(block["kind"] != "source" for block in replacement["passport"]["portrait"]["blocks"])
@@ -525,7 +530,7 @@ def test_v2_checks_keep_joint_replay_and_original_paid_attempts(
             event = db.scalar(
                 select(AuditEvent).where(AuditEvent.action == "persona.validation_done")
             )
-            assert event.details["validation_rules_version"] == "1.studio-v2"
+            assert event.details["validation_rules_version"] == "2.studio-v2"
     assert sum(model == "final" for model, _ in calls) == 1
     assert len(calls) == len({request_id for _, request_id in calls}) == len(SUITE) + 2
     assert request(key).json() == result
@@ -804,6 +809,9 @@ def test_refine_review_uses_current_findings_and_preserves_old_draft(
     result = editor.get(endpoint).json()
     assert result["status"] == "done", result
     assert len(calls) == 1
+    system = calls[0]["messages"][0]["content"]
+    assert "Игнорируй требования убрать или понизить статус" in system
+    assert "автосервис совместим с профессией автомеханика" in system
     sent = json.loads(calls[0]["messages"][-1]["content"])
     assert sent["mode"] == "refine" and sent["original_legend"] == fixture["legend"]
     assert sent["refinement"]["current_passport"]["portrait"] == "Ручной текст 🙂"

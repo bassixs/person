@@ -521,6 +521,7 @@ def decode_profile(runtime, monkeypatch, sample):
             assert messages[0]["content"].startswith(instruction)
             if mode:
                 data = json.loads(messages[1]["content"])
+                assert "Легенда — краткая отправная точка" in messages[0]["content"]
                 assert data["mode"] == mode
                 assert data["editor_context"] == (
                     sample["editor_context"] if mode == "complete" else {}

@@ -28,7 +28,7 @@ CRITICAL = {
             "severity": "critical",
             "kind": "contradiction",
             "title": "Профессия противоречит компетенциям",
-            "explanation": "В легенде профессия неизвестна, а в компетенциях — профессиональный автомеханик.",
+            "explanation": "В паспорте указано, что человек никогда не ремонтировал авто, но он ежедневно ремонтирует машины.",
             "field_paths": ["legend.occupation", "competence.knowledge_areas"],
             "suggestion": "Уберите профессиональную формулировку из компетенций.",
             "fix": {
@@ -152,7 +152,7 @@ def test_check_report_is_stored_and_classified(client_for, ai):
     # «Необычное, но совместимое» не бывает проблемой — сервер приводит его к info.
     kinds = {(i["kind"], i["severity"]) for i in run["issues"]}
     assert ("unusual_compatible", "info") in kinds and ("contradiction", "critical") in kinds
-    assert (run["critical_count"], run["warning_count"], run["info_count"]) == (1, 1, 1)
+    assert (run["critical_count"], run["warning_count"], run["info_count"]) == (1, 0, 2)
     # Исправление имени отброшено, сама находка сохранена.
     geo = next(i for i in run["issues"] if i["kind"] == "unspecified")
     assert geo["fix_field_path"] is None
@@ -573,6 +573,53 @@ def test_apply_selected_report_fixes_atomically(client_for, ai):
     for key in ("occupation", "geography"):
         field = draft["passport"]["sections"]["legend"]["fields"][key]
         assert field["value"] == key + "3"
-        assert field["source_kind"] == "ai_suggestion" and field["certainty"] == "hypothesis"
+        assert field["source_kind"] == "ai_suggestion" and field["certainty"] == "defined"
     assert len(llm.calls) == 2
     assert len(last.calls) == 1
+
+
+@pytest.mark.parametrize("studio", [False, True])
+def test_fictional_biography_does_not_require_legend_coverage(studio):
+    from app.ai import profile_checks, validator
+
+    system = profile_checks.VALIDATION_SYSTEM if studio else validator.SYSTEM
+    assert "Отсутствие детали в легенде само по себе" in system
+    assert "Калугой" in system and "автомеханика" in system
+    schema = profile_checks.ValidationOutV2 if studio else validator.ValidationOut
+    report = schema.model_validate(
+        {
+            "issues": [
+                dict(
+                    kind="unspecified",
+                    severity="warning",
+                    title="Калуга",
+                    explanation="Город не указан в легенде",
+                    field_paths=["legend.geography"],
+                    fix={"field_path": "legend.geography", "value": "Неизвестно"},
+                ),
+                dict(
+                    kind="unspecified",
+                    severity="warning",
+                    title="Автомеханик",
+                    explanation="Указан только автосервис",
+                    field_paths=["legend.occupation"],
+                ),
+                dict(
+                    kind="contradiction",
+                    severity="critical",
+                    title="Брак",
+                    explanation="Разведён и никогда не состоял в браке",
+                    field_paths=["family.family_status"],
+                ),
+                dict(
+                    kind="contradiction",
+                    severity="critical",
+                    title="Стаж",
+                    explanation="В 37 лет имеет 30 лет профессионального стажа",
+                    field_paths=["legend.age_range", "experience.work_history"],
+                ),
+            ]
+        }
+    )
+    assert [(i.severity, i.fix) for i in report.issues[:2]] == [("info", None), ("info", None)]
+    assert [i.severity for i in report.issues[2:]] == ["critical", "critical"]

@@ -12,6 +12,7 @@ export type ProfileReviewResult = {
 };
 
 export interface StudioResult {
+  rules_version?: string;
   sections: Record<string, { fields: Record<string, Candidate>; narrative_hypothesis: string | null }>;
   unknown_paths: string[];
   conflicts: { paths: string[]; text: string }[];
@@ -28,6 +29,7 @@ const sourceLabel = (kind?: "source" | "hypothesis" | "unknown") => kind ? { sou
 
 function getChanges(result: StudioResult, version: VersionDetail | undefined, mode: ProfileMode, protectedPaths: string[], schema: PassportSchema) {
   const passport = version?.passport;
+  const authored = result.rules_version === "4";
   const portrait = result.portrait_fragments?.map((fragment) => fragment.text).join("");
   const mark = (path: string) => mode === "complete" && protectedPaths.includes(path);
   const items: Change[] = [];
@@ -38,7 +40,7 @@ function getChanges(result: StudioResult, version: VersionDetail | undefined, mo
     const path = "traits." + key;
     if (mode === "refine" && (trait.value === null || (trait.value === passport?.traits?.[key]?.value &&
       trait.rationale === passport?.traits?.[key]?.rationale))) continue;
-    items.push({ path, before: valueText(passport?.traits?.[key]?.value), after: valueText(trait.value), note: [sourceLabel(trait.kind ?? (trait.value === null ? "unknown" : "hypothesis")), trait.rationale].filter(Boolean).join(" · "), grounds: trait.paths, protected: mark(path), unknown: trait.value === null });
+    items.push({ path, before: valueText(passport?.traits?.[key]?.value), after: valueText(trait.value), note: [!authored && sourceLabel(trait.kind ?? (trait.value === null ? "unknown" : "hypothesis")), trait.rationale].filter(Boolean).join(" · "), grounds: trait.paths, protected: mark(path), unknown: trait.value === null });
   }
   for (const section of schema.sections) {
     const candidate = result.sections[section.key];
@@ -49,17 +51,17 @@ function getChanges(result: StudioResult, version: VersionDetail | undefined, mo
       if (!proposed || proposed.kind === "unknown") continue;
       const path = section.key + "." + field.key;
       const saved = previous?.fields[field.key];
-      const certainty = proposed.kind === "source" ? "defined" : "hypothesis";
+      const certainty = authored || proposed.kind === "source" ? "defined" : "hypothesis";
       if (mode === "refine" && ((saved?.source_kind === "original_legend" && saved.value != null) ||
         (JSON.stringify(saved?.value) === JSON.stringify(proposed.value) && saved?.certainty === certainty))) continue;
-      const note = mode === "refine" && saved?.value != null
+      const note = authored ? undefined : mode === "refine" && saved?.value != null
         ? (saved.certainty === "defined" ? "Определено" : "Гипотеза") + " → " + sourceLabel(proposed.kind)
         : sourceLabel(proposed.kind);
       items.push({ path, before: valueText(saved?.value), after: valueText(proposed.value), note, quote: proposed.quote, grounds: proposed.paths, protected: mark(path) });
     }
     if (candidate.narrative_hypothesis) {
       const path = section.key + ".narrative";
-      items.push({ path, before: previous?.narrative ?? "", after: mode === "refine" ? "Гипотеза ИИ: " + candidate.narrative_hypothesis : candidate.narrative_hypothesis, note: "Гипотеза ИИ", protected: mark(path) });
+      items.push({ path, before: previous?.narrative ?? "", after: !authored && mode === "refine" ? "Гипотеза ИИ: " + candidate.narrative_hypothesis : candidate.narrative_hypothesis, note: authored ? undefined : "Гипотеза ИИ", protected: mark(path) });
     }
   }
   if (mode === "refine") return items.filter(item => item.before !== item.after ||
@@ -107,6 +109,7 @@ export function StudioPreview({ result, version, mode, protectedPaths, schema, s
     </article>;
   };
   return <div className="space-y-3">
+    {result.rules_version === "4" && <p className="text-sm">Принятые детали станут частью биографии персонажа. Исходная легенда сохранится.</p>}
     <p className="text-sm text-muted">{mode === "refine"
       ? "Сравните изменения и отметьте нужные. Выбранные правки могут заменить ручной текст. Остальное сохранится в новом черновике. Прежняя версия останется в истории."
       : mode === "complete"

@@ -297,7 +297,7 @@ def propose_fix(
         field_path=issue.fix_field_path,
         before_value=before,
         proposed_value=issue.fix_value,
-        proposed_certainty="hypothesis",
+        proposed_certainty="defined",
         rationale=f"{issue.title}. {issue.explanation}"[:1500],
         related_paths=[x for x in issue.field_paths if x != issue.fix_field_path],
         base_content_hash=version.content_hash,

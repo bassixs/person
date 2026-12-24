@@ -361,7 +361,7 @@ it("не дублирует описание, показывает пробле�
   fireEvent.click(screen.getByRole("button", { name: /Расширенный паспорт/ }));
   const field = within(document.getElementById("passport-field-legend.occupation")!);
   expect(field.getByText("Уточнить occupation")).toBeVisible();
-  expect(field.getByText("Отметить как гипотезу")).toBeVisible();
+  expect(field.getByText("Сведения о поле")).toBeVisible();
 });
 
 it("уточняет только выбранные статусы без замены текста и скрывает прежние замечания", async () => {
@@ -381,7 +381,10 @@ it("уточняет только выбранные статусы без за�
       : json({ ...version, passport });
     return original(url, opts);
   });
-  fireEvent.click((await screen.findAllByRole("button", { name: "Выбрать гипотезы" })).at(-1)!);
+  expect(await screen.findByText("Противоречий не найдено")).toBeVisible();
+  expect(screen.getByText("Выбрать гипотезы")).not.toBeVisible();
+  fireEvent.click(screen.getByText(/Наблюдения без противоречий/));
+  fireEvent.click(await screen.findByRole("button", { name: "Выбрать гипотезы" }));
   const dialog = within(await screen.findByRole("dialog"));
   const choices = dialog.getAllByRole("checkbox");
   expect(choices).toHaveLength(2);

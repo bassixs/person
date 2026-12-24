@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from app.config import get_settings
 
-VALIDATION_RULES_VERSION = "1"
+VALIDATION_RULES_VERSION = "2"
 LAB_SCORING_VERSION = "1"
 
 

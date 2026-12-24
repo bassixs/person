@@ -147,7 +147,7 @@ def is_profile_v2_step(stage: str, schema_version: object) -> bool:
     return (
         stage == "persona-profile"
         and isinstance(schema_version, str)
-        and re.fullmatch(r"3\.[0-9a-f]{64}", schema_version) is not None
+        and re.fullmatch(r"[34]\.[0-9a-f]{64}", schema_version) is not None
     )
 
 

@@ -3,7 +3,7 @@ import { TRAITS, traitKeys, withStudioFields } from "../../lib/passport";
 import { useState } from "react";
 import { Pencil, MessageCircle, Heart, Users, Smile, Zap, Compass, Handshake, Activity } from "lucide-react";
 
-export const PORTRAIT_KIND = { source: "Из исходного описания", hypothesis: "Гипотеза ИИ", editor: "Ручной текст" };
+export const PORTRAIT_KIND = { source: "Из исходного описания", hypothesis: "Авторское дополнение ИИ", editor: "Ручной текст" };
 const traitSource = { original_legend: "Из исходного описания", ai_suggestion: "Предложение ИИ", editor: "Ручная правка" };
 
 const scales = {
@@ -58,17 +58,13 @@ export function StudioPortrait({ passport, saved, legend, readOnly, onChange }: 
             onChange(next);
           }} />
       }
-      {portraitChanged && <p className="text-sm text-muted">После сохранения сервер уточнит происхождение изменённых фрагментов.</p>}
-      {(!portraitChanged && whole || sameLegend) && <p className="text-xs text-muted">
-        {[!portraitChanged && whole && PORTRAIT_KIND[blocks[0].kind], sameLegend && "Текст совпадает с исходной легендой"].filter(Boolean).join(" · ")}
-      </p>}
-      {!portraitChanged && !whole && !!blocks.length && <details className="rounded-ui border border-line px-3">
-        <summary className="disclosure text-sm font-semibold">Происхождение фрагментов</summary>
-        <ol className="space-y-3 pb-3">{blocks.map((block, index) => <li key={index} className="border-l-2 border-line-strong pl-3 text-sm">
-          <span className="font-semibold">{PORTRAIT_KIND[block.kind]}</span>
-          <p className="whitespace-pre-wrap break-words">{text.slice(block.start, block.end)}</p>
-          {!!block.paths.length && <p className="mt-1 text-xs text-muted">Основания находятся в полях паспорта.</p>}
-        </li>)}</ol>
+      {!portraitChanged && !!blocks.length && <details className="text-sm text-muted">
+        <summary className="disclosure cursor-pointer text-xs">Происхождение фрагментов</summary>
+        {whole ? <p className="py-2">{PORTRAIT_KIND[blocks[0].kind]}</p> :
+          <ol className="space-y-3 py-3">{blocks.map((block, index) => <li key={index} className="border-l-2 border-line-strong pl-3">
+            <span className="font-semibold">{PORTRAIT_KIND[block.kind]}</span>
+            <p className="whitespace-pre-wrap break-words">{text.slice(block.start, block.end)}</p>
+          </li>)}</ol>}
       </details>}
       {legend && !sameLegend && <details className="rounded-ui border border-line px-3">
         <summary className="disclosure text-sm font-semibold">Исходное описание</summary>

@@ -26,12 +26,15 @@ describe("FieldEditor", () => {
 
   it("выбор «Неизвестно» очищает значение и снимает подтверждение", () => {
     const onChange = setup({ ...unknown, value: "Фермер", certainty: "hypothesis", editor_approved: true });
+    fireEvent.click(screen.getByText("Сведения о поле"));
     fireEvent.click(screen.getByRole("radio", { name: "Неизвестно" }));
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ value: null, certainty: "unknown", editor_approved: false }));
   });
 
   it("для пустого поля нельзя выбрать «Определено» или «Гипотеза»", () => {
     setup(unknown);
+    expect(screen.getByText("Сведения о поле").parentElement).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("Сведения о поле"));
     expect(screen.getByRole("radio", { name: "Определено" })).toBeDisabled();
     expect(screen.getByRole("radio", { name: "Гипотеза" })).toBeDisabled();
   });

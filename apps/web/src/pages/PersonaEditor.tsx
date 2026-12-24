@@ -43,7 +43,7 @@ import { StudioChecks } from "../components/persona/StudioChecks";
 import { ProfileTab, type ProfileRun } from "../components/persona/Profile";
 import { InterviewTab, ProposalsTab } from "../components/persona/AiWork";
 import { LabStatusBlock, LabTab, useLab } from "../components/persona/Lab";
-import { IssueCard, FinalCheckBlock, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
+import { IssueCard, FinalCheckBlock, isConflict, issuesBySection, latest, SignalChip, useStartValidation, useValidations, ValidationCard } from "../components/persona/Validation";
 import { Modal, PersonaAvatar, PersonaCover, StatusBadge } from "../components/ui";
 import { sectionStats, TRAITS, traitKeys } from "../lib/passport";
 import { ACTION_LABEL, fmtDateTime, VERSION_STATE_LABEL } from "../lib/format";
@@ -446,19 +446,13 @@ function PersonaEditor({ id }: { id: string }) {
   };
   const fieldWarnings = (path: string) => {
     if (!report || !v) return null;
-    const issues = report.issues.filter(item => item.severity !== "info" &&
+    const issues = report.issues.filter(item => isConflict(item) &&
       (item.field_paths.includes(path) || item.fix_field_path === path));
     if (!issues.length) return null;
-    const [sectionKey, fieldKey] = path.split(".");
-    const field = local?.sections[sectionKey]?.fields[fieldKey];
     return <div className="mb-2 rounded-ui border-l-4 border-warning bg-warning/5 p-2">
       <ul className="space-y-2">{issues.map(issue => <IssueCard key={issue.id} issue={issue} run={report}
         persona={p} sch={sch} version={v} canEdit={!readOnly && !save.isPending} onOpenSection={openFinding} onHypotheses={markHypotheses}
         onOpenProposals={() => setTab("proposals")} />)}</ul>
-      {field?.certainty === "defined" && field.source_kind === "ai_suggestion" && !readOnly && !save.isPending &&
-        <button className="btn-secondary mt-2" onClick={() => updateField(fieldKey, { ...field, certainty: "hypothesis", editor_approved: false })}>
-          Отметить как гипотезу
-        </button>}
     </div>;
   };
 
@@ -485,7 +479,7 @@ function PersonaEditor({ id }: { id: string }) {
           <button
             key={s.key}
             onClick={() => {
-              const first = report?.issues.filter(issue => issue.severity !== "info")
+              const first = report?.issues.filter(isConflict)
                 .flatMap(issue => [issue.fix_field_path, ...issue.field_paths]).find(path => path?.startsWith(s.key + "."));
               if (first) setFinding(first);
               setSection(s.key);
@@ -501,16 +495,12 @@ function PersonaEditor({ id }: { id: string }) {
             <span className="min-w-0 flex-1 leading-snug">{s.title}
               <span className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-xs">
                 {st && <span className="text-muted">Заполнено {st.filled}/{st.total}</span>}
-                {!!st?.hypotheses && <span className="text-muted">Гипотез: {st.hypotheses}</span>}
                 {!!secIssues[s.key] && <span className="font-semibold text-warning">Замечаний: {secIssues[s.key]}</span>}
               </span>
             </span>
           </button>
         );
       })}
-      <p className="px-2 pt-3 text-[11px] leading-relaxed text-muted">
-        Гипотеза сама по себе не означает противоречия.
-      </p>
     </nav>
   );
 
@@ -749,9 +739,9 @@ function PersonaEditor({ id }: { id: string }) {
                   <Sparkles size={16} />Собрать паспорт из легенды
                 </button>
               ))}
-              {!!report?.issues.some(i => i.severity !== "info") &&
+              {!!report?.issues.some(isConflict) &&
                 <a className="block rounded-ui bg-warning/10 px-4 py-3 text-sm font-semibold text-warning" href="#studio-issues">
-                  Замечаний по паспорту · {report.issues.filter(i => i.severity !== "info").length} → К исправлениям
+                  Замечаний по паспорту · {report.issues.filter(isConflict).length} → К исправлениям
                 </a>}
               <StudioPortrait key={"portrait-" + v.id} passport={local} saved={v.passport} legend={legend} readOnly={readOnly} onChange={updatePassport} />
               <button className="btn-secondary w-full justify-between" onClick={() => setTab("passport")}>

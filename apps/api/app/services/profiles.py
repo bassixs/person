@@ -360,6 +360,7 @@ def _refinement(
         "current_passport": values,
         "issues": [
             dict(
+                kind=i.kind,
                 severity=i.severity,
                 title=i.title,
                 explanation=i.explanation,
@@ -644,6 +645,9 @@ def apply(
     previous = Passport.model_validate(version.passport)
     passport = previous.model_copy(deep=True)
     rebuild = data.mode == "rebuild"
+    # An explicit review establishes fictional details, never a new documentary source.
+    # Preserve the acceptance contract of previews generated under older rules.
+    authored = data.mode is not None and data.rules_version == "4"
     if rebuild:
         passport = empty_passport()
         passport.sections["legend"].fields["full_name"] = previous.sections["legend"].fields[
@@ -677,7 +681,7 @@ def apply(
                 continue
             field = path.split(".", 1)[1]
             if isinstance(suggestion, str):
-                narrative = "Гипотеза ИИ: " + suggestion
+                narrative = suggestion if authored else "Гипотеза ИИ: " + suggestion
                 if passport.sections[section].narrative == narrative:
                     continue
                 passport.sections[section].narrative = narrative
@@ -705,7 +709,9 @@ def apply(
                     continue
                 proposed = PassportField(
                     value=suggestion.value,
-                    certainty="defined" if suggestion.kind == "source" else "hypothesis",
+                    certainty="defined"
+                    if authored or suggestion.kind == "source"
+                    else "hypothesis",
                     source_kind="original_legend"
                     if suggestion.kind == "source"
                     else "ai_suggestion",
@@ -769,7 +775,7 @@ def apply(
             proposed_trait = Trait(
                 value=item["value"],
                 rationale=item["rationale"],
-                certainty="hypothesis",
+                certainty="defined" if authored else "hypothesis",
                 editor_approved=True,
                 source_kind="ai_suggestion",
                 dependencies=[dep for dep in item["paths"] if dep in retained and dep != path],

@@ -8,7 +8,7 @@ import { studioPathLabel } from "../../lib/passport";
 import { EditorLoadState } from "../EditorLoadState";
 import { blocksOperationStart, operationBusy, operationError, OperationStatus, pollOperations } from "../OperationStatus";
 import { ReportFixes } from "./ReportFixes";
-import { IssueCard } from "./Validation";
+import { IssueCard, isConflict } from "./Validation";
 import type { ProfileRun } from "./Profile";
 
 type Request = { version_id: string; expected_revision: number };
@@ -123,8 +123,9 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
     reportsByDate.push(final);
     reportsByDate.sort((a, b) => b.created_at.localeCompare(a.created_at));
   }
-  const integrity = !dirty && reportsByDate.find(run => current(run) && run.status === "done" && run.is_current);
-  const problems = integrity ? integrity.issues.filter(issue => issue.severity !== "info") : [];
+  const latestCheck = reportsByDate.find(run => current(run));
+  const integrity = !dirty && latestCheck?.status === "done" && latestCheck.is_current && latestCheck;
+  const problems = integrity ? integrity.issues.filter(isConflict) : [];
   const decision = activation.data?.content_hash === version.content_hash ? activation.data : undefined;
   const reports = useRef<HTMLDetailsElement>(null);
   const check = (allowStart || (allowReplay && pending)) && <button className="btn-primary" disabled={disabled} onClick={() => {
@@ -137,6 +138,11 @@ export function StudioChecks({ persona, onProposals, personaId, version, schema,
       </button>;
   const ready = decision?.version_id === version.id && !activation.error && !dirty && !prevented && !pending && !start.isPending && !decision.blockers.length;
   return <>
+    {integrity && !problems.length && <section className="panel space-y-3 p-4">
+      <p className="font-semibold text-success">Противоречий не найдено</p>
+      {allowStart && onRefine && integrity.issues.some(i => i.severity !== "info") &&
+        <button className="btn-secondary w-full" onClick={() => onRefine(integrity.id)}>Доработать персонажа с ИИ</button>}
+    </section>}
     {integrity && problems.length > 0 && <section id="studio-issues" className="panel scroll-mt-24 space-y-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-semibold">Что требует внимания · {problems.length}</h2>

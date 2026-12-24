@@ -125,34 +125,9 @@ export function FieldEditor({
     >
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <label htmlFor={id} className="mr-auto text-sm font-semibold text-fg">
-          {path === "limits.provenance_notes" ? "Что известно из легенды и что добавлено" : meta.label}
+          {path === "limits.provenance_notes" ? "История дополнений" : meta.label}
         </label>
-        {!isEmpty && (
-          <span className={clsx("chip text-[11px]", SOURCE_TONE[field.source_kind])} title="Происхождение значения (определяется сервером)">
-            {schema.source_kinds[field.source_kind]}
-          </span>
-        )}
       </div>
-      {path === "limits.provenance_notes" && <p className="mb-3 text-sm text-muted">Здесь объясняется, откуда взялись детали биографии. Статус этой заметки не меняет статус других полей.</p>}
-      <div className="mb-3 grid w-full max-w-sm grid-cols-3 rounded-ui border border-line-strong bg-surface p-0.5" role="radiogroup" aria-label={`Определённость: ${meta.label}`}>
-          {(["defined", "hypothesis", "unknown"] as Certainty[]).map((c) => (
-            <button
-              key={c}
-              type="button"
-              role="radio"
-              aria-checked={field.certainty === c}
-              disabled={readOnly || (c !== "unknown" && isEmpty)}
-              onClick={() => setCertainty(c)}
-              className={clsx(
-                "min-h-8 rounded-lg px-1 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed",
-                field.certainty === c ? CERTAINTY_TONE[c] : "text-muted hover:text-fg-soft disabled:text-muted",
-              )}
-            >
-              {schema.certainties[c]}
-            </button>
-          ))}
-      </div>
-
       {meta.type === "tags" ? (
         <TagsInput id={id} value={Array.isArray(field.value) ? field.value : []} onChange={setValue} disabled={readOnly} />
       ) : meta.type === "longtext" ? (
@@ -175,69 +150,99 @@ export function FieldEditor({
         />
       )}
 
-      {provenance && <p className="mt-2 text-sm text-muted">Цитата из исходного описания: «{provenance.quote}»</p>}
       {showSuggestions && isEmpty && (!readOnly || assistance?.busy) && path !== "legend.full_name" && assistance && (
         <FieldSuggestions assistance={assistance} path={path} label={meta.label} schemaLabels={Object.fromEntries(allPaths.map((p) => [p.path, p.label]))} />
       )}
 
-      <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-        <label className="flex items-center gap-1.5 text-muted">
-          <input
-            type="checkbox"
-            className="h-3.5 w-3.5 accent-[rgb(var(--accent))]"
-            checked={field.editor_approved}
-            disabled={readOnly || isEmpty}
-            onChange={(e) => onChange({ ...field, editor_approved: e.target.checked })}
-          />
-          Редактор принял формулировку
-        </label>
-        <button type="button" className="inline-flex min-h-8 items-center gap-1.5 font-medium text-fg-soft hover:text-fg" onClick={() => setShowDeps((v) => !v)} aria-expanded={showDeps} aria-controls={`${id}-dependencies`}>
-          <Link2 className="h-3.5 w-3.5" />
-          Связанные поля ({field.dependencies.length})
-          <ChevronDown className={clsx("h-5 w-5", showDeps && "rotate-180")} aria-hidden />
-        </button>
-        {field.certainty === "hypothesis" && <span className="text-warning">Это предположение. Согласие с формулировкой не делает его фактом.</span>}
-      </div>
-
-      <div id={`${id}-dependencies`}>
-      {showDeps && (
-        <div className="mt-3 space-y-2 border-t border-line pt-3 fade-in">
-          <div className="flex flex-wrap gap-1.5">
-            {field.dependencies.map((d) => (
-              <span key={d} className="chip border-line-strong text-fg-soft">
-                {allPaths.find((p) => p.path === d)?.label ?? d}
-                {!readOnly && (
-                  <button type="button" aria-label="Убрать связь" onClick={() => onChange({ ...field, dependencies: field.dependencies.filter((x) => x !== d) })}>
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </span>
-            ))}
-            {field.dependencies.length === 0 && <span className="text-xs text-muted">Связанных полей нет</span>}
+      <details className="mt-2 text-sm text-muted">
+        <summary className="disclosure cursor-pointer text-xs">Сведения о поле</summary>
+        <div className="pt-2">
+          {!isEmpty && (
+            <span className={clsx("chip text-[11px]", SOURCE_TONE[field.source_kind])} title="Происхождение значения (определяется сервером)">
+              {schema.source_kinds[field.source_kind]}
+            </span>
+          )}
+          {path === "limits.provenance_notes" && <p className="mb-3 text-sm text-muted">Здесь объясняется, откуда взялись детали биографии. Статус этой заметки не меняет статус других полей.</p>}
+          <div className="mb-3 grid w-full max-w-sm grid-cols-3 rounded-ui border border-line-strong bg-surface p-0.5" role="radiogroup" aria-label={`Определённость: ${meta.label}`}>
+              {(["defined", "hypothesis", "unknown"] as Certainty[]).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  role="radio"
+                  aria-checked={field.certainty === c}
+                  disabled={readOnly || (c !== "unknown" && isEmpty)}
+                  onClick={() => setCertainty(c)}
+                  className={clsx(
+                    "min-h-8 rounded-lg px-1 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed",
+                    field.certainty === c ? CERTAINTY_TONE[c] : "text-muted hover:text-fg-soft disabled:text-muted",
+                  )}
+                >
+                  {schema.certainties[c]}
+                </button>
+              ))}
           </div>
-          {!readOnly && (
-            <div className="flex items-center gap-2">
-              <Plus className="h-3.5 w-3.5 text-muted" />
-              <select
-                className="input h-8 py-0 text-xs"
-                value=""
-                aria-label="Добавить связанное поле"
-                onChange={(e) => e.target.value && onChange({ ...field, dependencies: [...field.dependencies, e.target.value].sort() })}
-              >
-                <option value="">Добавить связанное поле…</option>
-                {allPaths
-                  .filter((p) => !field.dependencies.includes(p.path))
-                  .map((p) => (
-                    <option key={p.path} value={p.path}>
-                      {p.label}
-                    </option>
-                  ))}
-              </select>
+
+          {provenance && <p className="mt-2 text-sm text-muted">Цитата из исходного описания: «{provenance.quote}»</p>}
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+            <label className="flex items-center gap-1.5 text-muted">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-[rgb(var(--accent))]"
+                checked={field.editor_approved}
+                disabled={readOnly || isEmpty}
+                onChange={(e) => onChange({ ...field, editor_approved: e.target.checked })}
+              />
+              Редактор принял формулировку
+            </label>
+            <button type="button" className="inline-flex min-h-8 items-center gap-1.5 font-medium text-fg-soft hover:text-fg" onClick={() => setShowDeps((v) => !v)} aria-expanded={showDeps} aria-controls={`${id}-dependencies`}>
+              <Link2 className="h-3.5 w-3.5" />
+              Связанные поля ({field.dependencies.length})
+              <ChevronDown className={clsx("h-5 w-5", showDeps && "rotate-180")} aria-hidden />
+            </button>
+            {field.certainty === "hypothesis" && <span className="text-warning">Этот вариант пока не закреплён в биографии.</span>}
+          </div>
+
+          <div id={`${id}-dependencies`}>
+          {showDeps && (
+            <div className="mt-3 space-y-2 border-t border-line pt-3 fade-in">
+              <div className="flex flex-wrap gap-1.5">
+                {field.dependencies.map((d) => (
+                  <span key={d} className="chip border-line-strong text-fg-soft">
+                    {allPaths.find((p) => p.path === d)?.label ?? d}
+                    {!readOnly && (
+                      <button type="button" aria-label="Убрать связь" onClick={() => onChange({ ...field, dependencies: field.dependencies.filter((x) => x !== d) })}>
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+                {field.dependencies.length === 0 && <span className="text-xs text-muted">Связанных полей нет</span>}
+              </div>
+              {!readOnly && (
+                <div className="flex items-center gap-2">
+                  <Plus className="h-3.5 w-3.5 text-muted" />
+                  <select
+                    className="input h-8 py-0 text-xs"
+                    value=""
+                    aria-label="Добавить связанное поле"
+                    onChange={(e) => e.target.value && onChange({ ...field, dependencies: [...field.dependencies, e.target.value].sort() })}
+                  >
+                    <option value="">Добавить связанное поле…</option>
+                    {allPaths
+                      .filter((p) => !field.dependencies.includes(p.path))
+                      .map((p) => (
+                        <option key={p.path} value={p.path}>
+                          {p.label}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
             </div>
           )}
+          </div>
         </div>
-      )}
-      </div>
+      </details>
     </div>
   );
 }

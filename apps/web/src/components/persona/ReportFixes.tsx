@@ -17,7 +17,7 @@ export function ReportFixes({ run, version, schema, personaId }: {
   const [selected, setSelected] = useState<string[] | null>(null);
   const items = run.issues.flatMap(issue => {
     const path = issue.fix_field_path;
-    if (!path || issue.fix_value == null || issue.severity === "info" || issue.proposal_id) return [];
+    if (!path || issue.fix_value == null || issue.kind !== "contradiction" || issue.severity === "info" || issue.proposal_id) return [];
     const [section, key] = path.split(".");
     const field = version.passport.sections[section]?.fields[key];
     if (field?.source_kind !== "ai_suggestion" || JSON.stringify(field.value) === JSON.stringify(issue.fix_value)) return [];
@@ -41,7 +41,7 @@ export function ReportFixes({ run, version, schema, personaId }: {
       <WandSparkles size={16}/> Исправить · {items.length}
     </button>
     <Modal open={selected !== null} onOpenChange={open => { if (!open && !apply.isPending) setSelected(null); }}
-      title="Исправить черновик" description="Только поля, заполненные ИИ. Новые значения сохранятся как гипотезы. Без оплаты.">
+      title="Исправить черновик" description="Только поля, заполненные ИИ. Выбранные значения станут частью биографии. Без оплаты.">
       {items.map(item => <label key={item.id} className="flex items-start gap-3 border-b border-line py-3">
         <input type="checkbox" className="mt-1 accent-accent" disabled={apply.isPending} checked={selected?.includes(item.id) ?? false}
           onChange={e => setSelected(e.target.checked ? [...(selected ?? []), item.id] : (selected ?? []).filter(id => id !== item.id))} />

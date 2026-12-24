@@ -12,7 +12,7 @@ from app.ai.interviewer import _clip
 from app.ai.persona_profile_v2 import PASSPORT_PATHS
 from app.ai.report_rules import LAB_SCORING_VERSION, VALIDATION_RULES_VERSION
 
-VALIDATION_VERSION = "2.0"
+VALIDATION_VERSION = "2.1"
 SIM_VERSION = "2.0"
 JUDGE_VERSION = "2.0"
 VALIDATION_RULES_V2 = f"{VALIDATION_RULES_VERSION}.studio-v2"
@@ -20,8 +20,9 @@ LAB_SCORING_V2 = f"{LAB_SCORING_VERSION}.studio-v2"
 
 _VALIDATION_RULES = (
     "Сопоставь исходную легенду, цельный портрет, разделы и числовые характеристики. "
-    "Проверь, соответствует ли source дословной легенде и указанным основаниям. "
-    "Содержательный вывод из легенды остаётся гипотезой. Проверь расхождения, когда две "
+    "Оцени согласованность образа в целом. Сведения из легенды и принятые дополнения "
+    "могут сосуществовать. Не делай вывод о недостоверности из технической метки происхождения. "
+    "Проверь расхождения, когда две "
     "характеристики описывают несовместимое поведение в одинаковых условиях; различие между "
     "разными ситуациями допустимо. null означает «не определено». "
     "Не считай пробел критическим. Используй точные пути portrait и traits.<ключ>, "
@@ -48,11 +49,9 @@ class IssueOutV2(validator.IssueOut):
             raise ValueError("Замечание ссылается на неизвестный путь паспорта")
         if self.fix is not None and self.fix.field_path not in self.field_paths:
             self.fix = None
-        if self.kind == "unusual_compatible":
+        if self.kind in ("unusual_compatible", "unspecified"):
             self.severity = "info"
             self.fix = None
-        elif self.kind == "unspecified" and self.severity == "critical":
-            self.severity = "warning"
         return self
 
 

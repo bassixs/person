@@ -65,6 +65,7 @@ test("профиль из легенды сохраняет правки и до
   await passportTab.click();
   await page.getByRole("navigation", { name: "Разделы паспорта" })
     .getByRole("button", { name: /Легенда и биография/ }).click();
+  await page.locator('[id="passport-field-legend.occupation"] summary').filter({ hasText: "Сведения о поле" }).click();
   await expect(page.getByText("Цитата из исходного описания: «Работала библиотекарем»")).toBeVisible();
   await profileTab.click();
 
@@ -83,6 +84,7 @@ test("профиль из легенды сохраняет правки и до
   expect(final.sections.speech).toEqual(first.sections.speech);
 
   await page.getByRole("navigation", { name: "Разделы паспорта" }).getByRole("button", { name: /Легенда и биография/ }).click();
+  await page.locator('[id="passport-field-legend.occupation"] summary').filter({ hasText: "Сведения о поле" }).click();
   await expect(page.getByText(/Цитата из исходного описания:.*библиотекарем/)).toBeVisible();
   await page.getByLabel("Род занятий", { exact: true }).fill("Ручная правка профессии");
   await page.getByRole("button", { name: "Сохранить", exact: true }).click();

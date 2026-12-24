@@ -33,11 +33,15 @@ export function latest(runs: ValidationRun[] | undefined, kind: "check" | "final
 }
 
 /** Количество замечаний (без info) по разделам — для левой навигации. */
+export function isConflict(issue: ValidationIssue) {
+  return issue.severity === "critical" || (issue.kind === "contradiction" && issue.severity === "warning");
+}
+
 export function issuesBySection(run?: ValidationRun) {
   const out: Record<string, number> = {};
   if (!run || run.status !== "done" || !run.is_current) return out;
   for (const i of run.issues) {
-    if (i.severity === "info") continue;
+    if (!isConflict(i)) continue;
     for (const s of new Set([...i.field_paths, i.fix_field_path].filter(Boolean).map((f) => f!.split(".")[0]!))) out[s] = (out[s] ?? 0) + 1;
   }
   return out;
@@ -128,7 +132,7 @@ export function IssueCard({
   onOpenProposals: () => void;
 }) {
   const qc = useQueryClient();
-  const s = SEV[issue.severity];
+  const s = SEV[isConflict(issue) ? issue.severity : "info"];
   const [expanded, setExpanded] = useState(false);
   const [preview, setPreview] = useState(false);
   const matches = !!version && version.id === run.version_id && version?.content_hash === run.content_hash;
@@ -167,7 +171,7 @@ export function IssueCard({
         <div className="min-w-0 flex-1">
           <div className="text-sm font-semibold text-fg">{issue.title}</div>
           <div className={clsx("text-[11px] font-semibold", s.text)}>
-            {clarify ? "Нужно уточнить сведения" : s.label + " · " + KIND[issue.kind]}
+            {clarify ? "Наблюдение из прежней проверки" : s.label + " · " + KIND[issue.kind]}
           </div>
         </div>
       </div>
@@ -266,8 +270,8 @@ export function ValidationCard({
   const check = runs.data?.find((item) => item.is_current && item.kind === "check");
   const blocked = blocksOperationStart(check);
   const outdated = dirty || !run?.is_current || version?.content_hash !== run.content_hash;
-  const problems = run?.issues.filter((i) => i.severity !== "info") ?? [];
-  const infos = run?.issues.filter((i) => i.severity === "info") ?? [];
+  const problems = run?.issues.filter(isConflict) ?? [];
+  const infos = run?.issues.filter(i => !isConflict(i)) ?? [];
 
   return (
     <div className="panel p-4">
@@ -305,7 +309,7 @@ export function ValidationCard({
           {problems.length > 0 && !problems.some(i => i.severity === "critical") && <p className="text-sm text-fg-soft">
             Критических противоречий нет. Предупреждений — {problems.length}. Они сами по себе не мешают активации.
           </p>}
-          {problems.length > 0 && canRun && onRefine && persona.ai_configured && !runs.error &&
+          {run.issues.some(i => i.severity !== "info") && canRun && onRefine && persona.ai_configured && !runs.error &&
             <button className="btn-primary w-full whitespace-normal" onClick={() => onRefine(run.id)}>
               <Sparkles size={16}/> Доработать персонажа с ИИ
             </button>}
@@ -323,10 +327,10 @@ export function ValidationCard({
           )}
           {infos.length > 0 && (
             <details className="text-sm">
-              <summary className="disclosure text-xs text-muted">Учтено, но не проблема · {infos.length}</summary>
+              <summary className="disclosure text-xs text-muted">Наблюдения без противоречий · {infos.length}</summary>
               <ul className="mt-2 space-y-2">
                 {infos.map((i) => (
-                  <IssueCard key={i.id} issue={i} version={version} run={run} persona={persona} sch={sch} canEdit={false} onHypotheses={onHypotheses} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />
+                  <IssueCard key={i.id} issue={i} version={version} run={run} persona={persona} sch={sch} canEdit={canRun && !runs.error && i.kind === "unspecified" && !i.fix_field_path} onHypotheses={onHypotheses} onOpenSection={onOpenSection} onOpenProposals={onOpenProposals} />
                 ))}
               </ul>
             </details>
@@ -367,7 +371,7 @@ export function FinalCheckBlock({ persona, canRun }: { persona: PersonaDetail; c
       {current && (
         <p className={clsx("mt-2 text-sm", final.critical_count ? "text-danger" : "text-muted")}>
           {final.critical_count ? `Критических противоречий: ${final.critical_count}` : "В отчёте нет критических противоречий"}
-          {final.warning_count > 0 && <span className="text-muted"> · уточнить: {final.warning_count}</span>}
+          {final.issues.some(i => isConflict(i) && i.severity === "warning") && <span className="text-muted"> · уточнить: {final.issues.filter(i => isConflict(i) && i.severity === "warning").length}</span>}
         </p>
       )}
       {!final?.operation && final?.status === "failed" && <p className="mt-2 text-sm text-danger">Не удалась: {final.error}</p>}
