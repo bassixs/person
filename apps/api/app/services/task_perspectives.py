@@ -78,8 +78,12 @@ def read_passports(
             )
         )
         fields: dict[str, Any] = {}
-        for section in _LENS_SECTIONS:
+        for section in (*_LENS_SECTIONS, "legend", "experience"):
             for key, field in passport.sections[section].fields.items():
+                if section == "legend" and key != "occupation":
+                    continue
+                if section == "experience" and key not in {"work_history", "hobbies"}:
+                    continue
                 if field.value and field.editor_approved:
                     value = (
                         [item[:120] for item in field.value[:8]]

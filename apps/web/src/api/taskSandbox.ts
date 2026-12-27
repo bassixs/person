@@ -42,7 +42,7 @@ interface Perspectives {
   skill: string; version: string; model: string; rules_version: string;
   shared_focuses: string[];
   evidence_refs: { ref: string; kind: string; object_id: string | null }[];
-  perspectives: { persona_id: string; attention: { focus: string; question: string; information_gap: string | null; evidence: string[] }[] }[];
+  perspectives: { persona_id: string; attention: { focus: string; analysis?: string | null; quote?: string | null; basis?: string[]; question: string; information_gap: string | null; evidence: string[] }[] }[];
 }
 interface Output {
   rules_version: string;

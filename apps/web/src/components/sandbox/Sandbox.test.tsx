@@ -104,3 +104,30 @@ it("останавливает новый запуск при отказе до�
   expect(launch).toBeDisabled();
   expect(submitSandbox).toHaveBeenCalledTimes(1);
 });
+
+it.each([true, false])("показывает анализ и исторические отчёты без повторного запуска (новый формат %s)", async modern => {
+  const question = "Какие измерения попадут в диагностический лист?";
+  vi.mocked(get).mockImplementation(async path => path === "/topics" ? { items: [], total: 0 } : ({
+    ...task, operation: { ...task.operation, state: "done" }, perspective_status: "done",
+    passports: [{ persona_id: "one", version_id: "v", name: "Игорь Давыдов", label: "1.0" }],
+    perspectives: {
+      skill: "persona-analyst", version: "1.0", model: "fixture", rules_version: modern ? "2" : "1",
+      shared_focuses: [], evidence_refs: [{ ref: "E1", kind: "material", object_id: null }],
+      perspectives: [{ persona_id: "one", attention: [{
+        evidence: ["E1"], focus: "evidence", question, information_gap: modern ? question : "Описание процедуры",
+        ...(modern ? { quote: "предварительную смету", analysis: "Механик различает измерение и оценку ремонта.", basis: ["legend.occupation"] } : {}),
+      }] }],
+    },
+  }));
+  setup("/lab/sandbox?trial=run");
+  expect(await screen.findByText(question)).toBeVisible();
+  expect(screen.getAllByText(question, { exact: false })).toHaveLength(1);
+  if (modern) {
+    expect(screen.getByText("«предварительную смету»")).toBeVisible();
+    expect(screen.getByText(/Механик различает/)).toBeVisible();
+    expect(screen.getByText("Профессия")).toBeVisible();
+  } else {
+    expect(screen.getByText(/Описание процедуры/)).toBeVisible();
+  }
+  expect(submitSandbox).not.toHaveBeenCalled();
+});

@@ -21,6 +21,10 @@ const focusLabels: Record<string, string> = {
   meaning: "Суть сообщения", timing: "Сроки", scope: "Границы применимости", access: "Доступность",
   impact: "Последствия", procedure: "Порядок действий", responsibility: "Ответственные", evidence: "Подтверждения", ambiguity: "Неоднозначность",
 };
+const basisLabels: Record<string, string> = {
+  legend: "Профессия", experience: "Опыт и интересы", character: "Характер", worldview: "Ценности и приоритеты",
+  competence: "Знания и их границы", behavior: "Поведение", traits: "Черты характера", limits: "Ограничения",
+};
 const evidenceLabels: Record<string, string> = {
   material: "Исходный материал", confirmed: "Подтверждённое сведение", hypothesis: "Гипотеза",
   contradiction: "Противоречие", knowledge: "Фрагмент базы знаний", unknown: "Пробел",
@@ -47,8 +51,8 @@ function ResultPanel({ title, children }: { title: string; children: ReactNode }
   </section>;
 }
 
-function Disclosure({ title, children }: { title: string; children: ReactNode }) {
-  return <details className="rounded-ui border border-line px-3">
+function Disclosure({ title, children, expanded }: { title: string; children: ReactNode; expanded?: boolean }) {
+  return <details open={expanded} className="rounded-ui border border-line px-3">
     <summary className="disclosure text-sm font-semibold">{title}</summary>
     <div className="space-y-3 border-t border-line py-3">{children}</div>
   </details>;
@@ -91,6 +95,10 @@ export function SandboxResult({ task, onTopic }: { task: SandboxTask; onTopic?: 
   const stale = task.context_freshness === "stale";
   const perspectives = stale ? null : task.perspectives;
   const output = stale ? null : task.output;
+  const editorQuestions = output && <>
+    <TextList title="Что уточнить" items={output.questions} />
+    <TextList title="Чего не хватает" items={output.gaps} />
+  </>;
   const busy = operationBusy(task);
   const pendingText = busy ? "Результат появится после обработки." : "Результат не получен.";
   const hasData = !!(analysis || context || perspectives || output || task.analysis_status || task.perspective_status || task.output_status);
@@ -155,16 +163,21 @@ export function SandboxResult({ task, onTopic }: { task: SandboxTask; onTopic?: 
 
       <ResultPanel title="Аналитические перспективы">
         {perspectives ? <>
-          <p className="text-sm text-muted">Сравнение показывает, какие вопросы поднимают утверждённые паспорта в этом контексте.</p>
+          <p className="text-sm text-muted">Внутренний анализ по утверждённым паспортам. Выводы ИИ не подтверждают факты о событии.</p>
           <TextList title="Общие аспекты" items={perspectives.shared_focuses.map((focus) => focusLabels[focus] ?? focus)} />
           {perspectives.perspectives.map((item, index) => {
             const passport = passports.find((entry) => entry.persona_id === item.persona_id);
-            return <Disclosure key={item.persona_id} title={passport?.name ?? "Перспектива " + (index + 1)}>
+            return <Disclosure key={item.persona_id} expanded={perspectives.perspectives.length === 1} title={passport?.name ?? "Перспектива " + (index + 1)}>
               <ul className="space-y-3 text-sm">
-                {item.attention.map((point, i) => <li key={i}>
+                {item.attention.map((point, i) => <li key={i} className="space-y-2 break-words border-b border-line pb-4 last:border-0 last:pb-0">
                   <p className="font-semibold">{focusLabels[point.focus] ?? point.focus}</p>
-                  <p>{point.question}</p>
-                  {point.information_gap && <p className="text-muted">Пробел: {point.information_gap}</p>}
+                  {point.quote && <blockquote className="border-l-2 border-accent pl-3 text-fg-soft">«{point.quote}»</blockquote>}
+                  {point.analysis && <p className="leading-relaxed">{point.analysis}</p>}
+                  <p className={point.analysis ? "font-medium" : undefined}>{point.question}</p>
+                  {point.analysis && <p className="text-xs text-muted">{point.basis?.length
+                    ? [...new Set(point.basis.map(path => basisLabels[path.split(".")[0]] ?? "Паспорт"))].join(" · ")
+                    : "В паспорте нет подходящих оснований для индивидуального вывода"}</p>}
+                  {point.information_gap && point.information_gap !== point.question && <p className="text-muted">Пробел: {point.information_gap}</p>}
                   {!!point.evidence.length && <ul className="mt-1 space-y-1 text-xs text-muted">
                     {point.evidence.map((ref) => {
                       const evidence = perspectives.evidence_refs.find((entry) => entry.ref === ref);
@@ -197,8 +210,9 @@ export function SandboxResult({ task, onTopic }: { task: SandboxTask; onTopic?: 
             </Disclosure>}
           </article>)}
           {!!output.warnings.length && <TextList title="Оговорки" items={output.warnings.map((warning) => warningLabels[warning.code] ?? "Требуется уточнение")} />}
-          <TextList title="Что уточнить" items={output.questions} />
-          <TextList title="Чего не хватает" items={output.gaps} />
+          {perspectives?.rules_version === "2"
+            ? <Disclosure title="Общие вопросы для редактора">{editorQuestions}</Disclosure>
+            : editorQuestions}
           {!!output.short_understanding.length && <Disclosure title="Использованные отрывки">
             {output.short_understanding.map((excerpt) => <blockquote className="whitespace-pre-wrap border-l border-line-strong pl-3 text-sm" key={excerpt.ref}>
               <span className="block font-semibold">{task.materials.find((material) => material.id === excerpt.material_id)?.title ?? excerpt.ref}{excerpt.truncated && " · отрывок сокращён"}</span>

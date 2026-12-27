@@ -92,6 +92,7 @@ def _transport(monkeypatch, mode, *, after_selection=None, captured_editor=None)
             assert attempt is not None and attempt.send_consumed_at is not None
         content = data["messages"][1]["content"]
         assert LEGEND_MARKER not in content
+        assert "Внутренний разбор доступности" not in content
         payload = json.loads(content) if content.startswith("{") else {}
         if "analytical_lenses" in payload:
             stage, cost = "perspectives", 0.4
@@ -100,7 +101,17 @@ def _transport(monkeypatch, mode, *, after_selection=None, captured_editor=None)
                     {
                         "persona": "P1",
                         "attention": [
-                            {"focus": "access", "evidence": ["E1"], "gap": True},
+                            {
+                                "focus": "access",
+                                "evidence": ["E1"],
+                                "gap": True,
+                                "basis": ["character.traits"],
+                                "analysis": "Внутренний разбор доступности с учётом привычек.",
+                                "quote": payload["event_evidence"][0]["text"].split("\n", 1)[1][
+                                    :80
+                                ],
+                                "question": "Как изменятся условия проезда для местных жителей?",
+                            },
                         ],
                     },
                 ]

@@ -40,6 +40,13 @@ def _passport(trait, *, approved=True):
     passport.sections["legend"].fields["life_situation"] = PassportField(
         value=LEGEND_MARKER, certainty="defined", editor_approved=True
     )
+    if trait in {"Сроки", "Внимателен к деталям"}:
+        passport.sections["legend"].fields["occupation"] = PassportField(
+            value="Автомеханик", certainty="defined", editor_approved=True
+        )
+        passport.sections["experience"].fields["work_history"] = PassportField(
+            value="Привык сверять сметы", certainty="defined", editor_approved=True
+        )
     passport.sections["character"].fields["traits"] = PassportField(
         value=[trait], certainty="defined", editor_approved=True
     )
@@ -101,6 +108,39 @@ def _transport(monkeypatch, *, mode):
         calls.append(data)
         if not comparing:
             payload = {"summary": "Материал о ремонте моста"}
+        elif mode == "garage":
+            inputs = json.loads(data["messages"][1]["content"])
+            (lens,) = inputs["analytical_lenses"]
+            fields = lens["characteristics"]
+            assert fields["legend.occupation"]["value"] == "Автомеханик"
+            assert fields["character.traits"]["value"] == ["Внимателен к деталям"]
+            assert fields["experience.work_history"]["value"] == "Привык сверять сметы"
+            assert LEGEND_MARKER not in json.dumps(inputs, ensure_ascii=False)
+            refs = inputs["event_evidence"]
+            primary = next(e["ref"] for e in refs if "предварительную смету" in e["text"])
+            comment = next(e["ref"] for e in refs if "не приписали лишнего" in e["text"])
+            payload = {
+                "perspectives": [
+                    {
+                        "persona": "P1",
+                        "attention": [
+                            {
+                                "focus": "evidence",
+                                "evidence": [primary, comment],
+                                "gap": True,
+                                "quote": "список выявленных неисправностей и предварительную смету",
+                                "analysis": "Внимательный к деталям механик различает смету на ремонт и результаты измерений. Для независимой проверки ему важны сами показания.",
+                                "question": "Получит ли водитель вместе со сметой результаты измерений тормозов?",
+                                "basis": [
+                                    "legend.occupation",
+                                    "character.traits",
+                                    "experience.work_history",
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
         else:
             assert LEGEND_MARKER not in json.dumps(data, ensure_ascii=False)
             inputs = json.loads(data["messages"][1]["content"])
@@ -130,6 +170,40 @@ def _transport(monkeypatch, *, mode):
                     },
                 ]
             }
+            one, two = inputs["analytical_lenses"]
+            assert one["characteristics"]["legend.occupation"]["value"] == "Автомеханик"
+            assert (
+                one["characteristics"]["experience.work_history"]["value"] == "Привык сверять сметы"
+            )
+            assert "legend.occupation" not in two["characteristics"]
+            assert "График ремонта моста" in inputs["event_evidence"][0]["text"]
+            for row in payload["perspectives"]:
+                for i, point in enumerate(row["attention"]):
+                    point.update(
+                        evidence=["E1", "E2"] if i else ["E1"],
+                        quote="График ремонта моста",
+                        basis=["experience.work_history"]
+                        if row["persona"] == "P1"
+                        else ["character.traits"],
+                        analysis="Привычка сверять сметы заставляет искать этапы ремонта."
+                        if row["persona"] == "P1"
+                        else "Для планирования поездок важно, можно ли проехать по мосту.",
+                        question=(
+                            "Какие работы запланированы на мосту?"
+                            if row["persona"] == "P1"
+                            else "Будет ли проезд по мосту открыт?"
+                        )
+                        if not i
+                        else "Где опубликован график ремонта?",
+                    )
+            if mode == "foreign_basis":
+                payload["perspectives"][1]["attention"][0]["basis"] = ["legend.occupation"]
+            if mode == "fake_quote":
+                payload["perspectives"][0]["attention"][0]["quote"] = "Несуществующий фрагмент"
+            if mode == "template":
+                payload["perspectives"][0]["attention"][0]["question"] = persona_analyst.QUESTIONS[
+                    "timing"
+                ]
             if mode == "invented":
                 payload["perspectives"][0]["attention"][0]["fact"] = LEGEND_MARKER
             if mode == "foreign_ref":
@@ -152,7 +226,19 @@ def _transport(monkeypatch, *, mode):
     return calls
 
 
-@pytest.mark.parametrize("mode", ["success", "lost", "invented", "foreign_ref", "connect_once"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "success",
+        "lost",
+        "invented",
+        "foreign_ref",
+        "foreign_basis",
+        "fake_quote",
+        "template",
+        "connect_once",
+    ],
+)
 def test_worker_comparison_is_grounded_and_paid_once_per_stage(
     client_for, dispatched, monkeypatch, mode
 ):
@@ -211,6 +297,9 @@ def test_worker_comparison_is_grounded_and_paid_once_per_stage(
     assert view["perspectives"]["context_digest"] and view["perspectives"]["definition_digest"]
     assert view["perspectives"]["shared_focuses"] == ["evidence"]
     a, b = [entry["attention"][0] for entry in view["perspectives"]["perspectives"]]
+    assert "сметы" in a["analysis"] and "проехать" in b["analysis"]
+    assert a["question"] != b["question"] and a["quote"] == "График ремонта моста"
+    assert a["basis"] == ["experience.work_history"]
     assert a["focus"] == "timing" and a["information_gap"]
     assert b["focus"] == "access" and b["information_gap"] is None
     with session_factory().begin() as db:
@@ -307,3 +396,33 @@ def test_ambiguous_context_skips_perspective_send(client_for, dispatched, monkey
     assert view["operation"]["state"] == "done"
     assert view["perspective_status"] == "topic_selection_required"
     assert view["perspectives"] is None and len(view["context"]["candidates"]) == 2
+
+
+def test_garage_trial_without_approved_topic(client_for, dispatched, monkeypatch):
+    api = client_for("garage@example.invalid", ["operator"])
+    person, _ = _passport("Внимателен к деталям")
+    calls = _transport(monkeypatch, mode="garage")
+    materials = {
+        "title": "Бесплатная диагностика старых автомобилей — где подвох?",
+        "publication": "Вымышленная новость для испытания. В Калуге запускают месячную акцию для владельцев автомобилей старше десяти лет. По субботам на трёх партнёрских СТО бесплатно проверят тормоза, рулевое управление и подвеску. По итогам водитель получит список выявленных неисправностей и предварительную смету. Организаторы обещают, что ремонт можно сделать в любом сервисе. На первом этапе предусмотрено 300 мест. Для записи просят указать телефон и госномер. Станциям компенсируют расходы за каждую проведённую диагностику.",
+        "comment": "У меня машине 14 лет. Скажут, что тормоза плохие, и не выпустят, пока не заплачу за ремонт? И кто проверит, что мне не приписали лишнего, если та же станция потом зарабатывает на запчастях?",
+        "persona_ids": str(person),
+        "prepare_result": "true",
+    }
+    run = api.c.post(
+        "/api/v1/tasks",
+        files={k: (None, v) for k, v in materials.items()},
+        headers={**api._h(), "Idempotency-Key": str(uuid4())},
+    )
+    assert run.status_code == 202, run.text
+    jobs.execute_job(dispatched[0])
+    jobs.execute_job(dispatched[0])
+    result = api.get("/api/v1/tasks/" + run.json()["id"]).json()
+    assert result["perspective_status"] == "done", result["operation"]
+    assert result["context"]["confirmed"] == []
+    assert result["output_status"] == "insufficient_evidence" and not result["output"]["variants"]
+    point = result["perspectives"]["perspectives"][0]["attention"][0]
+    assert point["quote"] in materials["publication"]
+    assert "механик" in point["analysis"] and "тормозов" in point["question"]
+    assert "механик" not in json.dumps(result["output"], ensure_ascii=False)
+    assert len(calls) == 2
