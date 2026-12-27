@@ -8,13 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.ai.client import SkillCall, run_skill
 from app.ai.paid_steps import PaidStepStopped, current_paid_step, paid_unit
-from app.ai.skill_registry import RunSnapshot
+from app.ai.skill_registry import ANALYST_ROLE, RunSnapshot
 from app.config import model_for
 from app.job_queue import current_execution
 
 SLUG = "persona-analyst"
-ROLE = "check"
-RULES_VERSION = "2"
+ROLE = ANALYST_ROLE
+RULES_VERSION = "3"
 
 SYSTEM = (
     "Сравни, какие аспекты материала важны для каждой внутренней аналитической перспективы. "
@@ -29,6 +29,14 @@ GUARD = (
     "В каждом наблюдении quote — короткая дословная непрерывная цитата из тела материала без заголовка "
     "с первой ссылкой evidence (kind=material). Далее можно сослаться на релевантные знания. "
     "basis — ключи только собственных characteristics этой персоны, без значений. "
+    "Каждый паспорт утверждён целиком. Внутри вымышленного образа опирайся на его профессию, "
+    "опыт, знания, характер, интересы, семейные обстоятельства и портрет в их взаимосвязи. "
+    "Не проверяй происхождение биографии и не требуй доказательств работы или дополнительного "
+    "подтверждения полей. hypothesis означает предположение, неизвестное не додумывай. "
+    "Учитывай ограничения области знаний и editor_restrictions, не используй их как довод о событии. "
+    "Если материал связан с профессией, покажи, какую практическую деталь заметит специалист и "
+    "как она влияет на оценку. В basis укажи конкретные применимые ключи, например "
+    "legend.occupation и experience.work_history, только если они есть у этой персоны. "
     "В analysis объясни от третьего лица, какую конкретную деталь материала выделяет человек "
     "с таким опытом, характером или знаниями, почему и что из этого следует для понимания ситуации. "
     "Объясни практический смысл, учитывай границы компетенции, неопределённость и условия. "
@@ -204,7 +212,9 @@ def compare(
 
     payload = {
         "event_evidence": [{**ref.model_dump(), "text": text} for ref, text in evidence],
-        "analytical_lenses": lenses,
+        "analytical_lenses": [
+            {k: v for k, v in lens.items() if k != "persona_id"} for lens in lenses
+        ],
         "focus_codes": list(QUESTIONS),
         "max_focuses_per_persona": max_items,
         "response_schema": Response.model_json_schema(),

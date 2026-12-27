@@ -22,7 +22,8 @@ const focusLabels: Record<string, string> = {
   impact: "Последствия", procedure: "Порядок действий", responsibility: "Ответственные", evidence: "Подтверждения", ambiguity: "Неоднозначность",
 };
 const basisLabels: Record<string, string> = {
-  legend: "Профессия", experience: "Опыт и интересы", character: "Характер", worldview: "Ценности и приоритеты",
+  "legend.occupation": "Профессия", legend: "Биография", family: "Семья и окружение",
+  portrait: "Портрет", speech: "Речь", experience: "Опыт и интересы", character: "Характер", worldview: "Ценности и приоритеты",
   competence: "Знания и их границы", behavior: "Поведение", traits: "Черты характера", limits: "Ограничения",
 };
 const evidenceLabels: Record<string, string> = {
@@ -175,7 +176,7 @@ export function SandboxResult({ task, onTopic }: { task: SandboxTask; onTopic?: 
                   {point.analysis && <p className="leading-relaxed">{point.analysis}</p>}
                   <p className={point.analysis ? "font-medium" : undefined}>{point.question}</p>
                   {point.analysis && <p className="text-xs text-muted">{point.basis?.length
-                    ? [...new Set(point.basis.map(path => basisLabels[path.split(".")[0]] ?? "Паспорт"))].join(" · ")
+                    ? [...new Set(point.basis.map(path => basisLabels[path] ?? basisLabels[path.split(".")[0]] ?? "Паспорт"))].join(" · ")
                     : "В паспорте нет подходящих оснований для индивидуального вывода"}</p>}
                   {point.information_gap && point.information_gap !== point.question && <p className="text-muted">Пробел: {point.information_gap}</p>}
                   {!!point.evidence.length && <ul className="mt-1 space-y-1 text-xs text-muted">
@@ -210,7 +211,7 @@ export function SandboxResult({ task, onTopic }: { task: SandboxTask; onTopic?: 
             </Disclosure>}
           </article>)}
           {!!output.warnings.length && <TextList title="Оговорки" items={output.warnings.map((warning) => warningLabels[warning.code] ?? "Требуется уточнение")} />}
-          {perspectives?.rules_version === "2"
+          {perspectives && perspectives.rules_version !== "1"
             ? <Disclosure title="Общие вопросы для редактора">{editorQuestions}</Disclosure>
             : editorQuestions}
           {!!output.short_understanding.length && <Disclosure title="Использованные отрывки">

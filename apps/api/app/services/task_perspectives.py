@@ -17,7 +17,6 @@ from app.rbac import Perm
 from app.services import skills, task_context
 
 MAX_PERSONAS = 3
-_LENS_SECTIONS = ("character", "worldview", "competence", "behavior", "limits")
 
 
 class PassportReference(BaseModel):
@@ -36,6 +35,38 @@ class Plan(BaseModel):
 def require_access(p: Principal) -> None:
     if not (p.has(Perm.PERSONA_READ_ACTIVE) or p.has(Perm.PERSONA_READ_ALL)):
         p.require(Perm.PERSONA_READ_ACTIVE)
+
+
+def _lens(passport: Passport) -> dict[str, Any]:
+    """The approval boundary is the active version. Keep editorial metadata out of the model."""
+    fields: dict[str, Any] = {}
+    for section, content in passport.sections.items():
+        for key, field in content.fields.items():
+            path = f"{section}.{key}"
+            if path in {
+                "legend.full_name",
+                "limits.provenance_notes",
+                "limits.editor_restrictions",
+            }:
+                continue
+            if field.value is not None:
+                fields[path] = {"value": field.value, "certainty": field.certainty}
+        if content.narrative:
+            fields[f"{section}.narrative"] = {"value": content.narrative}
+    if passport.portrait and passport.portrait.text:
+        fields["portrait"] = {"value": passport.portrait.text}
+    for key, trait in (passport.traits or {}).items():
+        if trait.value is not None:
+            fields[f"traits.{key}"] = {
+                "value": trait.value,
+                "certainty": trait.certainty,
+                "rationale": trait.rationale,
+            }
+    lens: dict[str, Any] = {"characteristics": fields}
+    restrictions = passport.sections["limits"].fields["editor_restrictions"].value
+    if restrictions:
+        lens["editor_restrictions"] = restrictions
+    return lens
 
 
 def read_passports(
@@ -77,26 +108,7 @@ def read_passports(
                 name=str(name),
             )
         )
-        fields: dict[str, Any] = {}
-        for section in (*_LENS_SECTIONS, "legend", "experience"):
-            for key, field in passport.sections[section].fields.items():
-                if section == "legend" and key != "occupation":
-                    continue
-                if section == "experience" and key not in {"work_history", "hobbies"}:
-                    continue
-                if field.value and field.editor_approved:
-                    value = (
-                        [item[:120] for item in field.value[:8]]
-                        if isinstance(field.value, list)
-                        else field.value[:500]
-                    )
-                    fields[f"{section}.{key}"] = {"value": value, "certainty": field.certainty}
-        for key, trait in (passport.traits or {}).items():
-            if trait.value is not None and trait.editor_approved:
-                fields[f"traits.{key}"] = {"value": trait.value, "certainty": trait.certainty}
-        lenses.append(
-            {"ref": f"P{index}", "persona_id": str(persona_id), "characteristics": fields}
-        )
+        lenses.append({"ref": f"P{index}", "persona_id": str(persona_id), **_lens(passport)})
     return references, lenses
 
 

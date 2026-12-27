@@ -13,7 +13,7 @@ from app.ai import persona_analyst
 from app.config import get_settings
 from app.db import session_factory
 from app.models import AnalysisTask, KnowledgeItem, PaidAttempt, PaidStep, Persona, PersonaVersion
-from app.passport import PassportField, content_hash, empty_passport
+from app.passport import TRAIT_KEYS, PassportField, Portrait, Trait, content_hash, empty_passport
 from app.services import task_context
 from app.topic_dossier import Claim, ClaimSource, Dossier
 from tests import test_r5_material_context as r5_fixtures
@@ -40,16 +40,40 @@ def _passport(trait, *, approved=True):
     passport.sections["legend"].fields["life_situation"] = PassportField(
         value=LEGEND_MARKER, certainty="defined", editor_approved=True
     )
+    passport.sections["limits"].fields["provenance_notes"] = PassportField(
+        value="Служебное происхождение: запросить интервью",
+        certainty="defined",
+        editor_approved=True,
+    )
     if trait in {"Сроки", "Внимателен к деталям"}:
         passport.sections["legend"].fields["occupation"] = PassportField(
-            value="Автомеханик", certainty="defined", editor_approved=True
+            value="Автомеханик", certainty="defined", editor_approved=False
         )
         passport.sections["experience"].fields["work_history"] = PassportField(
-            value="Привык сверять сметы", certainty="defined", editor_approved=True
+            value="Привык сверять сметы", certainty="defined", editor_approved=False
         )
     passport.sections["character"].fields["traits"] = PassportField(
         value=[trait], certainty="defined", editor_approved=True
     )
+    if trait == "Внимателен к деталям":
+        passport.schema_version = 2
+        passport.portrait = Portrait(text="Сначала просит показать результаты измерений")
+        passport.traits = {
+            k: Trait(value=2, certainty="defined", rationale="Сдержан") for k in TRAIT_KEYS
+        }
+        passport.sections["family"].fields["family_status"] = PassportField(
+            value="Разведён", certainty="defined"
+        )
+        passport.sections["experience"].narrative = "Работал на СТО"
+        passport.sections["speech"].fields["vocabulary"] = PassportField(
+            value="Предпочитает конкретику", certainty="hypothesis"
+        )
+        passport.sections["competence"].fields["knowledge_areas"] = PassportField(
+            value=["Диагностика тормозов"], certainty="defined"
+        )
+        passport.sections["limits"].fields["editor_restrictions"] = PassportField(
+            value="Не даёт юридических советов", certainty="defined"
+        )
     with session_factory().begin() as db:
         persona = Persona(display_name="Имя из черновика", status="active" if approved else "draft")
         db.add(persona)
@@ -59,7 +83,7 @@ def _passport(trait, *, approved=True):
             version_major=1,
             version_minor=0,
             state="active" if approved else "draft",
-            schema_version=1,
+            schema_version=passport.schema_version,
             approved_at=jobs.queue.db_now(db) if approved else None,
             passport=passport.model_dump(mode="json"),
             content_hash=content_hash(passport),
@@ -85,7 +109,7 @@ def _create(api, ids, *, key=None, topic=None):
 def _transport(monkeypatch, *, mode):
     settings = get_settings()
     monkeypatch.setattr(settings, "llm_base_url", "https://synthetic.invalid/v1")
-    monkeypatch.setattr(settings, "llm_model", "fixture")
+    monkeypatch.setattr(settings, "llm_model", "claude-sonnet-5.5")
     monkeypatch.setattr(settings, "llm_model_check", "fixture")
     monkeypatch.setattr(settings, "llm_api_key", SecretStr("synthetic"))
     calls = []
@@ -102,6 +126,8 @@ def _transport(monkeypatch, *, mode):
             )
             assert attempt is not None and attempt.send_consumed_at is not None
         comparing = "analytical_lenses" in data["messages"][1]["content"]
+        assert data["model"] == ("claude-sonnet-5.5" if comparing else "fixture")
+        assert "Служебное происхождение" not in json.dumps(data, ensure_ascii=False)
         if comparing and mode == "connect_once" and not connection_failures:
             connection_failures.append(True)
             raise httpx.ConnectTimeout("Синтетический сбой до отправки")
@@ -115,7 +141,17 @@ def _transport(monkeypatch, *, mode):
             assert fields["legend.occupation"]["value"] == "Автомеханик"
             assert fields["character.traits"]["value"] == ["Внимателен к деталям"]
             assert fields["experience.work_history"]["value"] == "Привык сверять сметы"
-            assert LEGEND_MARKER not in json.dumps(inputs, ensure_ascii=False)
+            assert fields["legend.life_situation"]["value"] == LEGEND_MARKER
+            assert fields["portrait"]["value"].startswith("Сначала")
+            assert fields["family.family_status"]["value"] == "Разведён"
+            assert fields["experience.narrative"]["value"] == "Работал на СТО"
+            assert fields["speech.vocabulary"]["certainty"] == "hypothesis"
+            assert fields["competence.knowledge_areas"]["value"] == ["Диагностика тормозов"]
+            assert all(fields["traits." + k]["rationale"] == "Сдержан" for k in TRAIT_KEYS)
+            assert "limits.provenance_notes" not in fields
+            assert "editor_approved" not in repr(lens) and "persona_id" not in lens
+            assert lens["editor_restrictions"] == "Не даёт юридических советов"
+            assert LEGEND_MARKER not in repr(inputs["event_evidence"])
             refs = inputs["event_evidence"]
             primary = next(e["ref"] for e in refs if "предварительную смету" in e["text"])
             comment = next(e["ref"] for e in refs if "не приписали лишнего" in e["text"])
@@ -142,8 +178,9 @@ def _transport(monkeypatch, *, mode):
                 ]
             }
         else:
-            assert LEGEND_MARKER not in json.dumps(data, ensure_ascii=False)
             inputs = json.loads(data["messages"][1]["content"])
+            assert LEGEND_MARKER not in repr(inputs["event_evidence"])
+            assert LEGEND_MARKER in repr(inputs["analytical_lenses"])
             assert [
                 lens["characteristics"]["character.traits"]["value"]
                 for lens in inputs["analytical_lenses"]
@@ -196,6 +233,8 @@ def _transport(monkeypatch, *, mode):
                         if not i
                         else "Где опубликован график ремонта?",
                     )
+            if mode == "note_basis":
+                payload["perspectives"][0]["attention"][0]["basis"] = ["limits.provenance_notes"]
             if mode == "foreign_basis":
                 payload["perspectives"][1]["attention"][0]["basis"] = ["legend.occupation"]
             if mode == "fake_quote":
@@ -212,7 +251,7 @@ def _transport(monkeypatch, *, mode):
         return httpx.Response(
             200,
             json={
-                "model": "fixture",
+                "model": "fixture" if comparing and mode == "mismatch" else data["model"],
                 "choices": [{"message": {"content": json.dumps(payload)}}],
                 "usage": {"cost_rub": 0},
             },
@@ -233,7 +272,9 @@ def _transport(monkeypatch, *, mode):
         "lost",
         "invented",
         "foreign_ref",
+        "mismatch",
         "foreign_basis",
+        "note_basis",
         "fake_quote",
         "template",
         "connect_once",
@@ -419,6 +460,8 @@ def test_garage_trial_without_approved_topic(client_for, dispatched, monkeypatch
     jobs.execute_job(dispatched[0])
     result = api.get("/api/v1/tasks/" + run.json()["id"]).json()
     assert result["perspective_status"] == "done", result["operation"]
+    assert result["perspectives"]["model"] == "claude-sonnet-5.5"
+    assert result["perspectives"]["rules_version"] == "3"
     assert result["context"]["confirmed"] == []
     assert result["output_status"] == "insufficient_evidence" and not result["output"]["variants"]
     point = result["perspectives"]["perspectives"][0]["attention"][0]

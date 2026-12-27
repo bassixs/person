@@ -39,6 +39,7 @@ class CatalogEntry(_Immutable):
 
 PROFILE_SLUG = "persona-profile"
 PROFILE_ROLE = "interview"
+ANALYST_ROLE = "interview"  # Existing general LLM_MODEL slot, independent of LLM_MODEL_CHECK.
 
 CATALOG = (
     CatalogEntry(
@@ -58,7 +59,7 @@ CATALOG = (
         slug="persona-analyst",
         title="Сравнение аналитических перспектив",
         description="Внутренние вопросы и пробелы по материалу в разрезе утверждённых паспортов.",
-        model_role="check",
+        model_role=ANALYST_ROLE,
         input_kind="task_perspectives",
     ),
     CatalogEntry(

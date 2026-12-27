@@ -91,10 +91,13 @@ def _transport(monkeypatch, mode, *, after_selection=None, captured_editor=None)
             )
             assert attempt is not None and attempt.send_consumed_at is not None
         content = data["messages"][1]["content"]
-        assert LEGEND_MARKER not in content
+        if "analytical_lenses" not in content:
+            assert LEGEND_MARKER not in content
         assert "Внутренний разбор доступности" not in content
         payload = json.loads(content) if content.startswith("{") else {}
         if "analytical_lenses" in payload:
+            assert LEGEND_MARKER not in repr(payload["event_evidence"])
+            assert LEGEND_MARKER in repr(payload["analytical_lenses"])
             stage, cost = "perspectives", 0.4
             output = {
                 "perspectives": [
